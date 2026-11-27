@@ -1,0 +1,26 @@
+:root {
+  --bg: #f4f1ea;
+  --surface: #ffffff;
+  --text: #111111;
+  --muted: #555555;
+  --line: #111111;
+  --line-soft: #cfc9ba;
+  --primary: #c8231b;
+  --primary-ink: #ffffff;
+  --accent: #111111;
+
+  --font-title: "Songti SC", "Noto Serif SC", "Source Han Serif SC", serif;
+  --font-body: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", system-ui, sans-serif;
+
+  --fs-kicker: 14px;
+  --fs-body: 16.5px;
+  --fs-label: 14px;
+  --fs-box: 18px;
+  --fs-box-lg: 20px;
+  --fs-stage: 24px;
+  --fs-title: 54px;
+
+  --radius: 2px;
+  --gap: 24px;
+  --pad: 16px;
+}

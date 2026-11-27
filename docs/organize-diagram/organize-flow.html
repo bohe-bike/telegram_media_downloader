@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="dsh-design" content="diagram 1400x1560">
+<title>下载后整理 · 流程图 · Telegram Media Downloader</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-body);
+    -webkit-font-smoothing: antialiased;
+    padding: 48px 56px 64px;
+  }
+  .sheet { max-width: 1288px; margin: 0 auto; }
+
+  /* ---------- header ---------- */
+  .head { border-bottom: 3px solid var(--line); padding-bottom: 22px; margin-bottom: 8px; }
+  .kicker {
+    display: inline-block; font-size: var(--fs-kicker); letter-spacing: .28em;
+    text-transform: uppercase; color: var(--primary); font-weight: 700;
+    border: 1px solid var(--primary); padding: 4px 10px; border-radius: var(--radius);
+  }
+  .head h1 {
+    font-family: var(--font-title); font-weight: 700; font-size: var(--fs-title);
+    line-height: 1.1; letter-spacing: 0; margin: 18px 0 12px;
+    overflow-wrap: anywhere;
+  }
+  .head .sub { font-size: var(--fs-box); color: var(--muted); line-height: 1.7; max-width: 60em; margin: 0; }
+  .head .sub b { color: var(--text); }
+
+  /* ---------- shared columns ---------- */
+  .flow { display: grid; grid-template-columns: 380px 1fr; column-gap: 40px; row-gap: 0; }
+  .col-left, .col-right { display: flex; flex-direction: column; }
+
+  /* big side headings in the left rail */
+  .rail-title {
+    font-family: var(--font-title); font-weight: 700; font-size: var(--fs-stage);
+    letter-spacing: .04em; padding-top: 10px;
+  }
+  .rail-title small { display:block; font-family: var(--font-body); font-weight: 500; font-size: var(--fs-label); letter-spacing:.08em; color: var(--muted); margin-top: 4px; }
+
+  /* ---------- section frame ---------- */
+  section.stage { padding: 26px 0 26px; border-top: 1px solid var(--line-soft); position: relative; }
+  section.stage:first-of-type { border-top: none; }
+  .stage-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 18px; }
+  .stage-no {
+    font-family: var(--font-title); font-weight: 700; font-size: 32px; line-height: 1.1;
+    color: var(--primary); flex: 0 0 auto; min-width: 64px; padding-right: 6px;
+    display: inline-block; white-space: nowrap;
+  }
+  .stage-head h2 {
+    font-family: var(--font-title); font-weight: 700; font-size: var(--fs-stage);
+    margin: 0; letter-spacing: -.01em;
+  }
+  .stage-head .tag {
+    margin-left: auto; font-size: var(--fs-label); font-weight: 600; color: var(--muted);
+    letter-spacing: .06em; border-bottom: 1px solid var(--line-soft); padding-bottom: 2px;
+  }
+
+  /* ---------- nodes ---------- */
+  .node {
+    background: var(--surface); border: 1.5px solid var(--line); border-radius: var(--radius);
+    padding: 12px 16px; font-size: var(--fs-box); line-height: 1.4;
+  }
+  .node b { font-weight: 700; }
+  .node small { display: block; color: var(--muted); font-size: var(--fs-label); line-height: 1.5; margin-top: 3px; }
+  .node.fn { border-left-width: 6px; border-left-color: var(--primary); }
+  .node.key { background: var(--text); color: #fff; border-color: var(--text); }
+  .node.key small { color: #d8d3c7; }
+  .node.ghost { border-style: dashed; border-color: var(--line-soft); color: var(--muted); background: transparent; }
+  .node.center { text-align: center; }
+
+  .dot-label {
+    font-size: 12px; font-weight: 700; letter-spacing: .06em; color: var(--primary);
+    text-transform: uppercase; margin-bottom: 8px;
+  }
+
+  .chain { display: flex; flex-direction: column; gap: 10px; align-items: stretch; }
+  .arrow-down { align-self: center; height: 22px; }
+
+  /* sources: 3 parallel */
+  .sources { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+
+  /* decision diamond-as-tag */
+  .decide {
+    border: 1.5px solid var(--line); border-radius: var(--radius); background: #fff;
+    padding: 12px 16px; position: relative;
+  }
+  .decide::before {
+    content: "判断"; font-size: var(--fs-kicker); font-weight: 700; letter-spacing: .1em;
+    color: var(--primary); position: absolute; top: -9px; left: 14px; background: var(--bg); padding: 0 6px;
+  }
+  .decide b { font-size: var(--fs-box); }
+
+  .branches { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
+  .branch { display: flex; flex-direction: column; gap: 8px; }
+  .branch-tag { font-size: var(--fs-label); font-weight: 700; letter-spacing: .05em; }
+  .branch.take .branch-tag { color: var(--primary); }
+  .branch.fall .branch-tag { color: var(--muted); }
+
+  /* priorities list */
+  ol.prio { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+  ol.prio li { display: grid; grid-template-columns: 30px 1fr auto; gap: 10px; align-items: center; }
+  ol.prio .n {
+    width: 26px; height: 26px; border-radius: 50%; background: var(--text); color: #fff;
+    font-size: var(--fs-label); font-weight: 700; display: grid; place-items: center;
+  }
+  ol.prio .p-body { font-size: var(--fs-body); line-height: 1.4; }
+  ol.prio .p-body small { display:block; color: var(--muted); font-size: var(--fs-label); }
+  ol.prio .conf { font-size: var(--fs-label); font-weight: 700; color: var(--primary); border: 1px solid var(--primary); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+  ol.prio li.dim .n { background: #6f6a5c; }
+  ol.prio li.dim .conf { color: var(--muted); border-color: var(--line-soft); }
+
+  /* final tree */
+  .tree { display: flex; flex-direction: column; gap: 8px; }
+  .tree-row { display: grid; grid-template-columns: 40px 1fr; gap: 8px; align-items: center; }
+  .tree-row .br { color: var(--muted); font-family: monospace; font-size: 14px; white-space: nowrap; overflow: visible; }
+  .tree-row .path { font-family: "SFMono-Regular", "Cascadia Code", Consolas, monospace; font-size: var(--fs-body); }
+  .tree-row .path b { color: var(--primary); }
+  .tree-row .desc { color: var(--muted); font-size: var(--fs-label); }
+
+  /* execution mini-flow */
+  .exec { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .exec .chip { background: #fff; border: 1.5px solid var(--line); border-radius: var(--radius); padding: 7px 12px; font-size: var(--fs-body); }
+  .exec .chip.warn { border-style: dashed; border-color: var(--line-soft); color: var(--muted); }
+  .exec .to { color: var(--primary); font-weight: 700; }
+
+  .guard { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+  .guard span { font-size: var(--fs-label); color: var(--muted); border-left: 2px solid var(--primary); padding: 2px 0 2px 8px; }
+
+  .note {
+    margin-top: 40px; border-top: 3px solid var(--line); padding-top: 18px;
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 30px;
+    font-size: var(--fs-label); color: var(--muted);
+  }
+  .note .legend { display: flex; gap: 22px; flex-wrap: wrap; }
+  .note .legend i { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px; border-radius: 2px; }
+  .lg-fn i { background: var(--primary); }
+  .lg-key i { background: var(--text); }
+  .lg-ghost i { border: 1px dashed var(--line-soft); }
+  .src { font-family: "SFMono-Regular", Consolas, monospace; color: var(--text); }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <header class="head">
+    <span class="kicker">下载后整理 · Organizer</span>
+    <h1>下载后「整理 / 分类」逻辑流程</h1>
+    <p class="sub">核心原则：<b>先规划、后执行</b>。扫描 → 判定类型 → 推断作者 → 生成计划 → 人工确认 → 备份执行。作者无法确认时不猜测，直接进「未整理」。</p>
+  </header>
+
+  <div class="flow">
+    <div class="col-left">
+      <div class="rail-title">① 采集待整理文件<small>SOURCES</small></div>
+      <div class="chain">
+        <div class="node"><b>下载完成钩子</b><small>media_downloader.py 下载成功后 enqueue 入队</small></div>
+        <div class="node"><b>同步库根目录散文件</b><small>mp3/ · mp4/ · 未整理/ 根下未归档文件</small></div>
+        <div class="node"><b>下载目录递归扫描</b><small>重启后继续整理，上限 5000 个文件</small></div>
+      </div>
+      <div class="node ghost center" style="margin-top:16px">合并去重 → 待整理清单</div>
+    </div>
+
+    <div class="col-right">
+      <div class="stage-head" style="padding-top:0">
+        <span class="stage-no">01</span><h2>汇集来源并去重</h2>
+        <span class="tag">_iter_plan_sources</span>
+      </div>
+      <div class="node fn">
+        <b>三个来源汇总成一个待整理集合</b>
+        <small>同一文件只保留一次；仅保留音频/视频扩展名（mp3 · m4a · flac · aac · mp4a · mp4）。按「频道文件夹」分组，后续规则在每个频道内独立执行。</small>
+      </div>
+      <div class="guard">
+        <span>频道文件夹 = download_root 下一级目录（决定分组，不跨频道互相影响）</span>
+        <span>未启用 organize 或没配 sync_root → 计划为空</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 02 判定类型 + 推断作者 -->
+  <div class="flow" style="margin-top:8px">
+    <div class="col-left">
+      <div class="rail-title">② 判定类型 → 推断作者<small>RESOLVE AUTHOR</small></div>
+      <div class="node" style="margin-top:12px">
+        <b>先看扩展名</b>
+        <small>音频：mp3 / m4a / flac / aac / mp4a　·　视频：mp4</small>
+      </div>
+    </div>
+
+    <div class="col-right">
+      <div class="stage-head" style="padding-top:0">
+        <span class="stage-no">02</span><h2>按类型走两条推断路径</h2>
+        <span class="tag">_resolve_audio_author / _resolve_video_author</span>
+      </div>
+
+      <div class="branches">
+        <!-- audio -->
+        <div class="branch">
+          <span class="branch-tag">🎵 音频 — 读标签（mutagen）</span>
+          <div class="node" style="font-size:var(--fs-body)">读取 artist / albumartist / album，清除来源标记后按 / &amp; , 、 feat 拆分候选</div>
+          <ol class="prio">
+            <li><span class="n">1</span><span class="p-body">命中已有作者目录<small>与库中作者文件夹同名</small></span><span class="conf">1.0</span></li>
+            <li><span class="n">2</span><span class="p-body">命中作者别名<small>自动学习 / 手动映射</small></span><span class="conf">0.95</span></li>
+            <li><span class="n">3</span><span class="p-body">第一个合法标签作者<small></small></span><span class="conf">0.8</span></li>
+            <li class="dim"><span class="n">—</span><span class="p-body">无可用作者<small>进入「未整理」</small></span><span class="conf">0</span></li>
+          </ol>
+        </div>
+        <!-- video -->
+        <div class="branch">
+          <span class="branch-tag">🎬 视频 — 只看文件名</span>
+          <div class="node" style="font-size:var(--fs-body)">用文件名推断作者，优先复用已有作者目录</div>
+          <ol class="prio">
+            <li><span class="n">1</span><span class="p-body">匹配已有作者目录<small></small></span><span class="conf">1.0</span></li>
+            <li><span class="n">2</span><span class="p-body">方括号标记 <code>[作者] xxx</code><small></small></span><span class="conf">0.8</span></li>
+            <li><span class="n">3</span><span class="p-body">前缀 <code>作者 - xxx</code><small></small></span><span class="conf">0.7</span></li>
+            <li class="dim"><span class="n">4</span><span class="p-body">同频道多文件共享前缀<small>落在分隔符边界上才采纳</small></span><span class="conf">0.6</span></li>
+          </ol>
+        </div>
+      </div>
+      <div class="guard">
+        <span>干净作者：剔除来源标记 TG@…／ASMR圖書館，去序号、日期、URL、ep/vol 等</span>
+        <span>不基于相似度合并作者 — 保守优先</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 03 是否确认作者 -->
+  <div class="flow" style="margin-top:8px">
+    <div class="col-left">
+      <div class="rail-title">③ 是否有可用作者<small>DECISION</small></div>
+    </div>
+    <div class="col-right">
+      <div class="stage-head" style="padding-top:0">
+        <span class="stage-no">03</span><h2>作者确认了吗？</h2>
+        <span class="tag">_apply_author</span>
+      </div>
+      <div class="node key">
+        <b>确认不了作者 → 不猜，直接进「未整理」</b>
+        <small>sync_root/未整理/&lt;文件&gt;，等待人工再看</small>
+      </div>
+    </div>
+  </div>
+
+  <!-- 04 目标路径 + 冲突 -->
+  <div class="flow" style="margin-top:8px">
+    <div class="col-left">
+      <div class="rail-title">④ 计算目标路径<small>TARGET &amp; CONFLICT</small></div>
+    </div>
+    <div class="col-right">
+      <div class="stage-head" style="padding-top:0">
+        <span class="stage-no">04</span><h2>定目标路径 → 查冲突</h2>
+        <span class="tag">_target_path</span>
+      </div>
+      <div class="tree">
+        <div class="tree-row"><span class="br">├─</span><span class="path"><b>&lt;sync_root&gt;/mp3/&lt;作者&gt;/&lt;文件&gt;</b><span class="desc">　音频</span></span></div>
+        <div class="tree-row"><span class="br">├─</span><span class="path"><b>&lt;sync_root&gt;/mp4/&lt;作者&gt;/&lt;文件&gt;</b><span class="desc">　视频</span></span></div>
+        <div class="tree-row"><span class="br">└─</span><span class="path"><b>&lt;sync_root&gt;/未整理/&lt;文件&gt;</b><span class="desc">　作者无法确认</span></span></div>
+      </div>
+      <div class="decide" style="margin-top:16px">
+        <b>目标已存在且不是同一文件？</b>
+        <div class="branches">
+          <div class="branch take"><span class="branch-tag">是 → 冲突</span><div class="node" style="font-size:var(--fs-body)">action = skip，默认<b>不覆盖</b></div></div>
+          <div class="branch fall"><span class="branch-tag">否 → 可移动</span><div class="node" style="font-size:var(--fs-body)">action = move，进入待执行</div></div>
+        </div>
+      </div>
+      <div class="guard">
+        <span>越权防护：作者名清洗非法字符，commonpath 校验不得逃出 sync_root</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 05 生成计划 + 前端确认 -->
+  <div class="flow" style="margin-top:8px">
+    <div class="col-left">
+      <div class="rail-title">⑤ 生成计划 · 人工确认<small>PLAN → CONFIRM</small></div>
+      <div class="chain" style="margin-top:12px">
+        <div class="node"><b>写审计文件</b><small>log/organize_plan.json（原子写）</small></div>
+        <div class="node ghost center">此时文件<b>仍未移动</b></div>
+      </div>
+    </div>
+    <div class="col-right">
+      <div class="stage-head" style="padding-top:0">
+        <span class="stage-no">05</span><h2>Web「整理计划」页确认</h2>
+        <span class="tag">build_plan / get_plan</span>
+      </div>
+      <div class="node fn">
+        <b>展示计划表，等人工确认</b>
+        <small>列：类型 · 频道文件夹 · 作者 · 目标路径 · 状态；汇总：待执行 / 冲突 / 未整理 / 已执行 / 失败。支持按频道文件夹筛选，只执行当前筛选。</small>
+      </div>
+      <div class="guard">
+        <span>点「执行全部」或「执行当前筛选」才会真正移动文件</span>
+        <span>未安装 mutagen：跳过音频标签读写，仅提示 warning</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 06 执行 -->
+  <div class="flow" style="margin-top:8px">
+    <div class="col-left">
+      <div class="rail-title">⑥ 安全执行<small>EXECUTE</small></div>
+      <div class="node key" style="margin-top:12px">
+        <b>执行前先备份</b>
+        <small>&lt;sync_root&gt;/.organize_backup/&lt;时间戳&gt;/</small>
+      </div>
+    </div>
+    <div class="col-right">
+      <div class="stage-head" style="padding-top:0">
+        <span class="stage-no">06</span><h2>逐项执行 + 校验</h2>
+        <span class="tag">execute_plan / _execute_entry</span>
+      </div>
+      <div class="exec">
+        <span class="chip">备份源文件</span><span class="to">→</span>
+        <span class="chip">音频写标签（mp3/m4a/flac/mp4a）</span><span class="to">→</span>
+        <span class="chip">校验时长</span><span class="to">→</span>
+        <span class="chip warn">AAC 只移动不改标签</span>
+      </div>
+      <div class="exec" style="margin-top:10px">
+        <span class="chip">sha256 前后比对</span><span class="to">→</span>
+        <span class="chip">shutil.move 到目标</span><span class="to">→</span>
+        <span class="chip">校验目标 hash</span>
+      </div>
+      <div class="decide" style="margin-top:16px">
+        <b>任一步失败？</b>
+        <div class="branches">
+          <div class="branch take"><span class="branch-tag">失败 → 回滚</span><div class="node" style="font-size:var(--fs-body)">恢复备份、清理半成品，状态记 failed</div></div>
+          <div class="branch fall"><span class="branch-tag">成功 → 完成</span><div class="node" style="font-size:var(--fs-body)">状态记 done，出队、更新计划与审计文件</div></div>
+        </div>
+      </div>
+      <div class="guard">
+        <span>状态：planned → done / failed / skipped</span>
+        <span>结果文案：执行完成 成功 x · 失败 y · 跳过 z</span>
+      </div>
+    </div>
+  </div>
+
+  <footer class="note">
+    <div class="legend">
+      <span class="lg-fn"><i></i>关键函数节点</span>
+      <span class="lg-key"><i></i>判断结论</span>
+      <span class="lg-ghost"><i></i>状态 / 说明</span>
+    </div>
+    <div>依据源码：<span class="src">module/organizer.py</span> · <span class="src">module/web.py</span> · <span class="src">media_downloader.py</span>　|　整理默认关闭，需在 config.yaml 配置 organize.enable 与 organize.sync_root</div>
+  </footer>
+</div>
+</body>
+</html>
