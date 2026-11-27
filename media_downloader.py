@@ -695,8 +695,13 @@ async def finalize_download_task(
         and app.organize_config.enable
         and os.path.isfile(file_name)
     ):
+        message_caption = (
+            getattr(message, "caption", None) or getattr(message, "text", None) or ""
+        )
         organizer.enqueue_downloaded_file(
-            file_name, _get_chat_display_name(node.chat_id, message)
+            file_name,
+            _get_chat_display_name(node.chat_id, message),
+            caption=str(message_caption),
         )
 
     await report_bot_download_status(

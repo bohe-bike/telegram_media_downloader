@@ -1,6 +1,7 @@
 """Tests for the post-download organizer."""
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -235,4 +236,274 @@ class OrganizerTestCase(unittest.TestCase):
         self.assertIn("mutagen", entry["message"])
         self.assertTrue(
             os.path.isfile(os.path.join(self.sync_root, "mp3", "Alice", "song.mp3"))
+        )
+
+    def test_audio_without_tags_falls_back_to_filename_and_sets_tag_changes(self):
+        song = self._touch(os.path.join(self.downloads, "Alice - 雨声.mp3"))
+        organizer.enqueue_downloaded_file(song)
+
+        with mock.patch.object(organizer, "_read_audio_tags", return_value={}):
+            plan = organizer.build_plan()
+
+        entry = plan["entries"][0]
+        self.assertEqual("Alice", entry["author"])
+        self.assertEqual(0.7, entry["confidence"])
+        self.assertEqual(
+            os.path.join(self.sync_root, "mp3", "Alice", "Alice - 雨声.mp3"),
+            entry["target"],
+        )
+        self.assertEqual(
+            {"artist": "Alice", "albumartist": "Alice", "album": "Alice"},
+            entry["tag_changes"],
+        )
+
+    def test_audio_shared_prefix_falls_back_within_channel_folder(self):
+        self.config.scan_download_root = True
+        self.config.download_root = self.downloads
+        for name in ("Bob -01.flac", "Bob -02.flac"):
+            self._touch(os.path.join(self.downloads, "频道C", name))
+
+        with mock.patch.object(organizer, "_read_audio_tags", return_value={}):
+            plan = organizer.build_plan()
+
+        authors = {entry["filename"]: entry["author"] for entry in plan["entries"]}
+        self.assertEqual("Bob", authors["Bob -01.flac"])
+        self.assertEqual("Bob", authors["Bob -02.flac"])
+        self.assertEqual("Bob", plan["entries"][0]["tag_changes"]["artist"])
+
+    def test_filename_matches_configured_author_aliases(self):
+        self.config.author_aliases = {"小A": "Alice"}
+        video = self._touch(os.path.join(self.downloads, "【小A】夜雨.mp4"))
+        audio = self._touch(os.path.join(self.downloads, "夜雨 - 小A.mp3"))
+        organizer.enqueue_downloaded_file(video)
+        organizer.enqueue_downloaded_file(audio)
+
+        with mock.patch.object(organizer, "_read_audio_tags", return_value={}):
+            plan = organizer.build_plan()
+
+        by_name = {entry["filename"]: entry for entry in plan["entries"]}
+        self.assertEqual("Alice", by_name["【小A】夜雨.mp4"]["author"])
+        self.assertEqual(0.95, by_name["【小A】夜雨.mp4"]["confidence"])
+        self.assertEqual("Alice", by_name["夜雨 - 小A.mp3"]["author"])
+        self.assertEqual(0.95, by_name["夜雨 - 小A.mp3"]["confidence"])
+
+    def test_skips_noise_brackets_and_leading_dates_when_resolving_author(self):
+        v1 = self._touch(os.path.join(self.downloads, "【中字】【Alice】助眠.mp4"))
+        v2 = self._touch(os.path.join(self.downloads, "2026-11-27_01. Bob - 篝火.mp4"))
+        v3 = self._touch(os.path.join(self.downloads, "【1080P】雨声合集.mp4"))
+        v4 = self._touch(os.path.join(self.downloads, "ASMR - 助眠雨声.mp4"))
+        for path in (v1, v2, v3, v4):
+            organizer.enqueue_downloaded_file(path)
+
+        plan = organizer.build_plan()
+        by_name = {entry["filename"]: entry["author"] for entry in plan["entries"]}
+        self.assertEqual("Alice", by_name["【中字】【Alice】助眠.mp4"])
+        self.assertEqual("Bob", by_name["2026-11-27_01. Bob - 篝火.mp4"])
+        self.assertEqual("", by_name["【1080P】雨声合集.mp4"])
+        self.assertEqual("", by_name["ASMR - 助眠雨声.mp4"])
+
+    def test_pending_file_already_in_place_is_marked_skip_not_move(self):
+        self.config.scan_library_roots = True
+        pending_unknown = self._touch(
+            os.path.join(self.sync_root, "未整理", "神秘录音.mp3")
+        )
+        pending_rescuable = self._touch(
+            os.path.join(self.sync_root, "未整理", "Alice - 雨声.mp3")
+        )
+
+        with mock.patch.object(organizer, "_read_audio_tags", return_value={}):
+            plan = organizer.build_plan()
+
+        by_source = {entry["source"]: entry for entry in plan["entries"]}
+        self.assertEqual("skip", by_source[pending_unknown]["action"])
+        self.assertFalse(by_source[pending_unknown]["conflict"])
+        self.assertEqual("move", by_source[pending_rescuable]["action"])
+        self.assertEqual("Alice", by_source[pending_rescuable]["author"])
+        self.assertEqual(1, plan["summary"]["move"])
+        self.assertEqual(1, plan["summary"]["pending"])
+
+    def test_prefix_clustering_handles_mixed_authors_and_outliers(self):
+        self.config.scan_download_root = True
+        self.config.download_root = self.downloads
+        for name in (
+            "Alice -01.mp4",
+            "Alice -02.mp4",
+            "Bob_01.mkv",
+            "Bob_02.mkv",
+            "mystery.mov",
+        ):
+            self._touch(os.path.join(self.downloads, "混杂频道", name))
+
+        plan = organizer.build_plan()
+        by_name = {entry["filename"]: entry["author"] for entry in plan["entries"]}
+        self.assertEqual("Alice", by_name["Alice -01.mp4"])
+        self.assertEqual("Alice", by_name["Alice -02.mp4"])
+        self.assertEqual("Bob", by_name["Bob_01.mkv"])
+        self.assertEqual("Bob", by_name["Bob_02.mkv"])
+        self.assertEqual("", by_name["mystery.mov"])
+
+    def test_extended_audio_and_video_extensions_are_supported(self):
+        files = {
+            "Alice - clip.mkv": "video",
+            "Alice - clip.mov": "video",
+            "Alice - clip.webm": "video",
+            "Alice - clip.m4v": "video",
+            "Alice - voice.opus": "audio",
+            "Alice - voice.ogg": "audio",
+            "Alice - voice.wav": "audio",
+        }
+        for name in files:
+            organizer.enqueue_downloaded_file(
+                self._touch(os.path.join(self.downloads, name))
+            )
+
+        with mock.patch.object(organizer, "_read_audio_tags", return_value={}):
+            plan = organizer.build_plan()
+
+        kinds = {entry["filename"]: entry["kind"] for entry in plan["entries"]}
+        self.assertEqual(files, kinds)
+
+    def test_update_entry_author_persists_alias_and_channel_rules(self):
+        self.config.scan_download_root = True
+        self.config.download_root = self.downloads
+        f1 = self._touch(os.path.join(self.downloads, "单作者频道", "小A - 第一期.mp4"))
+        f2 = self._touch(os.path.join(self.downloads, "单作者频道", "小A - 第二期.mp4"))
+        f3 = self._touch(os.path.join(self.downloads, "单作者频道", "无名录音.mp3"))
+
+        with mock.patch.object(organizer, "_read_audio_tags", return_value={}):
+            plan = organizer.build_plan()
+            first = next(e for e in plan["entries"] if e["source"] == f1)
+            self.assertEqual("小A", first["author"])
+
+            res = organizer.update_entry_author(
+                first["id"],
+                "Alice",
+                save_alias="小A",
+                save_channel_rule=True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertIn("Alice", res["plan"]["known_authors"])
+
+            by_source = {e["source"]: e for e in res["plan"]["entries"]}
+            self.assertEqual("Alice", by_source[f1]["author"])
+            self.assertEqual("Alice", by_source[f2]["author"])
+            self.assertEqual("Alice", by_source[f3]["author"])
+
+            # Rebuilding from scratch after reset must remember both saved rules.
+            organizer.reset()
+            rebuilt = organizer.build_plan()
+            rebuilt_by_source = {e["source"]: e for e in rebuilt["entries"]}
+            self.assertEqual("Alice", rebuilt_by_source[f1]["author"])
+            self.assertEqual("Alice", rebuilt_by_source[f2]["author"])
+            self.assertEqual("Alice", rebuilt_by_source[f3]["author"])
+
+    def test_caption_resolves_author_and_persists_across_restart(self):
+        self.config.scan_download_root = True
+        self.config.download_root = self.downloads
+        os.makedirs(os.path.join(self.sync_root, "mp4", "Bob"))
+
+        f1 = self._touch(os.path.join(self.downloads, "频道D", "video_001.mp4"))
+        f2 = self._touch(os.path.join(self.downloads, "频道D", "video_002.mp4"))
+        organizer.enqueue_downloaded_file(f1, "频道D", caption="今日更新\nCV：Alice\n#助眠")
+        organizer.enqueue_downloaded_file(f2, "频道D", caption="夜间精选 #Bob #1080P")
+
+        plan = organizer.build_plan()
+        by_source = {e["source"]: e for e in plan["entries"]}
+        self.assertEqual("Alice", by_source[f1]["author"])
+        self.assertEqual("Bob", by_source[f2]["author"])
+
+        # Simulate restart: clear in-memory state and rebuild from disk + meta cache.
+        organizer.reset()
+        rebuilt = organizer.build_plan()
+        rebuilt_by_source = {e["source"]: e for e in rebuilt["entries"]}
+        self.assertEqual("Alice", rebuilt_by_source[f1]["author"])
+        self.assertEqual("Bob", rebuilt_by_source[f2]["author"])
+
+    def test_tag_failure_fallback_still_moves_restored_file(self):
+        song = self._touch(os.path.join(self.downloads, "song.mp3"), b"audio-data")
+        organizer.enqueue_downloaded_file(song)
+
+        with mock.patch.object(organizer, "MutagenFile", object()), mock.patch.object(
+            organizer, "_read_audio_tags", return_value={"artist": "Alice"}
+        ), mock.patch.object(
+            organizer, "_write_audio_tags", return_value=(False, "corrupt header")
+        ):
+            organizer.build_plan()
+            result = organizer.execute_plan(fallback_move_on_tag_error=True)
+
+        self.assertTrue(result["ok"])
+        target = os.path.join(self.sync_root, "mp3", "Alice", "song.mp3")
+        self.assertTrue(os.path.isfile(target))
+        self.assertFalse(os.path.exists(song))
+        with open(target, "rb") as moved:
+            self.assertEqual(b"audio-data", moved.read())
+        entry = result["plan"]["entries"][0]
+        self.assertEqual("done", entry["status"])
+        self.assertIn("降级仅移动", entry["message"])
+
+    def test_conflict_dedupe_and_rename_policies(self):
+        dup_src = self._touch(os.path.join(self.downloads, "Alice - same.mp4"), b"identical")
+        dup_dst = self._touch(
+            os.path.join(self.sync_root, "mp4", "Alice", "Alice - same.mp4"), b"identical"
+        )
+        diff_src = self._touch(os.path.join(self.downloads, "Alice - diff.mp4"), b"new-ver")
+        diff_dst = self._touch(
+            os.path.join(self.sync_root, "mp4", "Alice", "Alice - diff.mp4"), b"old-ver"
+        )
+        organizer.enqueue_downloaded_file(dup_src)
+        organizer.enqueue_downloaded_file(diff_src)
+
+        plan = organizer.build_plan()
+        by_src = {e["source"]: e for e in plan["entries"]}
+        self.assertTrue(by_src[dup_src]["conflict"])
+        self.assertTrue(by_src[dup_src]["duplicate"])
+        self.assertTrue(by_src[diff_src]["conflict"])
+        self.assertFalse(by_src[diff_src]["duplicate"])
+
+        # Dedupe removes identical source (with backup) and skips different conflict.
+        dedupe_res = organizer.execute_plan(
+            entry_ids=[by_src[dup_src]["id"]], conflict_policy="dedupe"
+        )
+        self.assertTrue(dedupe_res["ok"])
+        self.assertFalse(os.path.exists(dup_src))
+        self.assertTrue(os.path.isfile(dup_dst))
+
+        # Rename moves differing conflict to " (1)" without overwriting existing target.
+        rename_res = organizer.execute_plan(
+            entry_ids=[by_src[diff_src]["id"]], conflict_policy="rename"
+        )
+        self.assertTrue(rename_res["ok"])
+        renamed_dst = os.path.join(self.sync_root, "mp4", "Alice", "Alice - diff (1).mp4")
+        self.assertTrue(os.path.isfile(renamed_dst))
+        with open(diff_dst, "rb") as existing:
+            self.assertEqual(b"old-ver", existing.read())
+        with open(renamed_dst, "rb") as renamed:
+            self.assertEqual(b"new-ver", renamed.read())
+
+    def test_start_execute_plan_runs_async_and_reports_progress(self):
+        v1 = self._touch(os.path.join(self.downloads, "Alice - 01.mp4"), b"v1")
+        v2 = self._touch(os.path.join(self.downloads, "Alice - 02.mp4"), b"v2")
+        organizer.enqueue_downloaded_file(v1)
+        organizer.enqueue_downloaded_file(v2)
+        organizer.build_plan()
+
+        started = organizer.start_execute_plan()
+        self.assertTrue(started["ok"])
+        self.assertTrue(started["started"])
+
+        deadline = time.time() + 5.0
+        status = organizer.get_execute_status()
+        while status["running"] and time.time() < deadline:
+            time.sleep(0.02)
+            status = organizer.get_execute_status()
+
+        self.assertFalse(status["running"])
+        self.assertEqual(2, status["total"])
+        self.assertEqual(2, status["done"])
+        self.assertEqual(0, status["failed"])
+        self.assertTrue(
+            os.path.isfile(os.path.join(self.sync_root, "mp4", "Alice", "Alice - 01.mp4"))
+        )
+        self.assertTrue(
+            os.path.isfile(os.path.join(self.sync_root, "mp4", "Alice", "Alice - 02.mp4"))
         )
