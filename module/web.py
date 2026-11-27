@@ -2,10 +2,19 @@
 
 import logging
 import os
+import secrets
 import threading
 
-from flask import Flask, jsonify, render_template, request
-from flask_login import LoginManager, UserMixin, login_required, login_user
+from flask import Flask, jsonify, redirect, request, send_from_directory
+from flask_login import (
+    LoginManager,
+    UserMixin,
+    current_user,
+    login_required,
+    login_user,
+    logout_user,
+)
+from werkzeug.utils import safe_join
 
 import utils
 from module import organizer
@@ -22,9 +31,6 @@ from utils.format import format_byte
 
 log = logging.getLogger("werkzeug")
 log.setLevel(logging.ERROR)
-
-import os
-import secrets
 
 _flask_app = Flask(__name__)
 
@@ -140,28 +146,73 @@ def login():
 
         return jsonify({"code": "0"})
 
-    return render_template("login.html")
+    return redirect("/app/")
+
+
+@_flask_app.route("/auth_status")
+def auth_status():
+    """返回是否需要登录 / 当前是否已登录（供 React 前端探测）。"""
+    if _flask_app.config.get("LOGIN_DISABLED") or not web_login_users:
+        return jsonify({"login_required": False, "authenticated": True})
+
+    return jsonify(
+        {"login_required": True, "authenticated": bool(current_user.is_authenticated)}
+    )
+
+
+@_flask_app.route("/logout", methods=["POST", "GET"])
+def logout():
+    """退出登录。"""
+    logout_user()
+    if request.method == "POST":
+        return jsonify({"ok": True})
+    return redirect("/app/")
+
+
+def _app_dir() -> str:
+    """React 前端构建产物目录（module/static/app）。"""
+    return os.path.join(os.path.dirname(__file__), "static", "app")
 
 
 @_flask_app.route("/")
-@login_required
 def index():
-    """Index html"""
-    return render_template(
-        "index.html",
-        download_state=(
-            "pause" if get_download_state() is DownloadState.Downloading else "continue"
-        ),
-    )
+    """Index：跳转到新的 React 前端。"""
+    return redirect("/app/")
+
+
+@_flask_app.route("/app/")
+@_flask_app.route("/app/<path:path>")
+def react_app(path: str = ""):
+    """托管 React SPA（history 路由回退到 index.html）。
+
+    前端自身通过 /auth_status 区分登录态；这里的静态资源不做登录拦截，
+    接口层仍由 @login_required 保护。
+    """
+    app_dir = _app_dir()
+    index_file = os.path.join(app_dir, "index.html")
+    if not os.path.isfile(index_file):
+        return (
+            "前端尚未构建。请先运行 `cd webui && npm run build` 生成 module/static/app。",
+            503,
+        )
+    # 静态资源存在就直接返回，否则回退到 index.html 交给前端路由
+    if path:
+        safe_path = safe_join(app_dir, path)
+        if safe_path and os.path.isfile(safe_path):
+            return send_from_directory(app_dir, path)
+    return send_from_directory(app_dir, "index.html")
 
 
 @_flask_app.route("/get_download_status")
 @login_required
 def get_download_speed():
-    """Get download speed"""
+    """Get download speed and state"""
+    is_paused = get_download_state() is DownloadState.StopDownload
     return jsonify(
         download_speed=format_byte(get_total_download_speed()) + "/s",
         upload_speed="0.00 B/s",
+        download_state="continue" if is_paused else "pause",
+        is_paused=is_paused,
     )
 
 
@@ -305,7 +356,7 @@ def refresh_organize_plan():
 @_flask_app.route("/execute_organize_plan", methods=["POST"])
 @login_required
 def execute_organize_plan():
-    """Execute planned organize entries."""
+    """Execute planned organize entries (sync by default, or async with progress)."""
     payload = request.get_json(silent=True) or {}
     entry_ids = (
         payload.get("entry_ids")
@@ -315,4 +366,57 @@ def execute_organize_plan():
     )
     if entry_ids:
         entry_ids = [str(entry_id) for entry_id in entry_ids]
-    return jsonify(organizer.execute_plan(entry_ids=entry_ids))
+
+    conflict_policy = payload.get("conflict_policy")
+    fallback_tag = payload.get("fallback_move_on_tag_error")
+    run_async = bool(payload.get("async", False))
+
+    if run_async:
+        return jsonify(
+            organizer.start_execute_plan(
+                entry_ids=entry_ids,
+                conflict_policy=conflict_policy,
+                fallback_move_on_tag_error=fallback_tag,
+            )
+        )
+
+    return jsonify(
+        organizer.execute_plan(
+            entry_ids=entry_ids,
+            conflict_policy=conflict_policy,
+            fallback_move_on_tag_error=fallback_tag,
+        )
+    )
+
+
+@_flask_app.route("/get_organize_execute_status")
+@login_required
+def get_organize_execute_status():
+    """Return live progress for background organize execution."""
+    return jsonify(
+        {
+            "job": organizer.get_execute_status(),
+            "plan": organizer.get_plan(rebuild=False),
+        }
+    )
+
+
+@_flask_app.route("/update_organize_entry", methods=["POST"])
+@login_required
+def update_organize_entry():
+    """Manually update an organize plan entry's author and optionally save rules."""
+    payload = request.get_json(silent=True) or {}
+    entry_id = str(payload.get("entry_id") or "").strip()
+    if not entry_id:
+        return jsonify({"ok": False, "message": "缺少 entry_id"}), 400
+    author = str(payload.get("author") or "")
+    save_alias = str(payload.get("save_alias") or "")
+    save_channel_rule = bool(payload.get("save_channel_rule", False))
+    return jsonify(
+        organizer.update_entry_author(
+            entry_id=entry_id,
+            author=author,
+            save_alias=save_alias,
+            save_channel_rule=save_channel_rule,
+        )
+    )
