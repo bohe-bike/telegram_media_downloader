@@ -1,0 +1,156 @@
+import { useCallback, useEffect, useState } from 'react'
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { AppShell } from './components/AppShell'
+import { DashboardPage } from './pages/DashboardPage'
+import { ResultsPage } from './pages/ResultsPage'
+import { OrganizePage } from './pages/OrganizePage'
+import { SettingsPage } from './pages/SettingsPage'
+import { LoginPage } from './pages/LoginPage'
+import { api, AuthRequiredError, probeAuth } from './api/client'
+import type { DownloadSummary } from './api/types'
+import { useTheme } from './lib/useTheme'
+
+type AuthState = 'checking' | 'authenticated' | 'login_required' | 'open'
+
+const EMPTY_SUMMARY: DownloadSummary = { total: 0, queued: 0, retrying: 0, downloading: 0, success: 0, failed: 0, skipped: 0 }
+
+function AppInner() {
+  const { theme, setTheme } = useTheme()
+  const [auth, setAuth] = useState<AuthState>('checking')
+  const [summary, setSummary] = useState<DownloadSummary>(EMPTY_SUMMARY)
+  const [speed, setSpeed] = useState('0.00 B/s')
+  const [uploadSpeed, setUploadSpeed] = useState('0.00 B/s')
+  const [downloadState, setDownloadState] = useState<'pause' | 'continue'>('pause')
+  const [organizeCount, setOrganizeCount] = useState(0)
+  const [resultsCount, setResultsCount] = useState(0)
+
+  const onAuthRequired = useCallback(() => setAuth('login_required'), [])
+
+  // 初始认证探测
+  useEffect(() => {
+    probeAuth().then(setAuth)
+  }, [])
+
+  // 全局速度 / 暂停状态轮询
+  useEffect(() => {
+    if (auth !== 'authenticated' && auth !== 'open') return
+    let alive = true
+    const tick = async () => {
+      try {
+        const st = await api.getStatus()
+        if (!alive) return
+        setSpeed(st.download_speed)
+        setUploadSpeed(st.upload_speed)
+        if (st.download_state === 'pause' || st.download_state === 'continue') {
+          setDownloadState(st.download_state)
+        }
+      } catch (e) {
+        if (alive && e instanceof AuthRequiredError) onAuthRequired()
+      }
+    }
+    tick()
+    const id = window.setInterval(tick, 1000)
+    return () => { alive = false; window.clearInterval(id) }
+  }, [auth, onAuthRequired])
+
+  // 任务结果与整理计划计数（侧栏 badge）——低频刷新
+  useEffect(() => {
+    if (auth !== 'authenticated' && auth !== 'open') return
+    let alive = true
+    const tick = async () => {
+      try {
+        const [list, plan] = await Promise.all([
+          api.getDownloadList(true),
+          api.getOrganizePlan().catch(() => null),
+        ])
+        if (!alive) return
+        setResultsCount(list.length)
+        if (plan) {
+          setOrganizeCount(plan.summary.move + plan.summary.conflict + plan.summary.pending)
+        }
+      } catch (e) {
+        if (alive && e instanceof AuthRequiredError) onAuthRequired()
+      }
+    }
+    tick()
+    const id = window.setInterval(tick, 5000)
+    return () => { alive = false; window.clearInterval(id) }
+  }, [auth, onAuthRequired])
+
+  const onSummary = useCallback((s: DownloadSummary) => {
+    setSummary(s)
+  }, [])
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout()
+    } finally {
+      setAuth('login_required')
+    }
+  }, [])
+
+  if (auth === 'checking') {
+    return (
+      <div style={{ display: 'grid', placeItems: 'center', minHeight: '100vh', color: 'var(--text-faint)' }}>
+        正在连接…
+      </div>
+    )
+  }
+
+  if (auth === 'login_required') {
+    return (
+      <LoginPage
+        theme={theme}
+        setTheme={setTheme}
+        onSuccess={() => { setAuth('checking'); probeAuth().then(setAuth) }}
+      />
+    )
+  }
+
+  const counts = {
+    active: summary.downloading + summary.queued + summary.retrying,
+    results: resultsCount,
+    organize: organizeCount,
+  }
+  const systemStatus = {
+    paused: downloadState === 'continue',
+    downloading: summary.downloading,
+    queued: summary.queued,
+    completed: summary.success + summary.failed + summary.skipped,
+  }
+
+  return (
+    <AppShell
+      theme={theme}
+      setTheme={setTheme}
+      counts={counts}
+      systemStatus={systemStatus}
+      onLogout={auth === 'authenticated' ? handleLogout : undefined}
+    >
+      <Routes>
+        <Route path="/" element={
+          <DashboardPage
+            speed={speed}
+            uploadSpeed={uploadSpeed}
+            onSummary={onSummary}
+            onStateChange={setDownloadState}
+            downloadState={downloadState}
+            onAuthRequired={onAuthRequired}
+          />
+        } />
+        <Route path="/results" element={<ResultsPage onAuthRequired={onAuthRequired} />} />
+        <Route path="/organize" element={<OrganizePage onAuthRequired={onAuthRequired} onCount={setOrganizeCount} />} />
+        <Route path="/settings" element={<SettingsPage />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </AppShell>
+  )
+}
+
+export default function App() {
+  return (
+    <BrowserRouter basename="/app">
+      <AppInner />
+    </BrowserRouter>
+  )
+}
