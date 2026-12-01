@@ -1,11 +1,22 @@
 """web ui for media download"""
 
+import json
 import logging
 import os
 import secrets
 import threading
+from typing import Callable, Optional, Tuple
 
-from flask import Flask, jsonify, redirect, request, send_from_directory
+from flask import (
+    Flask,
+    Response,
+    jsonify,
+    redirect,
+    request,
+    send_file,
+    send_from_directory,
+    stream_with_context,
+)
 from flask_login import (
     LoginManager,
     UserMixin,
@@ -17,13 +28,14 @@ from flask_login import (
 from werkzeug.utils import safe_join
 
 import utils
-from module import organizer
+from module import organizer, web_log
 from module.app import Application
 from module.download_stat import (
     DownloadState,
     get_download_result,
     get_download_state,
     get_total_download_speed,
+    request_cancel_download,
     set_download_state,
 )
 from utils.crypto import AesBase64
@@ -39,6 +51,8 @@ _login_manager = LoginManager()
 _login_manager.login_view = "login"
 _login_manager.init_app(_flask_app)
 web_login_users: dict = {}
+_bound_app: Optional[Application] = None
+_retry_handler: Optional[Callable[[str, int], Tuple[bool, str]]] = None
 deAesCrypt = AesBase64(
     os.environ.get("TDL_AES_KEY", "1234123412ABCDEF"),
     os.environ.get("TDL_AES_IV", "ABCDEF1234123412"),
@@ -75,6 +89,20 @@ def get_flask_app() -> Flask:
     return _flask_app
 
 
+def bind_app(app: Optional[Application]) -> None:
+    """Bind the running Application instance for settings and task operations."""
+    global _bound_app
+    _bound_app = app
+
+
+def register_retry_handler(
+    handler: Optional[Callable[[str, int], Tuple[bool, str]]]
+) -> None:
+    """Register callback used by the Web UI to requeue a failed download."""
+    global _retry_handler
+    _retry_handler = handler
+
+
 def run_web_server(app: Application):
     """
     Runs a web server using the Flask framework.
@@ -97,6 +125,8 @@ def init_web(app: Application):
         None.
     """
     global web_login_users
+    bind_app(app)
+    web_log.install_log_sink()
     if not app.organize_config.download_root:
         app.organize_config.download_root = app.save_path
     organizer.configure(app.organize_config)
@@ -419,4 +449,435 @@ def update_organize_entry():
             save_alias=save_alias,
             save_channel_rule=save_channel_rule,
         )
+    )
+
+
+@_flask_app.route("/preview_organize_entry/<entry_id>")
+@login_required
+def preview_organize_entry(entry_id: str):
+    """Stream an audio/video file belonging to the current organize plan (Range supported)."""
+    found = organizer.get_entry_source_path(entry_id)
+    if not found:
+        return jsonify({"ok": False, "message": "未找到可预览的媒体文件"}), 404
+    file_path, _ = found
+    return send_file(file_path, conditional=True)
+
+
+@_flask_app.route("/get_organize_rules")
+@login_required
+def get_organize_rules():
+    """Return persisted author alias and channel default rules."""
+    return jsonify(organizer.get_rules())
+
+
+@_flask_app.route("/save_organize_rule", methods=["POST"])
+@login_required
+def save_organize_rule():
+    """Add or update an author alias or channel default author rule."""
+    payload = request.get_json(silent=True) or {}
+    rule_type = str(payload.get("rule_type") or "")
+    key = str(payload.get("key") or "")
+    value = str(payload.get("value") or "")
+    result = organizer.upsert_rule(rule_type, key, value)
+    return jsonify(result), (200 if result["ok"] else 400)
+
+
+@_flask_app.route("/delete_organize_rule", methods=["POST"])
+@login_required
+def delete_organize_rule():
+    """Delete a persisted author alias or channel default author rule."""
+    payload = request.get_json(silent=True) or {}
+    rule_type = str(payload.get("rule_type") or "")
+    key = str(payload.get("key") or "")
+    result = organizer.delete_rule(rule_type, key)
+    return jsonify(result), (200 if result["ok"] else 400)
+
+
+@_flask_app.route("/get_organize_backups")
+@login_required
+def get_organize_backups():
+    """List organizer backup batches and total disk usage."""
+    return jsonify(organizer.list_backups())
+
+
+@_flask_app.route("/rollback_organize_backup", methods=["POST"])
+@login_required
+def rollback_organize_backup():
+    """Restore files from a specific organizer backup batch."""
+    payload = request.get_json(silent=True) or {}
+    batch_id = str(payload.get("batch_id") or "").strip()
+    if not batch_id:
+        return jsonify({"ok": False, "message": "缺少 batch_id"}), 400
+    result = organizer.rollback_backup(batch_id)
+    return jsonify(result), (200 if result["ok"] else 400)
+
+
+@_flask_app.route("/cleanup_organize_backups", methods=["POST"])
+@login_required
+def cleanup_organize_backups():
+    """Remove a specific backup batch or batches older than N days."""
+    payload = request.get_json(silent=True) or {}
+    batch_id = str(payload.get("batch_id") or "").strip()
+    older_than_days = payload.get("older_than_days")
+    if older_than_days is not None:
+        try:
+            older_than_days = int(older_than_days)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "message": "older_than_days 必须为整数"}), 400
+    result = organizer.cleanup_backups(
+        batch_id=batch_id,
+        older_than_days=older_than_days,
+    )
+    return jsonify(result), (200 if result["ok"] else 400)
+
+
+@_flask_app.route("/get_logs")
+@login_required
+def get_logs():
+    """Query buffered runtime logs."""
+    try:
+        limit = int(request.args.get("limit", 200))
+    except ValueError:
+        limit = 200
+    try:
+        after_seq = int(request.args.get("after_seq", 0))
+    except ValueError:
+        after_seq = 0
+    level = request.args.get("level", "")
+    query = request.args.get("q", "")
+    return jsonify(
+        web_log.get_logs(limit=limit, level=level, query=query, after_seq=after_seq)
+    )
+
+
+@_flask_app.route("/stream_logs")
+@login_required
+def stream_logs():
+    """Stream runtime logs as Server-Sent Events (SSE)."""
+    try:
+        cursor = int(request.args.get("after_seq", 0))
+    except ValueError:
+        cursor = 0
+
+    @stream_with_context
+    def _generate():
+        nonlocal cursor
+        initial = web_log.get_logs(limit=200, after_seq=cursor)
+        for item in initial["logs"]:
+            cursor = max(cursor, item["seq"])
+            yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+        while True:
+            new_items = web_log.wait_for_logs(cursor, timeout=15.0)
+            if not new_items:
+                yield ": keepalive\n\n"
+                continue
+            for item in new_items:
+                cursor = max(cursor, item["seq"])
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+
+    return Response(
+        _generate(),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@_flask_app.route("/clear_logs", methods=["POST"])
+@login_required
+def clear_logs():
+    """Clear the in-memory runtime log buffer."""
+    web_log.clear_logs()
+    return jsonify({"ok": True})
+
+
+@_flask_app.route("/cancel_download_task", methods=["POST"])
+@login_required
+def cancel_download_task():
+    """Cancel a single active download task."""
+    payload = request.get_json(silent=True) or {}
+    chat = payload.get("chat")
+    msg_id = payload.get("id")
+    if chat is None or msg_id is None:
+        return jsonify({"ok": False, "message": "缺少 chat 或 id"}), 400
+    try:
+        msg_id_int = int(msg_id)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "message": "无效的 id"}), 400
+
+    cancelled = request_cancel_download(chat, msg_id_int)
+    web_log.append_log(
+        "WARNING",
+        f"Web requested cancellation for chat={chat} message={msg_id_int}",
+        "module.web:cancel_download_task",
+    )
+    return jsonify(
+        {
+            "ok": True,
+            "cancelled": cancelled,
+            "message": f"已取消任务 Message[{msg_id_int}]" if cancelled else "已登记取消标记",
+        }
+    )
+
+
+@_flask_app.route("/retry_download_task", methods=["POST"])
+@login_required
+def retry_download_task():
+    """Retry one or more failed download tasks."""
+    payload = request.get_json(silent=True) or {}
+    items = payload.get("items")
+    if not items and payload.get("chat") is not None and payload.get("id") is not None:
+        items = [{"chat": payload["chat"], "id": payload["id"]}]
+    if not isinstance(items, list) or not items:
+        return jsonify({"ok": False, "message": "缺少待重试的任务列表"}), 400
+
+    succeeded = 0
+    failed = 0
+    messages = []
+    for item in items:
+        chat = item.get("chat")
+        msg_id = item.get("id")
+        if chat is None or msg_id is None:
+            failed += 1
+            continue
+        try:
+            msg_id_int = int(msg_id)
+        except (TypeError, ValueError):
+            failed += 1
+            continue
+
+        if _retry_handler is not None:
+            ok, msg = _retry_handler(str(chat), msg_id_int)
+        elif _bound_app is not None:
+            ok = False
+            msg = f"未找到频道 {chat} 的下载配置"
+            for cfg_chat_id, chat_cfg in _bound_app.chat_download_config.items():
+                if str(cfg_chat_id) == str(chat):
+                    if msg_id_int not in chat_cfg.ids_to_retry:
+                        chat_cfg.ids_to_retry.append(msg_id_int)
+                    ok = True
+                    msg = f"已加入待重试列表 Message[{msg_id_int}]"
+                    break
+        else:
+            ok = False
+            msg = "当前为独立预览模式，未连接下载器"
+
+        if ok:
+            succeeded += 1
+        else:
+            failed += 1
+        messages.append(msg)
+
+    web_log.append_log(
+        "INFO",
+        f"Web retry requested: total={len(items)}, queued={succeeded}, failed={failed}",
+        "module.web:retry_download_task",
+    )
+    return jsonify(
+        {
+            "ok": succeeded > 0,
+            "queued": succeeded,
+            "failed": failed,
+            "message": messages[0]
+            if len(messages) == 1
+            else f"已提交重试：成功 {succeeded}，未匹配 {failed}",
+        }
+    )
+
+
+def _serialize_settings() -> dict:
+    org = organizer.get_config()
+    app = _bound_app
+    proxy = getattr(app, "proxy", {}) if app else {}
+    cloud = getattr(app, "cloud_drive_config", None) if app else None
+
+    return {
+        "version": utils.__version__,
+        "can_save": bool(app is not None and getattr(app, "config_file", "")),
+        "general": {
+            "save_path": getattr(app, "save_path", "") if app else "",
+            "max_download_task": int(getattr(app, "max_download_task", 5)) if app else 5,
+            "failed_download_retry_count": int(
+                getattr(app, "failed_download_retry_count", 2)
+            )
+            if app
+            else 2,
+            "failed_download_retry_interval": int(
+                getattr(app, "failed_download_retry_interval", 30)
+            )
+            if app
+            else 30,
+            "download_media_timeout": int(getattr(app, "download_media_timeout", 3600))
+            if app
+            else 3600,
+        },
+        "proxy": {
+            "enabled": bool(proxy and proxy.get("hostname")),
+            "scheme": str(proxy.get("scheme", "socks5")) if isinstance(proxy, dict) else "socks5",
+            "hostname": str(proxy.get("hostname", "")) if isinstance(proxy, dict) else "",
+            "port": int(proxy.get("port", 0) or 0) if isinstance(proxy, dict) else 0,
+        },
+        "organize": {
+            "enable": bool(org.enable),
+            "sync_root": org.sync_root or "",
+            "download_root": org.download_root or "",
+            "audio_dir": org.audio_dir or "mp3",
+            "video_dir": org.video_dir or "mp4",
+            "pending_dir": org.pending_dir or "未整理",
+            "backup_dir": org.backup_dir or ".organize_backup",
+            "write_audio_tags": bool(org.write_audio_tags),
+            "fallback_move_on_tag_error": bool(org.fallback_move_on_tag_error),
+            "conflict_policy": org.conflict_policy or "skip",
+            "auto_learn_aliases": bool(org.auto_learn_aliases),
+            "scan_library_roots": bool(org.scan_library_roots),
+            "scan_download_root": bool(org.scan_download_root),
+            "source_markers": list(org.source_markers or []),
+        },
+        "cloud_drive": {
+            "enable_upload_file": bool(cloud.enable_upload_file) if cloud else False,
+            "upload_adapter": str(cloud.upload_adapter) if cloud else "rclone",
+            "remote_dir": str(cloud.remote_dir) if cloud else "",
+        },
+    }
+
+
+@_flask_app.route("/get_settings")
+@login_required
+def get_settings():
+    """Return safe runtime settings for the Settings HUD page."""
+    return jsonify(_serialize_settings())
+
+
+@_flask_app.route("/save_settings", methods=["POST"])
+@login_required
+def save_settings():
+    """Update organize and download runtime settings and persist to config.yaml."""
+    payload = request.get_json(silent=True) or {}
+    org = organizer.get_config()
+    app = _bound_app
+
+    org_in = payload.get("organize")
+    if isinstance(org_in, dict):
+        if "enable" in org_in:
+            org.enable = bool(org_in["enable"])
+        if "sync_root" in org_in:
+            org.sync_root = str(org_in["sync_root"] or "").strip()
+        if "download_root" in org_in:
+            org.download_root = str(org_in["download_root"] or "").strip()
+        if org_in.get("audio_dir"):
+            org.audio_dir = str(org_in["audio_dir"]).strip()
+        if org_in.get("video_dir"):
+            org.video_dir = str(org_in["video_dir"]).strip()
+        if org_in.get("pending_dir"):
+            org.pending_dir = str(org_in["pending_dir"]).strip()
+        if org_in.get("backup_dir"):
+            org.backup_dir = str(org_in["backup_dir"]).strip()
+        if "write_audio_tags" in org_in:
+            org.write_audio_tags = bool(org_in["write_audio_tags"])
+        if "fallback_move_on_tag_error" in org_in:
+            org.fallback_move_on_tag_error = bool(org_in["fallback_move_on_tag_error"])
+        if "conflict_policy" in org_in:
+            policy = str(org_in["conflict_policy"] or "").strip().lower()
+            if policy in organizer.VALID_CONFLICT_POLICIES:
+                org.conflict_policy = policy
+        if "auto_learn_aliases" in org_in:
+            org.auto_learn_aliases = bool(org_in["auto_learn_aliases"])
+        if "scan_library_roots" in org_in:
+            org.scan_library_roots = bool(org_in["scan_library_roots"])
+        if "scan_download_root" in org_in:
+            org.scan_download_root = bool(org_in["scan_download_root"])
+        if isinstance(org_in.get("source_markers"), list):
+            org.source_markers = [
+                str(m).strip() for m in org_in["source_markers"] if str(m).strip()
+            ]
+        organizer.configure(org)
+
+    gen_in = payload.get("general")
+    if app is not None and isinstance(gen_in, dict):
+        if "max_download_task" in gen_in:
+            try:
+                app.max_download_task = max(1, min(int(gen_in["max_download_task"]), 64))
+            except (TypeError, ValueError):
+                pass
+        if "failed_download_retry_count" in gen_in:
+            try:
+                app.failed_download_retry_count = max(
+                    0, min(int(gen_in["failed_download_retry_count"]), 20)
+                )
+            except (TypeError, ValueError):
+                pass
+        if "failed_download_retry_interval" in gen_in:
+            try:
+                app.failed_download_retry_interval = max(
+                    1, min(int(gen_in["failed_download_retry_interval"]), 3600)
+                )
+            except (TypeError, ValueError):
+                pass
+        if "download_media_timeout" in gen_in:
+            try:
+                app.download_media_timeout = max(
+                    0, min(int(gen_in["download_media_timeout"]), 86400)
+                )
+            except (TypeError, ValueError):
+                pass
+
+    persisted = False
+    if app is not None:
+        if isinstance(app.config, dict):
+            app.config["max_download_task"] = app.max_download_task
+            app.config["failed_download_retry_count"] = app.failed_download_retry_count
+            app.config["failed_download_retry_interval"] = app.failed_download_retry_interval
+            app.config["download_media_timeout"] = app.download_media_timeout
+            org_cfg = app.config.get("organize")
+            if not isinstance(org_cfg, dict):
+                org_cfg = {}
+                app.config["organize"] = org_cfg
+            org_cfg["enable"] = org.enable
+            org_cfg["sync_root"] = org.sync_root
+            org_cfg["download_root"] = org.download_root
+            org_cfg["audio_dir"] = org.audio_dir
+            org_cfg["video_dir"] = org.video_dir
+            org_cfg["pending_dir"] = org.pending_dir
+            org_cfg["backup_dir"] = org.backup_dir
+            org_cfg["write_audio_tags"] = org.write_audio_tags
+            org_cfg["fallback_move_on_tag_error"] = org.fallback_move_on_tag_error
+            org_cfg["conflict_policy"] = org.conflict_policy
+            org_cfg["auto_learn_aliases"] = org.auto_learn_aliases
+            org_cfg["scan_library_roots"] = org.scan_library_roots
+            org_cfg["scan_download_root"] = org.scan_download_root
+            org_cfg["source_markers"] = list(org.source_markers)
+        if getattr(app, "config_file", "") and os.path.isfile(app.config_file):
+            try:
+                app.update_config(False)
+                persisted = True
+            except Exception as exc:
+                web_log.append_log(
+                    "ERROR",
+                    f"Failed to persist config.yaml: {exc}",
+                    "module.web:save_settings",
+                )
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "message": f"内存已更新，但写入配置文件失败: {exc}",
+                            "settings": _serialize_settings(),
+                        }
+                    ),
+                    500,
+                )
+
+    web_log.append_log(
+        "INFO",
+        f"Settings updated via Web UI (persisted={persisted})",
+        "module.web:save_settings",
+    )
+    return jsonify(
+        {
+            "ok": True,
+            "persisted": persisted,
+            "message": "设置已保存并写入 config.yaml（整理配置已即时生效）"
+            if persisted
+            else "设置已在当前会话生效",
+            "settings": _serialize_settings(),
+        }
     )

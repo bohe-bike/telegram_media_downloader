@@ -19,6 +19,7 @@ class DownloadState(Enum):
 
 _download_result: dict = {}
 _download_result_lock = RLock()
+_cancelled_downloads: set = set()
 _total_download_speed: int = 0
 _total_download_size: int = 0
 _last_download_time: float = time.time()
@@ -212,6 +213,43 @@ def set_download_state(state: DownloadState):
     _download_state = state
 
 
+def request_cancel_download(chat_id, message_id) -> bool:
+    """Mark an active download for cancellation and immediately reflect it in status."""
+    key = (str(chat_id), int(message_id))
+    found = False
+    with _download_result_lock:
+        _cancelled_downloads.add(key)
+        for cid, messages in _download_result.items():
+            if str(cid) != key[0]:
+                continue
+            item = messages.get(key[1]) or messages.get(str(key[1]))
+            if item and item.get("is_active", item["down_byte"] != item["total_size"]):
+                now = time.time()
+                item["is_active"] = False
+                item["state"] = "failed"
+                item["reason"] = "用户手动取消"
+                item["download_speed"] = 0
+                item["finished_at"] = now
+                item["updated_at"] = now
+                found = True
+                break
+    return found
+
+
+def is_download_cancelled(chat_id, message_id) -> bool:
+    """Return True if a specific message download was cancelled from the UI."""
+    key = (str(chat_id), int(message_id))
+    with _download_result_lock:
+        return key in _cancelled_downloads
+
+
+def clear_download_cancelled(chat_id, message_id) -> None:
+    """Clear any previous cancel flag before starting or retrying a task."""
+    key = (str(chat_id), int(message_id))
+    with _download_result_lock:
+        _cancelled_downloads.discard(key)
+
+
 async def update_download_status(
     down_byte: int,
     total_size: int,
@@ -229,13 +267,13 @@ async def update_download_status(
     global _total_download_size
     global _last_download_time
 
-    if node.is_stop_transmission:
+    if node.is_stop_transmission or is_download_cancelled(node.chat_id, message_id):
         client.stop_transmission()
 
     chat_id = node.chat_id
 
     while get_download_state() == DownloadState.StopDownload:
-        if node.is_stop_transmission:
+        if node.is_stop_transmission or is_download_cancelled(node.chat_id, message_id):
             client.stop_transmission()
         await asyncio.sleep(1)
 

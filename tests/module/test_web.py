@@ -4,7 +4,8 @@ import tempfile
 import time
 import unittest
 
-from module import download_stat, organizer, web
+from module import download_stat, organizer, web, web_log
+from module.app import TaskNode
 from module.download_stat import DownloadState
 
 
@@ -155,6 +156,89 @@ class WebRoutesTestCase(unittest.TestCase):
                     self.assertFalse(st["job"]["running"])
                     self.assertEqual(1, st["job"]["done"])
                     self.assertEqual("done", st["plan"]["entries"][0]["status"])
+
+                    # Verify preview endpoint with HTTP Range support
+                    preview = client.get(
+                        f"/preview_organize_entry/{payload['entry']['id']}",
+                        headers={"Range": "bytes=0-2"},
+                    )
+                    self.assertEqual(206, preview.status_code)
+                    self.assertEqual(b"vid", preview.data)
+                    preview.close()
+
+                    missing = client.get("/preview_organize_entry/does-not-exist")
+                    self.assertEqual(404, missing.status_code)
+
+                    # Verify rules & backups endpoints
+                    r_add = client.post(
+                        "/save_organize_rule",
+                        json={"rule_type": "author_alias", "key": "小A", "value": "Alice"},
+                    )
+                    self.assertEqual(200, r_add.status_code)
+                    self.assertEqual("Alice", client.get("/get_organize_rules").get_json()["author_aliases"]["小A"])
+
+                    r_del = client.post(
+                        "/delete_organize_rule",
+                        json={"rule_type": "author_alias", "key": "小A"},
+                    )
+                    self.assertEqual(200, r_del.status_code)
+
+                    b_list = client.get("/get_organize_backups").get_json()
+                    self.assertEqual(1, len(b_list["batches"]))
+                    batch_id = b_list["batches"][0]["batch_id"]
+                    rb_resp = client.post("/rollback_organize_backup", json={"batch_id": batch_id})
+                    self.assertEqual(200, rb_resp.status_code)
+                    self.assertTrue(rb_resp.get_json()["ok"])
+                    cl_resp = client.post("/cleanup_organize_backups", json={"batch_id": batch_id})
+                    self.assertEqual(200, cl_resp.status_code)
+                    self.assertEqual([], cl_resp.get_json()["backups"]["batches"])
             finally:
                 organizer.configure(original_config)
                 organizer.reset()
+
+    def test_logs_cancel_retry_and_settings_endpoints(self):
+        self.flask_app.config["LOGIN_DISABLED"] = True
+        original_config = organizer.get_config()
+        web_log.clear_logs()
+        web_log.append_log("INFO", "cyberpunk-log-test", "test_web")
+        retried = []
+        web.register_retry_handler(lambda chat, mid: (retried.append((chat, mid)) or True, "requeued"))
+        node = TaskNode(chat_id=777, task_id=1)
+        download_stat.set_download_task_status(777, 888, node, "downloading", file_name="demo.mp4", total_size=100)
+        try:
+            with self.flask_app.test_client() as client:
+                logs = client.get("/get_logs?q=cyberpunk-log-test").get_json()
+                self.assertEqual(1, len(logs["logs"]))
+                self.assertEqual(200, client.post("/clear_logs").status_code)
+                self.assertEqual([], client.get("/get_logs").get_json()["logs"])
+
+                cancel_resp = client.post("/cancel_download_task", json={"chat": "777", "id": "888"})
+                self.assertEqual(200, cancel_resp.status_code)
+                self.assertTrue(cancel_resp.get_json()["cancelled"])
+                self.assertTrue(download_stat.is_download_cancelled("777", 888))
+
+                retry_resp = client.post(
+                    "/retry_download_task",
+                    json={"items": [{"chat": "777", "id": "888"}]},
+                )
+                self.assertEqual(200, retry_resp.status_code)
+                self.assertTrue(retry_resp.get_json()["ok"])
+                self.assertEqual([("777", 888)], retried)
+
+                settings_before = client.get("/get_settings").get_json()
+                self.assertIn("organize", settings_before)
+                save_resp = client.post(
+                    "/save_settings",
+                    json={"organize": {"conflict_policy": "rename", "fallback_move_on_tag_error": True}},
+                )
+                self.assertEqual(200, save_resp.status_code)
+                saved = save_resp.get_json()["settings"]
+                self.assertEqual("rename", saved["organize"]["conflict_policy"])
+                self.assertTrue(saved["organize"]["fallback_move_on_tag_error"])
+        finally:
+            web.register_retry_handler(None)
+            download_stat.clear_download_cancelled("777", 888)
+            with download_stat._download_result_lock:
+                download_stat._download_result.clear()
+            organizer.configure(original_config)
+            organizer.reset()

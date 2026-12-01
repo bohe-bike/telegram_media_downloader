@@ -4,7 +4,7 @@ import logging
 import os
 import shutil
 import time
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import pyrogram
 from loguru import logger
@@ -14,7 +14,9 @@ from module import organizer
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
 from module.download_stat import (
+    clear_download_cancelled,
     finish_download_status,
+    is_download_cancelled,
     mark_download_retrying,
     set_download_task_status,
     update_download_status,
@@ -32,7 +34,7 @@ from module.pyrogram_extension import (
     update_cloud_upload_stat,
     upload_telegram_chat,
 )
-from module.web import init_web
+from module.web import init_web, register_retry_handler
 from utils.format import truncate_filename, validate_title
 from utils.log import LogFilter
 from utils.meta import print_meta
@@ -532,6 +534,49 @@ async def _get_media_meta(
     return truncate_filename(file_name), truncate_filename(temp_file_name), file_format
 
 
+_FAILED_RETRY_CACHE: Dict[Tuple[str, int], Tuple[pyrogram.types.Message, TaskNode]] = {}
+MAX_FAILED_RETRY_CACHE = 500
+
+
+def _remember_failed_task(message: pyrogram.types.Message, node: TaskNode) -> None:
+    key = (str(node.chat_id), int(message.id))
+    _FAILED_RETRY_CACHE[key] = (message, node)
+    while len(_FAILED_RETRY_CACHE) > MAX_FAILED_RETRY_CACHE:
+        _FAILED_RETRY_CACHE.pop(next(iter(_FAILED_RETRY_CACHE)))
+
+
+def _handle_web_retry_task(chat_id: str, message_id: int) -> Tuple[bool, str]:
+    """Requeue a failed download requested from the Web UI."""
+    key = (str(chat_id), int(message_id))
+    cached = _FAILED_RETRY_CACHE.pop(key, None)
+    if cached and app.is_running:
+        message, node = cached
+        clear_download_cancelled(node.chat_id, message.id)
+        node.failed_download_retry_count[message.id] = 0
+        node.queued_message_ids.discard(message.id)
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                add_download_task(message, node, is_retry=True),
+                app.loop,
+            )
+            queued = future.result(timeout=5)
+            if queued:
+                return True, f"已重新入队 Message[{message.id}]"
+        except Exception as exc:
+            logger.warning("Web retry scheduling failed for %s: %s", key, exc)
+
+    # Fallback: record into chat_download_config.ids_to_retry for next scan.
+    for cfg_chat_id, chat_cfg in app.chat_download_config.items():
+        if str(cfg_chat_id) == key[0]:
+            if key[1] not in chat_cfg.ids_to_retry:
+                chat_cfg.ids_to_retry.append(key[1])
+            return True, f"已加入待重试列表 Message[{key[1]}]"
+    return False, f"未找到可重试的任务上下文 Message[{key[1]}]"
+
+
+register_retry_handler(_handle_web_retry_task)
+
+
 async def add_download_task(
     message: pyrogram.types.Message,
     node: TaskNode,
@@ -540,6 +585,7 @@ async def add_download_task(
     """Add Download task"""
     if message.empty:
         return False
+    clear_download_cancelled(node.chat_id, message.id)
     if message.id in node.queued_message_ids:
         logger.warning(
             "Message[{}]: already queued for chat {}, ignoring duplicate task.",
@@ -648,6 +694,8 @@ async def finalize_download_task(
     if not node.bot:
         app.set_download_id(node, message.id, download_status)
     node.download_status[message.id] = download_status
+    if download_status is DownloadStatus.FailedDownload:
+        _remember_failed_task(message, node)
     finish_download_status(
         node.chat_id,
         message.id,
@@ -756,6 +804,7 @@ def _finish_abandoned_retry(message: pyrogram.types.Message, node: TaskNode, rea
     """Finalize a retry which can no longer be put back on the queue."""
     node.download_result_detail[message.id] = reason
     node.download_status[message.id] = DownloadStatus.FailedDownload
+    _remember_failed_task(message, node)
     finish_download_status(
         node.chat_id,
         message.id,
