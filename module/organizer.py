@@ -1237,12 +1237,55 @@ def _sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def _backup_root(config: OrganizeConfig) -> str:
+def _backup_base_dir(config: OrganizeConfig) -> str:
     if os.path.isabs(config.backup_dir):
-        root = config.backup_dir
-    else:
-        root = os.path.join(config.sync_root, config.backup_dir)
-    return os.path.join(root, time.strftime("%Y%m%d-%H%M%S"))
+        return config.backup_dir
+    return os.path.join(config.sync_root, config.backup_dir)
+
+
+def _backup_root(config: OrganizeConfig) -> str:
+    base = _backup_base_dir(config)
+    batch_id = time.strftime("%Y%m%d-%H%M%S")
+    candidate = os.path.join(base, batch_id)
+    counter = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(base, f"{batch_id}-{counter}")
+        counter += 1
+    return candidate
+
+
+def _write_backup_manifest(backup_root: str, results: List[dict]) -> None:
+    items = []
+    for entry in results:
+        if entry.get("status") != "done" or not entry.get("backup"):
+            continue
+        mode = "dedupe" if "清理重复源文件" in (entry.get("message") or "") else "move"
+        items.append(
+            {
+                "filename": entry.get("filename", ""),
+                "source": entry.get("source", ""),
+                "target": entry.get("target", ""),
+                "backup": entry.get("backup", ""),
+                "author": entry.get("author", ""),
+                "mode": mode,
+            }
+        )
+    if not items:
+        return
+    try:
+        os.makedirs(backup_root, exist_ok=True)
+        manifest = {
+            "batch_id": os.path.basename(backup_root),
+            "created_at": time.time(),
+            "items": items,
+        }
+        manifest_path = os.path.join(backup_root, "manifest.json")
+        tmp_path = manifest_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, manifest_path)
+    except Exception as exc:
+        logger.warning("Could not write backup manifest in %s: %s", backup_root, exc)
 
 
 def _backup_file(source: str, backup_root: str) -> str:
@@ -1479,6 +1522,7 @@ def execute_plan(
             if entry["id"] in result_map:
                 entry.update(result_map[entry["id"]])
         _plan_dirty = False
+    _write_backup_manifest(backup_root, results)
     _prune_source_meta(
         config, [entry["source"] for entry in results if entry["status"] == "done"]
     )
@@ -1566,6 +1610,7 @@ def start_execute_plan(
     def _worker() -> None:
         backup_root = _backup_root(config)
         done_sources: List[str] = []
+        collected_results: List[dict] = []
         try:
             for item in selected:
                 entry_id = item["id"]
@@ -1578,6 +1623,7 @@ def start_execute_plan(
                     conflict_policy=conflict_policy,
                     fallback_move_on_tag_error=fallback_move_on_tag_error,
                 )
+                collected_results.append(result)
                 with _plan_lock:
                     for existing in _plan_entries:
                         if existing["id"] == entry_id:
@@ -1603,6 +1649,7 @@ def start_execute_plan(
                 _exec_state["ok"] = False
                 _exec_state["message"] = f"执行异常中断: {exc}"
         finally:
+            _write_backup_manifest(backup_root, collected_results)
             _prune_source_meta(config, done_sources)
             _persist_plan(config)
             with _exec_lock:
@@ -1736,4 +1783,338 @@ def update_entry_author(
         "message": msg,
         "entry": updated_snapshot,
         "plan": get_plan(config, rebuild=False),
+    }
+
+
+def get_entry_source_path(entry_id: str) -> Optional[Tuple[str, str]]:
+    """Return ``(file_path, kind)`` for an existing plan entry for safe preview streaming."""
+    with _plan_lock:
+        for entry in _plan_entries:
+            if entry["id"] != entry_id:
+                continue
+            for candidate in (entry.get("source", ""), entry.get("target", "")):
+                if candidate and os.path.isfile(candidate):
+                    return candidate, entry.get("kind", "audio")
+            return None
+    return None
+
+
+def get_rules(config: Optional[OrganizeConfig] = None) -> dict:
+    """Return saved user rules alongside config.yaml defaults."""
+    config = config or _config
+    saved = _load_rules(config)
+    return {
+        "author_aliases": saved.get("author_aliases", {}),
+        "channel_authors": saved.get("channel_authors", {}),
+        "config_author_aliases": dict(config.author_aliases or {}),
+        "config_channel_authors": dict(config.channel_authors or {}),
+        "source_markers": list(config.source_markers or []),
+    }
+
+
+def upsert_rule(
+    rule_type: str,
+    key: str,
+    value: str,
+    config: Optional[OrganizeConfig] = None,
+) -> dict:
+    """Add or update an author alias or channel default author rule."""
+    config = config or _config
+    section_map = {
+        "author_alias": "author_aliases",
+        "author_aliases": "author_aliases",
+        "channel_author": "channel_authors",
+        "channel_authors": "channel_authors",
+    }
+    section = section_map.get((rule_type or "").strip())
+    clean_key = _normalize(key)
+    clean_value = _normalize(value)
+    if not section:
+        return {"ok": False, "message": "无效的规则类型", "rules": get_rules(config)}
+    if not clean_key or not clean_value:
+        return {"ok": False, "message": "规则键和目标作者不能为空", "rules": get_rules(config)}
+    if section == "author_aliases" and clean_key.casefold() == clean_value.casefold():
+        return {"ok": False, "message": "别名与正式作者不能相同", "rules": get_rules(config)}
+
+    rules = _load_rules(config)
+    rules[section][clean_key] = clean_value
+    _save_rules(config, rules)
+    with _plan_lock:
+        _mark_dirty_locked()
+
+    return {
+        "ok": True,
+        "message": f"已保存规则：{clean_key} → {clean_value}",
+        "rules": get_rules(config),
+    }
+
+
+def delete_rule(
+    rule_type: str,
+    key: str,
+    config: Optional[OrganizeConfig] = None,
+) -> dict:
+    """Delete a persisted author alias or channel default author rule."""
+    config = config or _config
+    section_map = {
+        "author_alias": "author_aliases",
+        "author_aliases": "author_aliases",
+        "channel_author": "channel_authors",
+        "channel_authors": "channel_authors",
+    }
+    section = section_map.get((rule_type or "").strip())
+    if not section or not key:
+        return {"ok": False, "message": "无效的规则参数", "rules": get_rules(config)}
+
+    rules = _load_rules(config)
+    removed = rules[section].pop(key, None)
+    if removed is None:
+        normalized = _normalize(key)
+        removed = rules[section].pop(normalized, None)
+    if removed is None:
+        return {"ok": False, "message": "未找到该规则", "rules": get_rules(config)}
+
+    _save_rules(config, rules)
+    with _plan_lock:
+        _mark_dirty_locked()
+    return {
+        "ok": True,
+        "message": f"已删除规则：{key}",
+        "rules": get_rules(config),
+    }
+
+
+def _format_size(num_bytes: int) -> str:
+    size = float(max(num_bytes, 0))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.2f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024
+    return f"{num_bytes} B"
+
+
+def list_backups(config: Optional[OrganizeConfig] = None) -> dict:
+    """List backup batches under backup_dir with disk usage and manifest items."""
+    config = config or _config
+    if not config.sync_root and not os.path.isabs(config.backup_dir):
+        return {"batches": [], "total_bytes": 0, "total_size": "0 B"}
+
+    base = _backup_base_dir(config)
+    if not os.path.isdir(base):
+        return {"batches": [], "total_bytes": 0, "total_size": "0 B"}
+
+    batches: List[dict] = []
+    grand_total = 0
+    for name in sorted(os.listdir(base), reverse=True):
+        batch_dir = os.path.join(base, name)
+        if not os.path.isdir(batch_dir):
+            continue
+        batch_bytes = 0
+        file_count = 0
+        for root, _, files in os.walk(batch_dir):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    fsize = os.path.getsize(fpath)
+                except OSError:
+                    fsize = 0
+                batch_bytes += fsize
+                if fname != "manifest.json":
+                    file_count += 1
+
+        manifest_path = os.path.join(batch_dir, "manifest.json")
+        manifest_items: List[dict] = []
+        created_at = 0.0
+        has_manifest = os.path.isfile(manifest_path)
+        if has_manifest:
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    created_at = float(raw.get("created_at", 0.0))
+                    if isinstance(raw.get("items"), list):
+                        manifest_items = raw["items"]
+            except Exception:
+                has_manifest = False
+        if not created_at:
+            try:
+                created_at = os.path.getmtime(batch_dir)
+            except OSError:
+                created_at = 0.0
+
+        grand_total += batch_bytes
+        batches.append(
+            {
+                "batch_id": name,
+                "created_at": created_at,
+                "file_count": file_count,
+                "total_bytes": batch_bytes,
+                "total_size": _format_size(batch_bytes),
+                "has_manifest": has_manifest,
+                "items": manifest_items,
+            }
+        )
+
+    return {
+        "batches": batches,
+        "total_bytes": grand_total,
+        "total_size": _format_size(grand_total),
+    }
+
+
+def _safe_batch_dir(config: OrganizeConfig, batch_id: str) -> Optional[str]:
+    clean = (batch_id or "").strip()
+    if not clean or "/" in clean or "\\" in clean or clean in (".", ".."):
+        return None
+    base = os.path.abspath(_backup_base_dir(config))
+    candidate = os.path.abspath(os.path.join(base, clean))
+    try:
+        if os.path.commonpath([base, candidate]) != base or candidate == base:
+            return None
+    except ValueError:
+        return None
+    return candidate
+
+
+def rollback_backup(
+    batch_id: str,
+    config: Optional[OrganizeConfig] = None,
+) -> dict:
+    """Restore files from a backup batch manifest back to their original sources."""
+    config = config or _config
+    batch_dir = _safe_batch_dir(config, batch_id)
+    if not batch_dir or not os.path.isdir(batch_dir):
+        return {
+            "ok": False,
+            "message": "未找到指定的备份批次",
+            "restored": 0,
+            "skipped": 0,
+            "failed": 0,
+            "backups": list_backups(config),
+        }
+
+    manifest_path = os.path.join(batch_dir, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        return {
+            "ok": False,
+            "message": "该备份批次缺少 manifest.json，无法自动回滚",
+            "restored": 0,
+            "skipped": 0,
+            "failed": 0,
+            "backups": list_backups(config),
+        }
+
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        items = manifest.get("items") if isinstance(manifest, dict) else []
+    except Exception as exc:
+        return {
+            "ok": False,
+            "message": f"读取备份清单失败: {exc}",
+            "restored": 0,
+            "skipped": 0,
+            "failed": 0,
+            "backups": list_backups(config),
+        }
+
+    restored = 0
+    skipped = 0
+    failed = 0
+    for item in items or []:
+        backup = item.get("backup", "")
+        source = item.get("source", "")
+        target = item.get("target", "")
+        mode = item.get("mode", "move")
+        if not backup or not source or not os.path.isfile(backup):
+            failed += 1
+            continue
+        if os.path.exists(source):
+            skipped += 1
+            continue
+        try:
+            os.makedirs(os.path.dirname(source), exist_ok=True)
+            shutil.copy2(backup, source)
+            if (
+                mode == "move"
+                and target
+                and os.path.isfile(target)
+                and not _same_file(source, target)
+            ):
+                os.remove(target)
+            restored += 1
+        except Exception as exc:
+            logger.warning("Rollback failed for %s: %s", source, exc)
+            failed += 1
+
+    with _plan_lock:
+        _mark_dirty_locked()
+
+    return {
+        "ok": failed == 0,
+        "message": f"回滚完成：恢复 {restored}，跳过 {skipped}，失败 {failed}",
+        "restored": restored,
+        "skipped": skipped,
+        "failed": failed,
+        "backups": list_backups(config),
+    }
+
+
+def cleanup_backups(
+    *,
+    batch_id: str = "",
+    older_than_days: Optional[int] = None,
+    config: Optional[OrganizeConfig] = None,
+) -> dict:
+    """Delete a specific backup batch or all batches older than ``older_than_days``."""
+    config = config or _config
+    removed_batches = 0
+    freed_bytes = 0
+
+    if batch_id:
+        batch_dir = _safe_batch_dir(config, batch_id)
+        if not batch_dir or not os.path.isdir(batch_dir):
+            return {
+                "ok": False,
+                "message": "未找到指定的备份批次",
+                "removed_batches": 0,
+                "freed_bytes": 0,
+                "freed_size": "0 B",
+                "backups": list_backups(config),
+            }
+        info = next(
+            (b for b in list_backups(config)["batches"] if b["batch_id"] == batch_id),
+            None,
+        )
+        shutil.rmtree(batch_dir)
+        removed_batches = 1
+        freed_bytes = info["total_bytes"] if info else 0
+    elif older_than_days is not None:
+        days = max(0, int(older_than_days))
+        cutoff = time.time() - days * 86400
+        for batch in list_backups(config)["batches"]:
+            if days == 0 or batch["created_at"] <= cutoff:
+                batch_dir = _safe_batch_dir(config, batch["batch_id"])
+                if batch_dir and os.path.isdir(batch_dir):
+                    shutil.rmtree(batch_dir)
+                    removed_batches += 1
+                    freed_bytes += batch["total_bytes"]
+    else:
+        return {
+            "ok": False,
+            "message": "请指定要清理的批次或保留天数",
+            "removed_batches": 0,
+            "freed_bytes": 0,
+            "freed_size": "0 B",
+            "backups": list_backups(config),
+        }
+
+    freed_size = _format_size(freed_bytes)
+    return {
+        "ok": True,
+        "message": f"已清理 {removed_batches} 个备份批次，释放 {freed_size}",
+        "removed_batches": removed_batches,
+        "freed_bytes": freed_bytes,
+        "freed_size": freed_size,
+        "backups": list_backups(config),
     }

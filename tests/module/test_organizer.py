@@ -507,3 +507,56 @@ class OrganizerTestCase(unittest.TestCase):
         self.assertTrue(
             os.path.isfile(os.path.join(self.sync_root, "mp4", "Alice", "Alice - 02.mp4"))
         )
+
+    def test_rules_crud_and_preview_source_lookup(self):
+        video = self._touch(os.path.join(self.downloads, "Alice - demo.mp4"), b"vid")
+        organizer.enqueue_downloaded_file(video)
+        plan = organizer.build_plan()
+        entry_id = plan["entries"][0]["id"]
+
+        found = organizer.get_entry_source_path(entry_id)
+        self.assertEqual((video, "video"), found)
+        self.assertIsNone(organizer.get_entry_source_path("nonexistent"))
+
+        added = organizer.upsert_rule("author_alias", "小A", "Alice")
+        self.assertTrue(added["ok"])
+        self.assertEqual("Alice", added["rules"]["author_aliases"]["小A"])
+
+        added_ch = organizer.upsert_rule("channel_author", "频道X", "Bob")
+        self.assertTrue(added_ch["ok"])
+        self.assertEqual("Bob", added_ch["rules"]["channel_authors"]["频道X"])
+
+        deleted = organizer.delete_rule("author_alias", "小A")
+        self.assertTrue(deleted["ok"])
+        self.assertNotIn("小A", deleted["rules"]["author_aliases"])
+
+    def test_backup_manifest_rollback_and_cleanup(self):
+        v1 = self._touch(os.path.join(self.downloads, "Alice - clip.mp4"), b"hello-video")
+        organizer.enqueue_downloaded_file(v1)
+        organizer.build_plan()
+        exec_res = organizer.execute_plan()
+        self.assertTrue(exec_res["ok"])
+        target = os.path.join(self.sync_root, "mp4", "Alice", "Alice - clip.mp4")
+        self.assertTrue(os.path.isfile(target))
+        self.assertFalse(os.path.exists(v1))
+
+        backups = organizer.list_backups()
+        self.assertEqual(1, len(backups["batches"]))
+        batch = backups["batches"][0]
+        self.assertTrue(batch["has_manifest"])
+        self.assertEqual(1, batch["file_count"])
+
+        # Rollback restores original file and removes moved target.
+        rb = organizer.rollback_backup(batch["batch_id"])
+        self.assertTrue(rb["ok"])
+        self.assertEqual(1, rb["restored"])
+        self.assertTrue(os.path.isfile(v1))
+        self.assertFalse(os.path.exists(target))
+        with open(v1, "rb") as fh:
+            self.assertEqual(b"hello-video", fh.read())
+
+        # Cleanup removes the backup batch folder.
+        cleaned = organizer.cleanup_backups(batch_id=batch["batch_id"])
+        self.assertTrue(cleaned["ok"])
+        self.assertEqual(1, cleaned["removed_batches"])
+        self.assertEqual([], cleaned["backups"]["batches"])
