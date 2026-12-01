@@ -166,7 +166,7 @@ def login():
       password match the ones in the web_login_users dictionary,
       it returns a JSON response with a code of "1".
     - Otherwise, it returns a JSON response with a code of "0".
-    - If the request method is not "POST", it returns the rendered "login.html" template.
+    - If the request method is not "POST", it redirects to the React SPA at "/app/".
     """
     if request.method == "POST":
         username = "root"
