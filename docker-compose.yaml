@@ -1,33 +1,36 @@
-version: "3.3"
-
 services:
   telegram_media_downloader:
-    image: sbkdockerhub/telegram_media_downloader:latest
+    # 本地构建最新多阶段镜像（包含 React Web 控制台）；如需拉取预构建镜像可替换为 image: ...
+    build: .
+    container_name: telegram_media_downloader
     ports:
-      # Here is what you need to edit
       - "5000:5000"
-    #environment:
-    #  - http_proxy=http://192.168.101.30:10811
-    #  - https_proxy=http://192.168.101.30:10811
-    # Flask secret key for session signing (random if not set, sessions reset on restart)
-    #  - TDL_SECRET_KEY=your_secret_key_here
-    # AES encryption key/IV for web login (must match login.html frontend)
-    #  - TDL_AES_KEY=1234123412ABCDEF
-    #  - TDL_AES_IV=ABCDEF1234123412
+    environment:
+      - TZ=Asia/Shanghai
+      # 如需代理请取消注释并修改为实际地址
+      # - http_proxy=http://192.168.101.30:10811
+      # - https_proxy=http://192.168.101.30:10811
+      # Flask 会话签名密钥（建议固定为随机长字符串，避免容器重启后登录态失效）
+      # - TDL_SECRET_KEY=replace_with_a_long_random_secret
+      # Web 登录密码传输 AES 密钥/IV（需与前端保持一致）
+      # - TDL_AES_KEY=1234123412ABCDEF
+      # - TDL_AES_IV=ABCDEF1234123412
     volumes:
-      # Here is what you need to edit
-      - "./downloads/:/app/downloads/"
+      # 本地下载目录（建议同时也作为整理备份目录，避免备份上传到网盘）
+      - "./downloads:/app/downloads"
 
-      # Rclone
-      - "$HOME/.config/rclone/:$HOME/.config/rclone/"
+      # NAS + CloudDrive2 (CD2) 挂载示例：
+      # 必须使用 :rslave（或 :rshared），否则容器内无法感知宿主机 CD2 挂载内容
+      # 并在 Web「系统设置」中开启「CD2 / 远程挂载盘适配模式」，将 backup_dir 设为 /app/downloads/.organize_backup
+      # - "/CloudNAS:/CloudNAS:rslave"
 
-      # The following is what you don't need to edit
+      # Rclone（如使用 rclone 上传网盘时启用）
+      # - "$HOME/.config/rclone:/root/.config/rclone"
+
+      # 配置、历史数据库（log/history.db）、整理规则（log/organize_rules.json）与会话持久化
       - "./config.yaml:/app/config.yaml"
       - "./data.yaml:/app/data.yaml"
-      - "./log/:/app/log/"
-      - "./sessions/:/app/sessions"
-      - "./temp/:/app/temp"
-    #restart: "unless-stopped"
-# volumes:
-#   sessions:
-#   temp:
+      - "./log:/app/log"
+      - "./sessions:/app/sessions"
+      - "./temp:/app/temp"
+    restart: unless-stopped
