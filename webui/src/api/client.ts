@@ -4,6 +4,8 @@ import type {
   AppSettings,
   AuthStatus,
   BackupActionResult,
+  CreateDownloadTaskPayload,
+  CreateDownloadTaskResult,
   DownloadHistoryResponse,
   DownloadItem,
   DownloadStatus,
@@ -12,6 +14,7 @@ import type {
   ExecuteStatusResponse,
   FingerprintsResponse,
   LogsResponse,
+  NotifyTestResult,
   OrganizeBackupsResponse,
   OrganizeHistoryResponse,
   OrganizePlan,
@@ -220,6 +223,28 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ file_unique_id }),
     })
+  },
+  async createDownloadTask(payload: CreateDownloadTaskPayload): Promise<CreateDownloadTaskResult> {
+    const res = await fetch('/create_download_task', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as CreateDownloadTaskResult
+  },
+  async testNotification(notify?: Partial<AppSettings['notify']>): Promise<NotifyTestResult> {
+    const res = await fetch('/test_notification', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(notify ? { notify } : {}),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as NotifyTestResult
   },
 }
 

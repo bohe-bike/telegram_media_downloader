@@ -22,7 +22,7 @@ import time
 import unicodedata
 from typing import Dict, List, Optional, Tuple
 
-from module import history_store
+from module import history_store, notifier
 
 try:
     from mutagen import File as MutagenFile
@@ -1669,6 +1669,13 @@ def execute_plan(
 
     mount_health = check_mount_health(config)
     if not mount_health["ok"]:
+        notifier.send_notification_async(
+            "CD2 挂载异常阻断",
+            mount_health["error"],
+            event="mount_blocked",
+            level="error",
+            cooldown_key=f"mount_blocked:{config.sync_root}",
+        )
         return {
             "ok": False,
             "message": mount_health["error"],
@@ -1752,6 +1759,13 @@ def start_execute_plan(
 
     mount_health = check_mount_health(config)
     if not mount_health["ok"]:
+        notifier.send_notification_async(
+            "CD2 挂载异常阻断",
+            mount_health["error"],
+            event="mount_blocked",
+            level="error",
+            cooldown_key=f"mount_blocked:{config.sync_root}",
+        )
         return {
             "ok": False,
             "started": False,
@@ -1859,6 +1873,14 @@ def start_execute_plan(
                         f"执行完成：成功 {_exec_state['done']}，"
                         f"失败 {_exec_state['failed']}，跳过 {_exec_state['skipped']}"
                     )
+                final_msg = _exec_state["message"]
+                final_ok = _exec_state["ok"]
+            notifier.send_notification_async(
+                "媒体整理完成" if final_ok else "媒体整理完成（存在失败）",
+                final_msg,
+                event="organize_complete",
+                level="info" if final_ok else "warning",
+            )
 
     threading.Thread(target=_worker, daemon=True).start()
     return {

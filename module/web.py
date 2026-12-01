@@ -28,7 +28,7 @@ from flask_login import (
 from werkzeug.utils import safe_join
 
 import utils
-from module import history_store, organizer, web_log
+from module import history_store, notifier, organizer, web_log
 from module.app import Application
 from module.download_stat import (
     DownloadState,
@@ -53,6 +53,7 @@ _login_manager.init_app(_flask_app)
 web_login_users: dict = {}
 _bound_app: Optional[Application] = None
 _retry_handler: Optional[Callable[[str, int], Tuple[bool, str]]] = None
+_create_task_handler: Optional[Callable[[dict], Tuple[bool, str, dict]]] = None
 deAesCrypt = AesBase64(
     os.environ.get("TDL_AES_KEY", "1234123412ABCDEF"),
     os.environ.get("TDL_AES_IV", "ABCDEF1234123412"),
@@ -103,6 +104,14 @@ def register_retry_handler(
     _retry_handler = handler
 
 
+def register_create_task_handler(
+    handler: Optional[Callable[[dict], Tuple[bool, str, dict]]]
+) -> None:
+    """Register callback used by the Web UI to dispatch new download tasks."""
+    global _create_task_handler
+    _create_task_handler = handler
+
+
 def run_web_server(app: Application):
     """
     Runs a web server using the Flask framework.
@@ -128,6 +137,7 @@ def init_web(app: Application):
     bind_app(app)
     web_log.install_log_sink()
     history_store.configure(os.path.join(app.log_file_path, "history.db"))
+    notifier.configure(app.notify_config)
     if not app.organize_config.download_root:
         app.organize_config.download_root = app.save_path
     organizer.configure(app.organize_config)
@@ -745,6 +755,18 @@ def _serialize_settings() -> dict:
             "upload_adapter": str(cloud.upload_adapter) if cloud else "rclone",
             "remote_dir": str(cloud.remote_dir) if cloud else "",
         },
+        "notify": {
+            "enable": bool(notifier.get_config().enable),
+            "webhook_url": notifier.get_config().webhook_url or "",
+            "bark_url": notifier.get_config().bark_url or "",
+            "feishu_webhook": notifier.get_config().feishu_webhook or "",
+            "telegram_chat_id": notifier.get_config().telegram_chat_id or "",
+            "has_telegram_bot_token": bool(notifier.get_config().telegram_bot_token),
+            "on_organize_complete": bool(notifier.get_config().on_organize_complete),
+            "on_mount_blocked": bool(notifier.get_config().on_mount_blocked),
+            "on_download_complete": bool(notifier.get_config().on_download_complete),
+            "on_download_failed": bool(notifier.get_config().on_download_failed),
+        },
     }
 
 
@@ -838,6 +860,30 @@ def save_settings():
         if "enable_global_dedup" in gen_in:
             app.enable_global_dedup = bool(gen_in["enable_global_dedup"])
 
+    notify_in = payload.get("notify")
+    ncfg = notifier.get_config()
+    if isinstance(notify_in, dict):
+        if "enable" in notify_in:
+            ncfg.enable = bool(notify_in["enable"])
+        for field in ("webhook_url", "bark_url", "feishu_webhook", "telegram_chat_id"):
+            if field in notify_in:
+                setattr(ncfg, field, str(notify_in[field] or "").strip())
+        if notify_in.get("telegram_bot_token"):
+            ncfg.telegram_bot_token = str(notify_in["telegram_bot_token"]).strip()
+        elif notify_in.get("clear_telegram_bot_token"):
+            ncfg.telegram_bot_token = ""
+        for flag in (
+            "on_organize_complete",
+            "on_mount_blocked",
+            "on_download_complete",
+            "on_download_failed",
+        ):
+            if flag in notify_in:
+                setattr(ncfg, flag, bool(notify_in[flag]))
+        notifier.configure(ncfg)
+        if app is not None:
+            app.notify_config = ncfg
+
     persisted = False
     if app is not None:
         if isinstance(app.config, dict):
@@ -867,6 +913,18 @@ def save_settings():
             org_cfg["scan_library_roots"] = org.scan_library_roots
             org_cfg["scan_download_root"] = org.scan_download_root
             org_cfg["source_markers"] = list(org.source_markers)
+            app.config["notify"] = {
+                "enable": ncfg.enable,
+                "webhook_url": ncfg.webhook_url,
+                "bark_url": ncfg.bark_url,
+                "feishu_webhook": ncfg.feishu_webhook,
+                "telegram_bot_token": ncfg.telegram_bot_token,
+                "telegram_chat_id": ncfg.telegram_chat_id,
+                "on_organize_complete": ncfg.on_organize_complete,
+                "on_mount_blocked": ncfg.on_mount_blocked,
+                "on_download_complete": ncfg.on_download_complete,
+                "on_download_failed": ncfg.on_download_failed,
+            }
         if getattr(app, "config_file", "") and os.path.isfile(app.config_file):
             try:
                 app.update_config(False)
@@ -965,4 +1023,66 @@ def delete_fingerprint():
     payload = request.get_json(silent=True) or {}
     uid = str(payload.get("file_unique_id") or "").strip()
     result = history_store.delete_fingerprint(uid)
+    return jsonify(result), (200 if result["ok"] else 400)
+
+
+@_flask_app.route("/create_download_task", methods=["POST"])
+@login_required
+def create_download_task():
+    """Dispatch a new download task (links or channel range) from the Web UI."""
+    payload = request.get_json(silent=True) or {}
+    mode = str(payload.get("mode") or "links").strip().lower()
+    if mode not in ("links", "range"):
+        return jsonify({"ok": False, "message": "无效的任务模式（仅支持 links / range）"}), 400
+
+    if _create_task_handler is None:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "message": "当前为本地预览模式，未连接 Telegram 客户端；运行 python media_downloader.py 后即可直接下发任务",
+                }
+            ),
+            503,
+        )
+
+    ok, msg, meta = _create_task_handler(payload)
+    web_log.append_log(
+        "INFO" if ok else "WARNING",
+        f"Web create_download_task ({mode}): {msg}",
+        "module.web:create_download_task",
+    )
+    return jsonify({"ok": ok, "message": msg, "meta": meta}), (200 if ok else 400)
+
+
+@_flask_app.route("/test_notification", methods=["POST"])
+@login_required
+def test_notification():
+    """Send a test notification to all configured notification channels."""
+    payload = request.get_json(silent=True) or {}
+    cfg = notifier.get_config()
+    if isinstance(payload.get("notify"), dict):
+        # Allow testing unsaved form values before clicking Save.
+        temp = notifier.NotifyConfig()
+        temp.webhook_url = cfg.webhook_url
+        temp.bark_url = cfg.bark_url
+        temp.feishu_webhook = cfg.feishu_webhook
+        temp.telegram_bot_token = cfg.telegram_bot_token
+        temp.telegram_chat_id = cfg.telegram_chat_id
+        n_in = payload["notify"]
+        for field in ("webhook_url", "bark_url", "feishu_webhook", "telegram_chat_id"):
+            if field in n_in:
+                setattr(temp, field, str(n_in[field] or "").strip())
+        if n_in.get("telegram_bot_token"):
+            temp.telegram_bot_token = str(n_in["telegram_bot_token"]).strip()
+        cfg = temp
+
+    result = notifier.send_notification(
+        "Media Fetch 测试通知",
+        "如果你收到了这条消息，说明 Telegram Media Downloader 通知推送渠道已配置成功。",
+        event="test",
+        level="info",
+        force=True,
+        config=cfg,
+    )
     return jsonify(result), (200 if result["ok"] else 400)

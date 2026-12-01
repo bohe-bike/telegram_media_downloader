@@ -10,7 +10,9 @@ interface Props {
 export function SettingsPage({ onAuthRequired }: Props) {
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [markersText, setMarkersText] = useState('')
+  const [tgBotTokenInput, setTgBotTokenInput] = useState('')
   const [saving, setSaving] = useState(false)
+  const [testingNotify, setTestingNotify] = useState(false)
   const [toast, setToast] = useState('')
 
   useEffect(() => {
@@ -32,6 +34,28 @@ export function SettingsPage({ onAuthRequired }: Props) {
     setSettings((prev) => (prev ? { ...prev, general: { ...prev.general, [key]: val } } : prev))
   }
 
+  function patchNotify<K extends keyof AppSettings['notify']>(key: K, val: AppSettings['notify'][K]) {
+    setSettings((prev) => (prev ? { ...prev, notify: { ...prev.notify, [key]: val } } : prev))
+  }
+
+  async function handleTestNotify() {
+    if (!settings) return
+    setTestingNotify(true)
+    setToast('')
+    try {
+      const res = await api.testNotification({
+        ...settings.notify,
+        ...(tgBotTokenInput.trim() ? { telegram_bot_token: tgBotTokenInput.trim() } : {}),
+      })
+      setToast(res.message)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('测试通知请求失败')
+    } finally {
+      setTestingNotify(false)
+    }
+  }
+
   async function handleSave(e: React.FormEvent) {
     e.preventDefault()
     if (!settings) return
@@ -45,9 +69,14 @@ export function SettingsPage({ onAuthRequired }: Props) {
       const res = await api.saveSettings({
         general: settings.general,
         organize: { ...settings.organize, source_markers: markers },
+        notify: {
+          ...settings.notify,
+          ...(tgBotTokenInput.trim() ? { telegram_bot_token: tgBotTokenInput.trim() } : {}),
+        },
       })
       setSettings(res.settings)
       setMarkersText((res.settings.organize.source_markers || []).join('\n'))
+      setTgBotTokenInput('')
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -342,6 +371,94 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   </tr>
                 </tbody>
               </table>
+            </div>
+
+            <div className="card" style={{ padding: '20px 22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>NOTIFY.DISPATCH // 通知与告警</h3>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                  <label className="check-line" style={{ fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      className="rowcheck"
+                      checked={settings.notify.enable}
+                      onChange={(e) => patchNotify('enable', e.target.checked)}
+                    />
+                    启用推送
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={testingNotify}
+                    onClick={handleTestNotify}
+                  >
+                    <Icon name="send" size={13} /> {testingNotify ? 'SENDING…' : '发送测试'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="form-row">
+                <label>BARK_URL // Bark 推送地址（如 https://api.day.app/你的Key）</label>
+                <input
+                  className="field mono"
+                  value={settings.notify.bark_url}
+                  onChange={(e) => patchNotify('bark_url', e.target.value)}
+                  placeholder="https://api.day.app/xxxxxxxx"
+                />
+              </div>
+              <div className="form-row">
+                <label>FEISHU_WEBHOOK // 飞书机器人 Webhook</label>
+                <input
+                  className="field mono"
+                  value={settings.notify.feishu_webhook}
+                  onChange={(e) => patchNotify('feishu_webhook', e.target.value)}
+                  placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                />
+              </div>
+              <div className="form-row">
+                <label>WEBHOOK_URL // 通用 JSON Webhook</label>
+                <input
+                  className="field mono"
+                  value={settings.notify.webhook_url}
+                  onChange={(e) => patchNotify('webhook_url', e.target.value)}
+                  placeholder="https://your-server/webhook"
+                />
+              </div>
+              <div className="form-two">
+                <div className="form-row">
+                  <label>TG_BOT_TOKEN {settings.notify.has_telegram_bot_token ? '（已配置，留空不修改）' : '（可选）'}</label>
+                  <input
+                    type="password"
+                    className="field mono"
+                    value={tgBotTokenInput}
+                    onChange={(e) => setTgBotTokenInput(e.target.value)}
+                    placeholder={settings.notify.has_telegram_bot_token ? '••••••••（留空保持不变）' : '123456:ABC...'}
+                  />
+                </div>
+                <div className="form-row">
+                  <label>TG_CHAT_ID // 接收推送的 Chat ID</label>
+                  <input
+                    className="field mono"
+                    value={settings.notify.telegram_chat_id}
+                    onChange={(e) => patchNotify('telegram_chat_id', e.target.value)}
+                    placeholder="如 123456789"
+                  />
+                </div>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, paddingTop: 4 }}>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input type="checkbox" className="rowcheck" checked={settings.notify.on_mount_blocked} onChange={(e) => patchNotify('on_mount_blocked', e.target.checked)} />
+                  CD2 掉挂载阻断告警
+                </label>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input type="checkbox" className="rowcheck" checked={settings.notify.on_organize_complete} onChange={(e) => patchNotify('on_organize_complete', e.target.checked)} />
+                  整理完成通知
+                </label>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input type="checkbox" className="rowcheck" checked={settings.notify.on_download_complete} onChange={(e) => patchNotify('on_download_complete', e.target.checked)} />
+                  下载任务通知
+                </label>
+              </div>
             </div>
           </div>
         </div>

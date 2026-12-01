@@ -3,8 +3,9 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 
-from module import download_stat, history_store, organizer, web, web_log
+from module import download_stat, history_store, notifier, organizer, web, web_log
 from module.app import TaskNode
 from module.download_stat import DownloadState
 
@@ -289,3 +290,35 @@ class WebRoutesTestCase(unittest.TestCase):
                     self.assertEqual(0, client.get("/get_fingerprints").get_json()["total"])
             finally:
                 history_store.close()
+
+    def test_create_download_task_and_test_notification_endpoints(self):
+        self.flask_app.config["LOGIN_DISABLED"] = True
+        original_notify = notifier.get_config()
+        dispatched = []
+        web.register_create_task_handler(
+            lambda p: (dispatched.append(p) or True, "已入队 1 个媒体下载任务", {"queued": 1})
+        )
+        try:
+            with self.flask_app.test_client() as client:
+                resp = client.post(
+                    "/create_download_task",
+                    json={"mode": "links", "links": ["https://t.me/demo/1"]},
+                )
+                self.assertEqual(200, resp.status_code)
+                self.assertTrue(resp.get_json()["ok"])
+                self.assertEqual(1, len(dispatched))
+
+                bad = client.post("/create_download_task", json={"mode": "invalid"})
+                self.assertEqual(400, bad.status_code)
+
+                with mock.patch.object(notifier, "_post_json") as post_mock:
+                    test_resp = client.post(
+                        "/test_notification",
+                        json={"notify": {"bark_url": "https://api.day.app/demo"}},
+                    )
+                    self.assertEqual(200, test_resp.status_code)
+                    self.assertTrue(test_resp.get_json()["ok"])
+                    self.assertEqual(1, post_mock.call_count)
+        finally:
+            web.register_create_task_handler(None)
+            notifier.configure(original_notify)

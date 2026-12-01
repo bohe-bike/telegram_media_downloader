@@ -41,6 +41,8 @@ export default defineConfig({
       '/get_history': 'http://127.0.0.1:5000',
       '/get_fingerprints': 'http://127.0.0.1:5000',
       '/delete_fingerprint': 'http://127.0.0.1:5000',
+      '/create_download_task': 'http://127.0.0.1:5000',
+      '/test_notification': 'http://127.0.0.1:5000',
       '/login': 'http://127.0.0.1:5000',
       '/logout': 'http://127.0.0.1:5000',
       '/auth_status': 'http://127.0.0.1:5000',

@@ -10,7 +10,7 @@ import pyrogram
 from loguru import logger
 from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 
-from module import history_store, organizer
+from module import history_store, notifier, organizer
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
 from module.download_stat import (
@@ -27,6 +27,7 @@ from module.pyrogram_extension import (
     HookClient,
     fetch_message,
     get_extension,
+    parse_link,
     record_download_status,
     report_bot_download_status,
     set_max_concurrent_transmissions,
@@ -34,7 +35,11 @@ from module.pyrogram_extension import (
     update_cloud_upload_stat,
     upload_telegram_chat,
 )
-from module.web import init_web, register_retry_handler
+from module.web import (
+    init_web,
+    register_create_task_handler,
+    register_retry_handler,
+)
 from utils.format import truncate_filename, validate_title
 from utils.log import LogFilter
 from utils.meta import print_meta
@@ -536,6 +541,147 @@ async def _get_media_meta(
 
 _FAILED_RETRY_CACHE: Dict[Tuple[str, int], Tuple[pyrogram.types.Message, TaskNode]] = {}
 MAX_FAILED_RETRY_CACHE = 500
+_ACTIVE_CLIENT: Optional[pyrogram.Client] = None
+_WEB_TASK_SEQ = 10000
+
+
+def _resolve_chat_target(raw_target: str):
+    cleaned = (raw_target or "").strip()
+    if cleaned.startswith("@"):
+        return cleaned[1:]
+    try:
+        return int(cleaned)
+    except ValueError:
+        return cleaned
+
+
+async def _dispatch_web_create_task(payload: dict) -> Tuple[bool, str, dict]:
+    global _WEB_TASK_SEQ
+    client = _ACTIVE_CLIENT
+    if client is None or not app.is_running:
+        return (
+            False,
+            "Telegram 客户端未连接，无法下发下载任务",
+            {},
+        )
+
+    mode = str(payload.get("mode") or "links").strip().lower()
+    if mode == "links":
+        raw_links = payload.get("links") or []
+        if isinstance(raw_links, str):
+            raw_links = [line.strip() for line in raw_links.splitlines() if line.strip()]
+        links = [str(item).strip() for item in raw_links if str(item).strip()]
+        if not links:
+            return False, "请至少输入一条 Telegram 消息链接", {}
+
+        queued_total = 0
+        errors: List[str] = []
+        seen_groups: set = set()
+        for link_str in links:
+            try:
+                chat_id, post_id, topic_id = await parse_link(client, link_str)
+                if not chat_id or not post_id:
+                    errors.append(f"无法解析链接：{link_str}")
+                    continue
+                msg = await client.get_messages(chat_id, int(post_id))
+                if not msg or getattr(msg, "empty", False):
+                    errors.append(f"消息不存在或无权访问：{link_str}")
+                    continue
+                _WEB_TASK_SEQ += 1
+                node = TaskNode(chat_id=chat_id, task_id=_WEB_TASK_SEQ, topic_id=topic_id)
+                node.is_running = True
+                if getattr(msg, "media_group_id", None):
+                    gkey = (str(chat_id), str(msg.media_group_id))
+                    if gkey in seen_groups:
+                        continue
+                    seen_groups.add(gkey)
+                    group_msgs = await client.get_media_group(chat_id, int(post_id))
+                    for gm in group_msgs:
+                        if await add_download_task(gm, node):
+                            queued_total += 1
+                else:
+                    if await add_download_task(msg, node):
+                        queued_total += 1
+            except Exception as exc:
+                errors.append(f"{link_str}: {exc}")
+
+        if queued_total == 0:
+            return False, "; ".join(errors) if errors else "未找到可下载的媒体消息", {}
+        msg_text = f"已入队 {queued_total} 个媒体下载任务"
+        if errors:
+            msg_text += f"（{len(errors)} 条链接解析失败）"
+        return True, msg_text, {"queued": queued_total, "errors": errors}
+
+    # Range / channel scan mode
+    target = str(payload.get("target") or "").strip()
+    if not target:
+        return False, "请填写频道链接、@用户名或 Chat ID", {}
+
+    topic_id = None
+    if target.startswith("http://") or target.startswith("https://"):
+        chat_id, post_id, topic_id = await parse_link(client, target)
+        if not chat_id:
+            return False, f"无法解析频道链接：{target}", {}
+    else:
+        chat_id = _resolve_chat_target(target)
+        post_id = 0
+
+    start_id = int(payload.get("start_id") or 0)
+    if start_id <= 0 and post_id:
+        start_id = int(post_id)
+    end_id = int(payload.get("end_id") or 0)
+    limit = int(payload.get("limit") or 0)
+    download_filter = str(payload.get("download_filter") or "").strip() or None
+
+    _WEB_TASK_SEQ += 1
+    node = TaskNode(
+        chat_id=chat_id,
+        task_id=_WEB_TASK_SEQ,
+        limit=limit,
+        start_offset_id=start_id,
+        end_offset_id=end_id,
+        topic_id=topic_id,
+        download_filter=download_filter,
+    )
+    chat_cfg = ChatDownloadConfig()
+    chat_cfg.last_read_message_id = max(0, start_id - 1) if start_id > 0 else 0
+    chat_cfg.download_filter = download_filter
+
+    async def _run_and_notify():
+        await download_chat_task(client, chat_cfg, node)
+        notifier.send_notification_async(
+            "频道扫描任务已提交",
+            f"频道 {chat_id} 共入队 {node.total_task} 个下载任务",
+            event="download_complete",
+        )
+
+    app.loop.create_task(_run_and_notify())
+    return (
+        True,
+        f"已启动频道 {chat_id} 扫描下载任务（起始 ID: {start_id or '最新'}，结束 ID: {end_id or '末尾'}）",
+        {"task_id": _WEB_TASK_SEQ, "chat_id": str(chat_id)},
+    )
+
+
+def _handle_web_create_task(payload: dict) -> Tuple[bool, str, dict]:
+    if _ACTIVE_CLIENT is None or not app.is_running:
+        return (
+            False,
+            "当前未连接 Telegram 客户端，请运行 python media_downloader.py 后再下发任务",
+            {},
+        )
+    try:
+        future = asyncio.run_coroutine_threadsafe(
+            _dispatch_web_create_task(payload),
+            app.loop,
+        )
+        return future.result(timeout=20)
+    except Exception as exc:
+        logger.warning("Web create task failed: %s", exc)
+        return False, f"下发下载任务失败: {exc}", {}
+
+
+register_create_task_handler(_handle_web_create_task)
 
 
 def _remember_failed_task(message: pyrogram.types.Message, node: TaskNode) -> None:
@@ -1432,6 +1578,8 @@ def main():
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
 
         app.loop.run_until_complete(start_server(client))
+        global _ACTIVE_CLIENT
+        _ACTIVE_CLIENT = client
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
         download_all_task = app.loop.create_task(download_all_chat(client))
@@ -1449,6 +1597,7 @@ def main():
     except Exception as e:
         logger.exception("{}", e)
     finally:
+        _ACTIVE_CLIENT = None
         app.is_running = False
         if app.bot_token:
             app.loop.run_until_complete(stop_download_bot())

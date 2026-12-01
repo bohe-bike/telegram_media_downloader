@@ -262,6 +262,42 @@ export interface AppSettings {
     upload_adapter: string
     remote_dir: string
   }
+  notify: {
+    enable: boolean
+    webhook_url: string
+    bark_url: string
+    feishu_webhook: string
+    telegram_chat_id: string
+    has_telegram_bot_token: boolean
+    telegram_bot_token?: string
+    on_organize_complete: boolean
+    on_mount_blocked: boolean
+    on_download_complete: boolean
+    on_download_failed: boolean
+  }
+}
+
+export interface CreateDownloadTaskPayload {
+  mode: 'links' | 'range'
+  links?: string[]
+  target?: string
+  start_id?: number
+  end_id?: number
+  limit?: number
+  download_filter?: string
+}
+
+export interface CreateDownloadTaskResult {
+  ok: boolean
+  message: string
+  meta?: Record<string, unknown>
+}
+
+export interface NotifyTestResult {
+  ok: boolean
+  sent: number
+  errors: string[]
+  message: string
 }
 
 export interface SaveSettingsResult {

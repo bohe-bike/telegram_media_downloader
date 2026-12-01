@@ -25,6 +25,16 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
   const [cancellingKey, setCancellingKey] = useState('')
   const [toast, setToast] = useState('')
   const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null)
+  const [showNewTask, setShowNewTask] = useState(false)
+  const [taskMode, setTaskMode] = useState<'links' | 'range'>('links')
+  const [taskLinks, setTaskLinks] = useState('')
+  const [taskTarget, setTaskTarget] = useState('')
+  const [taskStartId, setTaskStartId] = useState('')
+  const [taskEndId, setTaskEndId] = useState('')
+  const [taskLimit, setTaskLimit] = useState('')
+  const [taskFilter, setTaskFilter] = useState('')
+  const [submittingTask, setSubmittingTask] = useState(false)
+  const [taskError, setTaskError] = useState('')
   const pendingRef = useRef(false)
   const aliveRef = useRef(true)
 
@@ -110,6 +120,50 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
     }
   }
 
+  async function handleCreateTask(e: React.FormEvent) {
+    e.preventDefault()
+    setSubmittingTask(true)
+    setTaskError('')
+    try {
+      const payload =
+        taskMode === 'links'
+          ? {
+              mode: 'links' as const,
+              links: taskLinks
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean),
+            }
+          : {
+              mode: 'range' as const,
+              target: taskTarget.trim(),
+              start_id: Number(taskStartId) || 0,
+              end_id: Number(taskEndId) || 0,
+              limit: Number(taskLimit) || 0,
+              download_filter: taskFilter.trim(),
+            }
+      const res = await api.createDownloadTask(payload)
+      if (!res.ok) {
+        setTaskError(res.message)
+      } else {
+        setToast(res.message)
+        setShowNewTask(false)
+        setTaskLinks('')
+        setTaskTarget('')
+        setTaskStartId('')
+        setTaskEndId('')
+        setTaskLimit('')
+        setTaskFilter('')
+        await fetchData()
+      }
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setTaskError('提交任务失败，请检查服务日志')
+    } finally {
+      if (aliveRef.current) setSubmittingTask(false)
+    }
+  }
+
   const isPaused = downloadState === 'continue'
 
   return (
@@ -126,6 +180,12 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
           <b>↓ {speed}</b>
           <span>↑ {uploadSpeed}</span>
         </div>
+        <button
+          className="btn"
+          onClick={() => { setTaskError(''); setShowNewTask(true) }}
+        >
+          <Icon name="plus" size={15} /> 新建任务
+        </button>
         <button className="btn btn--primary" onClick={toggleState} disabled={toggling}>
           {downloadState === 'pause'
             ? <><Icon name="pause" /> 暂停全部</>
@@ -330,6 +390,102 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
             </div>
           </div>
         </section>
+      )}
+
+      {showNewTask && (
+        <div className="hud-modal-backdrop" onClick={() => !submittingTask && setShowNewTask(false)}>
+          <form className="card hud-modal" onClick={(e) => e.stopPropagation()} onSubmit={handleCreateTask}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+              <div>
+                <span className="hud-kicker">DISPATCH // NEW TASK</span>
+                <h2 className="display" style={{ margin: '6px 0 0', fontSize: 20 }}>下发下载任务</h2>
+              </div>
+              <button type="button" className="btn btn--ghost btn--sm" onClick={() => setShowNewTask(false)}>
+                <Icon name="x" size={15} />
+              </button>
+            </div>
+
+            <div className="subnav" style={{ marginBottom: 16 }}>
+              <button
+                type="button"
+                className={`subnav__btn ${taskMode === 'links' ? 'is-active' : ''}`}
+                onClick={() => setTaskMode('links')}
+              >
+                01 LINKS // 粘贴消息链接
+              </button>
+              <button
+                type="button"
+                className={`subnav__btn ${taskMode === 'range' ? 'is-active' : ''}`}
+                onClick={() => setTaskMode('range')}
+              >
+                02 RANGE // 频道范围扫描
+              </button>
+            </div>
+
+            {taskMode === 'links' ? (
+              <div className="form-row">
+                <label>TELEGRAM LINKS // 支持多条链接，每行一条（自动拉取相册组）</label>
+                <textarea
+                  className="field mono"
+                  rows={5}
+                  style={{ height: 'auto', padding: '10px 12px', resize: 'vertical' }}
+                  placeholder={'https://t.me/channel_name/123\nhttps://t.me/c/1234567890/456'}
+                  value={taskLinks}
+                  onChange={(e) => setTaskLinks(e.target.value)}
+                  autoFocus
+                />
+              </div>
+            ) : (
+              <>
+                <div className="form-row">
+                  <label>CHANNEL TARGET // 频道链接、@用户名或 Chat ID</label>
+                  <input
+                    className="field mono"
+                    placeholder="https://t.me/c/1234567890 或 @channel 或 -1001234567890"
+                    value={taskTarget}
+                    onChange={(e) => setTaskTarget(e.target.value)}
+                    autoFocus
+                  />
+                </div>
+                <div className="form-two">
+                  <div className="form-row">
+                    <label>START_ID // 起始消息 ID（可选）</label>
+                    <input type="number" min={0} className="field mono" placeholder="0 = 从头" value={taskStartId} onChange={(e) => setTaskStartId(e.target.value)} />
+                  </div>
+                  <div className="form-row">
+                    <label>END_ID // 结束消息 ID（0 = 到最新）</label>
+                    <input type="number" min={0} className="field mono" placeholder="0 = 到最新" value={taskEndId} onChange={(e) => setTaskEndId(e.target.value)} />
+                  </div>
+                </div>
+                <div className="form-two">
+                  <div className="form-row">
+                    <label>LIMIT // 最大条数（可选）</label>
+                    <input type="number" min={0} className="field mono" placeholder="0 = 不限" value={taskLimit} onChange={(e) => setTaskLimit(e.target.value)} />
+                  </div>
+                  <div className="form-row">
+                    <label>FILTER // 过滤条件（可选）</label>
+                    <input className="field mono" placeholder="如 media_file_size >= 10MB" value={taskFilter} onChange={(e) => setTaskFilter(e.target.value)} />
+                  </div>
+                </div>
+              </>
+            )}
+
+            {taskError && (
+              <div className="mono" style={{ padding: '10px 12px', marginBottom: 14, border: '1px solid var(--danger)', background: 'var(--danger-soft)', color: 'var(--danger)', fontSize: 12 }}>
+                [ERROR] {taskError}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 6 }}>
+              <button type="button" className="btn btn--ghost" disabled={submittingTask} onClick={() => setShowNewTask(false)}>
+                取消
+              </button>
+              <button type="submit" className="btn btn--primary" disabled={submittingTask}>
+                <Icon name="send" size={14} /> {submittingTask ? 'DISPATCHING…' : '立即入队'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </>
   )
