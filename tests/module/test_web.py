@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 
-from module import download_stat, organizer, web, web_log
+from module import download_stat, history_store, organizer, web, web_log
 from module.app import TaskNode
 from module.download_stat import DownloadState
 
@@ -119,6 +119,7 @@ class WebRoutesTestCase(unittest.TestCase):
             cfg.auto_learn_aliases = False
             organizer.configure(cfg)
             organizer.reset()
+            history_store.configure(os.path.join(tmp, "history.db"))
             organizer.enqueue_downloaded_file(sample)
             try:
                 with self.flask_app.test_client() as client:
@@ -193,6 +194,7 @@ class WebRoutesTestCase(unittest.TestCase):
                     self.assertEqual(200, cl_resp.status_code)
                     self.assertEqual([], cl_resp.get_json()["backups"]["batches"])
             finally:
+                history_store.close()
                 organizer.configure(original_config)
                 organizer.reset()
 
@@ -253,3 +255,37 @@ class WebRoutesTestCase(unittest.TestCase):
                 download_stat._download_result.clear()
             organizer.configure(original_config)
             organizer.reset()
+
+    def test_analytics_history_and_fingerprint_endpoints(self):
+        self.flask_app.config["LOGIN_DISABLED"] = True
+        with tempfile.TemporaryDirectory() as tmp:
+            history_store.configure(os.path.join(tmp, "history.db"))
+            history_store.record_download(
+                chat_id=-1001,
+                chat_title="测试频道",
+                message_id=42,
+                filename="Alice - night.mp3",
+                file_size=5000,
+                file_unique_id="UID_WEB_TEST",
+                status="success",
+            )
+            try:
+                with self.flask_app.test_client() as client:
+                    analytics = client.get("/get_analytics?days=7").get_json()
+                    self.assertEqual(1, analytics["totals"]["success"])
+                    self.assertEqual(7, len(analytics["daily"]))
+
+                    hist = client.get("/get_history?type=download&q=night").get_json()
+                    self.assertEqual(1, hist["total"])
+
+                    fps = client.get("/get_fingerprints?q=UID_WEB_TEST").get_json()
+                    self.assertEqual(1, fps["total"])
+
+                    del_resp = client.post(
+                        "/delete_fingerprint",
+                        json={"file_unique_id": "UID_WEB_TEST"},
+                    )
+                    self.assertEqual(200, del_resp.status_code)
+                    self.assertEqual(0, client.get("/get_fingerprints").get_json()["total"])
+            finally:
+                history_store.close()

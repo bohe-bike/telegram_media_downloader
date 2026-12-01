@@ -22,6 +22,8 @@ import time
 import unicodedata
 from typing import Dict, List, Optional, Tuple
 
+from module import history_store
+
 try:
     from mutagen import File as MutagenFile
 except Exception:  # pragma: no cover - mutagen is an optional runtime dependency
@@ -1494,6 +1496,18 @@ def _execute_entry(
             entry["message"] = f"与目标文件内容一致，已清理重复源文件（备份至 {backup}）"
             with _plan_lock:
                 _pending_sources.pop(source, None)
+            history_store.record_organize(
+                batch_id=os.path.basename(backup_root),
+                filename=entry.get("filename", ""),
+                kind=entry.get("kind", "audio"),
+                author=entry.get("author", ""),
+                channel_folder=entry.get("channel_folder", ""),
+                source=source,
+                target=target,
+                status="done",
+                message=entry["message"],
+                file_size=os.path.getsize(backup) if os.path.isfile(backup) else 0,
+            )
             return entry
 
         if not is_identical and policy == "rename":
@@ -1521,6 +1535,39 @@ def _execute_entry(
     verify_mode = _effective_verify_mode(config)
     if verify_mode == "sha256":
         entry["checksum_before"] = _sha256(source)
+        if policy == "dedupe":
+            cross_dup = history_store.find_duplicate_by_sha256(
+                entry["checksum_before"], exclude_path=source
+            )
+            if cross_dup:
+                try:
+                    os.remove(source)
+                except OSError as exc:
+                    entry["status"] = "failed"
+                    entry["message"] = f"清理跨文件名重复源文件失败: {exc}"
+                    return entry
+                entry["duplicate"] = True
+                entry["status"] = "done"
+                entry["message"] = (
+                    f"跨文件名内容完全重复（已有：{cross_dup.get('save_path', '')}），"
+                    f"已清理重复源文件（备份至 {backup}）"
+                )
+                with _plan_lock:
+                    _pending_sources.pop(source, None)
+                history_store.record_organize(
+                    batch_id=os.path.basename(backup_root),
+                    filename=entry.get("filename", ""),
+                    kind=entry.get("kind", "audio"),
+                    author=entry.get("author", ""),
+                    channel_folder=entry.get("channel_folder", ""),
+                    source=source,
+                    target=cross_dup.get("save_path", target),
+                    status="done",
+                    message=entry["message"],
+                    file_size=os.path.getsize(backup) if os.path.isfile(backup) else 0,
+                    sha256=entry["checksum_before"],
+                )
+                return entry
     note = ""
     if (
         entry["kind"] == "audio"
@@ -1587,6 +1634,19 @@ def _execute_entry(
     entry["message"] = f"已移动到 {target}" + (f"（{note}）" if note else "")
     with _plan_lock:
         _pending_sources.pop(source, None)
+    history_store.record_organize(
+        batch_id=os.path.basename(backup_root),
+        filename=entry.get("filename", ""),
+        kind=entry.get("kind", "audio"),
+        author=entry.get("author", ""),
+        channel_folder=entry.get("channel_folder", ""),
+        source=source,
+        target=target,
+        status="done",
+        message=entry["message"],
+        file_size=expected_size,
+        sha256=hash_after,
+    )
     return entry
 
 

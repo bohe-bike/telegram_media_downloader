@@ -28,7 +28,7 @@ from flask_login import (
 from werkzeug.utils import safe_join
 
 import utils
-from module import organizer, web_log
+from module import history_store, organizer, web_log
 from module.app import Application
 from module.download_stat import (
     DownloadState,
@@ -127,6 +127,7 @@ def init_web(app: Application):
     global web_login_users
     bind_app(app)
     web_log.install_log_sink()
+    history_store.configure(os.path.join(app.log_file_path, "history.db"))
     if not app.organize_config.download_root:
         app.organize_config.download_root = app.save_path
     organizer.configure(app.organize_config)
@@ -709,6 +710,9 @@ def _serialize_settings() -> dict:
             "download_media_timeout": int(getattr(app, "download_media_timeout", 3600))
             if app
             else 3600,
+            "enable_global_dedup": bool(getattr(app, "enable_global_dedup", True))
+            if app
+            else True,
         },
         "proxy": {
             "enabled": bool(proxy and proxy.get("hostname")),
@@ -831,6 +835,8 @@ def save_settings():
                 )
             except (TypeError, ValueError):
                 pass
+        if "enable_global_dedup" in gen_in:
+            app.enable_global_dedup = bool(gen_in["enable_global_dedup"])
 
     persisted = False
     if app is not None:
@@ -839,6 +845,7 @@ def save_settings():
             app.config["failed_download_retry_count"] = app.failed_download_retry_count
             app.config["failed_download_retry_interval"] = app.failed_download_retry_interval
             app.config["download_media_timeout"] = app.download_media_timeout
+            app.config["enable_global_dedup"] = app.enable_global_dedup
             org_cfg = app.config.get("organize")
             if not isinstance(org_cfg, dict):
                 org_cfg = {}
@@ -896,3 +903,66 @@ def save_settings():
             "settings": _serialize_settings(),
         }
     )
+
+
+@_flask_app.route("/get_analytics")
+@login_required
+def get_analytics():
+    """Return SQLite-backed cumulative metrics, N-day trend, and top channels."""
+    try:
+        days = int(request.args.get("days", 7))
+    except ValueError:
+        days = 7
+    return jsonify(history_store.get_analytics(days=days))
+
+
+@_flask_app.route("/get_history")
+@login_required
+def get_history():
+    """Query persistent download or organize history from SQLite."""
+    history_type = (request.args.get("type") or "download").strip().lower()
+    status = request.args.get("status", "")
+    chat = request.args.get("chat", "")
+    query = request.args.get("q", "")
+    try:
+        limit = int(request.args.get("limit", 100))
+    except ValueError:
+        limit = 100
+    try:
+        offset = int(request.args.get("offset", 0))
+    except ValueError:
+        offset = 0
+
+    if history_type == "organize":
+        return jsonify(
+            history_store.query_organize_history(
+                limit=limit, offset=offset, status=status, query=query
+            )
+        )
+    return jsonify(
+        history_store.query_download_history(
+            limit=limit, offset=offset, status=status, chat=chat, query=query
+        )
+    )
+
+
+@_flask_app.route("/get_fingerprints")
+@login_required
+def get_fingerprints():
+    """List global deduplication fingerprints."""
+    query = request.args.get("q", "")
+    try:
+        limit = int(request.args.get("limit", 100))
+    except ValueError:
+        limit = 100
+    return jsonify(history_store.list_fingerprints(query=query, limit=limit))
+
+
+@_flask_app.route("/delete_fingerprint", methods=["POST"])
+@login_required
+def delete_fingerprint():
+    """Remove a deduplication fingerprint so the media can be downloaded again."""
+    payload = request.get_json(silent=True) or {}
+    uid = str(payload.get("file_unique_id") or "").strip()
+    result = history_store.delete_fingerprint(uid)
+    return jsonify(result), (200 if result["ok"] else 400)

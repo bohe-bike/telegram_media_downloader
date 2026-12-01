@@ -423,6 +423,7 @@ class Application:
         self.run_until_all_task_finish_timeout: int = 3600
         self.failed_download_retry_count: int = 2
         self.failed_download_retry_interval: int = 30
+        self.enable_global_dedup: bool = True
         self.allowed_user_ids: yaml.comments.CommentedSeq = yaml.comments.CommentedSeq(
             []
         )
@@ -553,6 +554,8 @@ class Application:
         self.download_media_timeout = get_config(
             _config, "download_media_timeout", self.download_media_timeout, int
         )
+        if "enable_global_dedup" in _config:
+            self.enable_global_dedup = bool(_config["enable_global_dedup"])
         self.run_until_all_task_finish_timeout = get_config(
             _config,
             "run_until_all_task_finish_timeout",

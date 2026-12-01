@@ -1,15 +1,19 @@
 /** 与 Flask 后端通信的 API 客户端（相对路径，开发时由 Vite 代理） */
 import type {
+  AnalyticsResponse,
   AppSettings,
   AuthStatus,
   BackupActionResult,
+  DownloadHistoryResponse,
   DownloadItem,
   DownloadStatus,
   DownloadSummary,
   ExecuteResult,
   ExecuteStatusResponse,
+  FingerprintsResponse,
   LogsResponse,
   OrganizeBackupsResponse,
+  OrganizeHistoryResponse,
   OrganizePlan,
   OrganizeRuleMutationResult,
   OrganizeRules,
@@ -173,6 +177,48 @@ export const api = {
     return request<SaveSettingsResult>('/save_settings', {
       method: 'POST',
       body: JSON.stringify(payload),
+    })
+  },
+  getAnalytics(days = 7): Promise<AnalyticsResponse> {
+    return request<AnalyticsResponse>(`/get_analytics?days=${days}`)
+  },
+  getDownloadHistory(params?: {
+    status?: string
+    chat?: string
+    q?: string
+    limit?: number
+    offset?: number
+  }): Promise<DownloadHistoryResponse> {
+    const qs = new URLSearchParams({ type: 'download' })
+    if (params?.status && params.status !== 'all') qs.set('status', params.status)
+    if (params?.chat && params.chat !== 'all') qs.set('chat', params.chat)
+    if (params?.q) qs.set('q', params.q)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    if (params?.offset) qs.set('offset', String(params.offset))
+    return request<DownloadHistoryResponse>(`/get_history?${qs.toString()}`)
+  },
+  getOrganizeHistory(params?: {
+    status?: string
+    q?: string
+    limit?: number
+    offset?: number
+  }): Promise<OrganizeHistoryResponse> {
+    const qs = new URLSearchParams({ type: 'organize' })
+    if (params?.status && params.status !== 'all') qs.set('status', params.status)
+    if (params?.q) qs.set('q', params.q)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    if (params?.offset) qs.set('offset', String(params.offset))
+    return request<OrganizeHistoryResponse>(`/get_history?${qs.toString()}`)
+  },
+  getFingerprints(q = '', limit = 100): Promise<FingerprintsResponse> {
+    const qs = new URLSearchParams({ limit: String(limit) })
+    if (q) qs.set('q', q)
+    return request<FingerprintsResponse>(`/get_fingerprints?${qs.toString()}`)
+  },
+  deleteFingerprint(file_unique_id: string): Promise<{ ok: boolean; message: string }> {
+    return request<{ ok: boolean; message: string }>('/delete_fingerprint', {
+      method: 'POST',
+      body: JSON.stringify({ file_unique_id }),
     })
   },
 }

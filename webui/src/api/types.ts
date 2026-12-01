@@ -229,6 +229,7 @@ export interface AppSettings {
     failed_download_retry_count: number
     failed_download_retry_interval: number
     download_media_timeout: number
+    enable_global_dedup: boolean
   }
   proxy: {
     enabled: boolean
@@ -268,4 +269,103 @@ export interface SaveSettingsResult {
   persisted?: boolean
   message: string
   settings: AppSettings
+}
+
+export interface AnalyticsDay {
+  date: string
+  label: string
+  success: number
+  failed: number
+  duplicate: number
+  bytes: number
+  organized: number
+}
+
+export interface AnalyticsTopChannel {
+  chat_id: string
+  chat_title: string
+  count: number
+  bytes: number
+  size_fmt: string
+}
+
+export interface AnalyticsResponse {
+  totals: {
+    total_downloads: number
+    success: number
+    failed: number
+    skipped: number
+    dedup_saved_count: number
+    dedup_saved_bytes: number
+    dedup_saved_fmt: string
+    total_bytes: number
+    total_size_fmt: string
+    organized_done: number
+    unique_fingerprints: number
+  }
+  daily: AnalyticsDay[]
+  top_channels: AnalyticsTopChannel[]
+}
+
+export interface DownloadHistoryItem {
+  id: number
+  chat_id: string
+  chat_title: string
+  message_id: number
+  filename: string
+  save_path: string
+  media_type: string
+  file_size: number
+  file_size_fmt: string
+  file_unique_id: string
+  status: string
+  reason: string
+  attempt: number
+  retry_count: number
+  created_at: number
+}
+
+export interface DownloadHistoryResponse {
+  items: DownloadHistoryItem[]
+  total: number
+  channels: Array<{ chat_id: string; chat_title: string }>
+}
+
+export interface OrganizeHistoryItem {
+  id: number
+  batch_id: string
+  filename: string
+  kind: string
+  author: string
+  channel_folder: string
+  source: string
+  target: string
+  status: string
+  message: string
+  file_size: number
+  file_size_fmt: string
+  created_at: number
+}
+
+export interface OrganizeHistoryResponse {
+  items: OrganizeHistoryItem[]
+  total: number
+}
+
+export interface FingerprintItem {
+  file_unique_id: string
+  sha256: string
+  file_size: number
+  file_size_fmt: string
+  filename: string
+  save_path: string
+  chat_id: string
+  chat_title: string
+  message_id: number
+  first_seen_at: number
+}
+
+export interface FingerprintsResponse {
+  items: FingerprintItem[]
+  total: number
 }

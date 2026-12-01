@@ -19,7 +19,7 @@ if "pyrogram" not in sys.modules:
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from module.app import Application  # noqa: E402
-from module import organizer, web as web_module, web_log  # noqa: E402
+from module import history_store, organizer, web as web_module, web_log  # noqa: E402
 
 
 def main():
@@ -31,6 +31,7 @@ def main():
     if not app.organize_config.download_root:
         app.organize_config.download_root = app.save_path
     organizer.configure(app.organize_config)
+    history_store.configure(os.path.join(app.log_file_path, "history.db"))
     web_module.bind_app(app)
     web_log.install_log_sink()
     web_log.append_log(

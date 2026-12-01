@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest import mock
 
-from module import organizer
+from module import history_store, organizer
 
 
 class OrganizerTestCase(unittest.TestCase):
@@ -24,11 +24,13 @@ class OrganizerTestCase(unittest.TestCase):
         self.config.plan_file = os.path.join(self.root, "plan.json")
         self.config.scan_library_roots = False
         self.config.auto_learn_aliases = False
+        history_store.configure(os.path.join(self.root, "history.db"))
         organizer.configure(self.config)
         organizer.reset()
 
     def tearDown(self):
         organizer.reset()
+        history_store.close()
         self.temp_dir.cleanup()
 
     def _touch(self, path, content=b"data"):
@@ -597,3 +599,24 @@ class OrganizerTestCase(unittest.TestCase):
         health = organizer.check_mount_health(self.config)
         self.assertTrue(health["ok"])
         self.assertTrue(any("backup_dir" in w for w in health["warnings"]))
+
+    def test_cross_filename_sha256_dedupe_during_organize(self):
+        first = self._touch(os.path.join(self.downloads, "Alice - original.mp4"), b"same-payload-xyz")
+        organizer.enqueue_downloaded_file(first)
+        organizer.build_plan()
+        res1 = organizer.execute_plan()
+        self.assertTrue(res1["ok"])
+        archived = os.path.join(self.sync_root, "mp4", "Alice", "Alice - original.mp4")
+        self.assertTrue(os.path.isfile(archived))
+
+        # Second file has a DIFFERENT filename, same content bytes.
+        second = self._touch(os.path.join(self.downloads, "Alice - renamed_copy.mp4"), b"same-payload-xyz")
+        organizer.enqueue_downloaded_file(second)
+        organizer.build_plan()
+        res2 = organizer.execute_plan(conflict_policy="dedupe")
+        self.assertTrue(res2["ok"])
+        self.assertFalse(os.path.exists(second))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.sync_root, "mp4", "Alice", "Alice - renamed_copy.mp4"))
+        )
+        self.assertIn("跨文件名内容完全重复", res2["results"][0]["message"])

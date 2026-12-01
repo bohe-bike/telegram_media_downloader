@@ -10,7 +10,7 @@ import pyrogram
 from loguru import logger
 from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 
-from module import organizer
+from module import history_store, organizer
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
 from module.download_stat import (
@@ -662,6 +662,29 @@ async def download_task(
     return download_status, file_name, file_size
 
 
+def _extract_message_media_identity(
+    message: pyrogram.types.Message,
+) -> Tuple[str, str]:
+    """Return ``(media_type, file_unique_id)`` safely (ignoring non-str mocks)."""
+    for mtype in (
+        "audio",
+        "video",
+        "document",
+        "photo",
+        "voice",
+        "video_note",
+        "animation",
+    ):
+        media_obj = getattr(message, mtype, None)
+        if media_obj is None:
+            continue
+        uid = getattr(media_obj, "file_unique_id", None)
+        if isinstance(uid, str) and uid.strip():
+            return mtype, uid.strip()
+        return mtype, ""
+    return "", ""
+
+
 async def finalize_download_task(
     client: pyrogram.Client,
     message: pyrogram.types.Message,
@@ -696,6 +719,7 @@ async def finalize_download_task(
     node.download_status[message.id] = download_status
     if download_status is DownloadStatus.FailedDownload:
         _remember_failed_task(message, node)
+    chat_display_name = _get_chat_display_name(node.chat_id, message)
     finish_download_status(
         node.chat_id,
         message.id,
@@ -707,7 +731,27 @@ async def finalize_download_task(
         node=node,
         attempt=retry_count + 1,
         retry_count=retry_count,
-        chat_title=_get_chat_display_name(node.chat_id, message),
+        chat_title=chat_display_name,
+    )
+    media_type_name, media_unique_id = _extract_message_media_identity(message)
+    persisted_status = (
+        "duplicate"
+        if status_name == "skipped" and (result_detail or "").startswith("全局去重跳过")
+        else status_name
+    )
+    history_store.record_download(
+        chat_id=node.chat_id,
+        chat_title=chat_display_name,
+        message_id=message.id,
+        filename=result_file_name,
+        save_path=file_name or "",
+        media_type=media_type_name,
+        file_size=file_size or expected_size,
+        file_unique_id=media_unique_id,
+        status=persisted_status,
+        reason=result_detail or "",
+        attempt=retry_count + 1,
+        retry_count=retry_count,
     )
 
     try:
@@ -955,6 +999,24 @@ async def download_media(
                 ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
 
             if _can_download(_type, file_formats, file_format):
+                media_uid = getattr(_media, "file_unique_id", None)
+                if (
+                    getattr(app, "enable_global_dedup", True)
+                    and isinstance(media_uid, str)
+                    and media_uid.strip()
+                ):
+                    dup = history_store.find_duplicate_by_unique_id(media_uid.strip())
+                    if dup:
+                        origin = dup.get("chat_title") or dup.get("chat_id") or "历史记录"
+                        node.download_result_detail[message.id] = (
+                            f"全局去重跳过（已在 {origin} 下载过：{dup.get('filename', '')}）"
+                        )
+                        logger.info(
+                            f"id={message.id} {ui_file_name} skipped by global dedup "
+                            f"(file_unique_id={media_uid.strip()}, origin={origin})."
+                        )
+                        return DownloadStatus.SkipDownload, None
+
                 if _is_exist(file_name):
                     file_size = os.path.getsize(file_name)
                     # Without a reported media size any existing file is

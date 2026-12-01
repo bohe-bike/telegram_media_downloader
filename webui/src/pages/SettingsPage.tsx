@@ -285,7 +285,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                     onChange={(e) => patchGen('failed_download_retry_interval', Math.max(1, Number(e.target.value) || 1))}
                   />
                 </div>
-                <div className="form-row" style={{ marginBottom: 0 }}>
+                <div className="form-row">
                   <label>MEDIA_TIMEOUT // 单文件超时（秒）</label>
                   <input
                     type="number"
@@ -296,6 +296,18 @@ export function SettingsPage({ onAuthRequired }: Props) {
                     onChange={(e) => patchGen('download_media_timeout', Math.max(0, Number(e.target.value) || 0))}
                   />
                 </div>
+              </div>
+
+              <div style={{ paddingTop: 6 }}>
+                <label className="check-line">
+                  <input
+                    type="checkbox"
+                    className="rowcheck"
+                    checked={settings.general.enable_global_dedup}
+                    onChange={(e) => patchGen('enable_global_dedup', e.target.checked)}
+                  />
+                  全局跨频道去重（下载前按 Telegram file_unique_id 拦截重复转发）
+                </label>
               </div>
             </div>
 

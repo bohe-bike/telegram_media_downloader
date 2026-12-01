@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
-import type { DownloadItem, DownloadSummary } from '../api/types'
+import type { AnalyticsResponse, DownloadItem, DownloadSummary } from '../api/types'
 import { Icon } from '../components/Icon'
 import { DownloadBadge } from '../components/Badges'
 import { baseName, channelColor, fileKind, fileTag, toNumber } from '../lib/format'
@@ -24,8 +24,18 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
   const [refreshing, setRefreshing] = useState(false)
   const [cancellingKey, setCancellingKey] = useState('')
   const [toast, setToast] = useState('')
+  const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null)
   const pendingRef = useRef(false)
   const aliveRef = useRef(true)
+
+  const loadAnalytics = useCallback(async () => {
+    try {
+      const data = await api.getAnalytics(7)
+      if (aliveRef.current) setAnalytics(data)
+    } catch (e) {
+      if (aliveRef.current && e instanceof AuthRequiredError) onAuthRequired()
+    }
+  }, [onAuthRequired])
 
   const fetchData = useCallback(async () => {
     if (pendingRef.current) return
@@ -46,9 +56,15 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
   useEffect(() => {
     aliveRef.current = true
     fetchData()
+    loadAnalytics()
     const id = window.setInterval(fetchData, 1000)
-    return () => { aliveRef.current = false; window.clearInterval(id) }
-  }, [fetchData])
+    const aid = window.setInterval(loadAnalytics, 15000)
+    return () => {
+      aliveRef.current = false
+      window.clearInterval(id)
+      window.clearInterval(aid)
+    }
+  }, [fetchData, loadAnalytics])
 
   const channels = Array.from(
     new Map(items.map((i) => [i.chat, i.chat_title || i.chat])).entries(),
@@ -230,6 +246,91 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
           </tbody>
         </table>
       </div>
+
+      {analytics && (
+        <section className="analytics-grid">
+          <div className="card" style={{ padding: '18px 20px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+              <div>
+                <span className="hud-kicker">7D.TELEMETRY // SQLITE ARCHIVE</span>
+                <div className="mono muted" style={{ fontSize: 11, marginTop: 4 }}>
+                  累计完成 <b style={{ color: 'var(--text)' }}>{analytics.totals.success}</b> ·
+                  总归档 <b style={{ color: 'var(--accent)' }}>{analytics.totals.total_size_fmt}</b> ·
+                  去重拦截 <b style={{ color: 'var(--success)' }}>{analytics.totals.dedup_saved_count}</b>（省 {analytics.totals.dedup_saved_fmt}）
+                </div>
+              </div>
+              <div className="mono" style={{ display: 'flex', gap: 12, fontSize: 11, color: 'var(--text-muted)' }}>
+                <span><i style={{ display: 'inline-block', width: 8, height: 8, background: 'var(--accent)', marginRight: 5 }} />下载</span>
+                <span><i style={{ display: 'inline-block', width: 8, height: 8, background: 'var(--success)', marginRight: 5 }} />整理</span>
+              </div>
+            </div>
+
+            {(() => {
+              const peak = Math.max(1, ...analytics.daily.map((d) => Math.max(d.success, d.organized)))
+              return (
+                <div className="hud-chart">
+                  {analytics.daily.map((d) => {
+                    const dlH = d.success > 0 ? Math.max(8, Math.round((d.success / peak) * 100)) : 2
+                    const orgH = d.organized > 0 ? Math.max(8, Math.round((d.organized / peak) * 100)) : 2
+                    return (
+                      <div
+                        key={d.date}
+                        className="hud-chart__col"
+                        title={`${d.date}\n下载成功: ${d.success}\n整理完成: ${d.organized}\n全局去重拦截: ${d.duplicate}\n失败: ${d.failed}`}
+                      >
+                        <span className="hud-chart__val">{d.success + d.organized > 0 ? `${d.success}/${d.organized}` : '—'}</span>
+                        <div className="hud-chart__bars">
+                          <span className="hud-chart__bar hud-chart__bar--dl" style={{ height: `${dlH}%`, opacity: d.success > 0 ? 1 : 0.2 }} />
+                          <span className="hud-chart__bar hud-chart__bar--org" style={{ height: `${orgH}%`, opacity: d.organized > 0 ? 1 : 0.2 }} />
+                        </div>
+                        <span className="hud-chart__lbl">{d.label}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              )
+            })()}
+          </div>
+
+          <div className="card" style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+                <span className="hud-kicker">TOP.CHANNELS // 频道排行</span>
+                <span className="mono faint" style={{ fontSize: 11 }}>FP [{analytics.totals.unique_fingerprints}]</span>
+              </div>
+              {analytics.top_channels.length === 0 ? (
+                <div className="empty" style={{ padding: '32px 10px' }}>[ NO ARCHIVE DATA ]</div>
+              ) : (
+                <div className="rank-list">
+                  {(() => {
+                    const maxCnt = Math.max(1, ...analytics.top_channels.map((c) => c.count))
+                    return analytics.top_channels.map((ch) => (
+                      <div key={ch.chat_id}>
+                        <div className="rank-item__top">
+                          <span className="rank-item__name" title={ch.chat_title}>
+                            <i className="chan__dot" style={{ display: 'inline-block', marginRight: 7, background: channelColor(ch.chat_id) }} />
+                            {ch.chat_title}
+                          </span>
+                          <span className="mono muted" style={{ fontSize: 11, flexShrink: 0 }}>
+                            {ch.count} · {ch.size_fmt}
+                          </span>
+                        </div>
+                        <div className="progress" style={{ height: 5 }}>
+                          <div className="progress__bar" style={{ width: `${Math.round((ch.count / maxCnt) * 100)}%` }} />
+                        </div>
+                      </div>
+                    ))
+                  })()}
+                </div>
+              )}
+            </div>
+            <div className="mono faint" style={{ fontSize: 11, paddingTop: 12, marginTop: 12, borderTop: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between' }}>
+              <span>ORGANIZED // 已整理</span>
+              <b style={{ color: 'var(--success)' }}>{analytics.totals.organized_done} 项</b>
+            </div>
+          </div>
+        </section>
+      )}
     </>
   )
 }
