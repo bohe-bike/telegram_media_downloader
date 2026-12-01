@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
-import type { AppSettings, ConflictPolicy } from '../api/types'
+import type { AppSettings, ConflictPolicy, VerifyTargetMode } from '../api/types'
 import { Icon } from '../components/Icon'
 
 interface Props {
@@ -158,6 +158,75 @@ export function SettingsPage({ onAuthRequired }: Props) {
                 <input type="checkbox" className="rowcheck" checked={settings.organize.scan_download_root} onChange={(e) => patchOrg('scan_download_root', e.target.checked)} />
                 启动时扫描下载目录待整理文件
               </label>
+            </div>
+
+            {/* CD2 / 远程挂载盘适配区 */}
+            <div style={{ padding: '14px 16px', marginBottom: 16, background: 'var(--bg-elevated)', border: '1px solid var(--line)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 10, flexWrap: 'wrap' }}>
+                <label className="check-line" style={{ fontWeight: 600, color: 'var(--accent)' }}>
+                  <input
+                    type="checkbox"
+                    className="rowcheck"
+                    checked={settings.organize.remote_mount_mode}
+                    onChange={(e) => {
+                      const on = e.target.checked
+                      patchOrg('remote_mount_mode', on)
+                      if (on) patchOrg('verify_target_mode', 'size')
+                    }}
+                  />
+                  CD2 / 远程挂载盘适配模式（零回源校验）
+                </label>
+                {settings.organize.mount_health?.checked && (
+                  <span className={`badge ${settings.organize.mount_health.ok ? 'badge--done' : 'badge--failed'}`}>
+                    <i className="dot" />
+                    {settings.organize.mount_health.ok ? 'MOUNT // OK' : 'MOUNT // BLOCKED'}
+                  </span>
+                )}
+              </div>
+
+              {settings.organize.mount_health && !settings.organize.mount_health.ok && (
+                <div className="mono" style={{ fontSize: 11, color: 'var(--danger)', marginBottom: 10 }}>
+                  [BLOCKED] {settings.organize.mount_health.error}
+                </div>
+              )}
+              {settings.organize.mount_health?.warnings?.map((w, idx) => (
+                <div key={idx} className="mono" style={{ fontSize: 11, color: 'var(--warning)', marginBottom: 10 }}>
+                  [WARN] {w}
+                </div>
+              ))}
+
+              <div className="form-two">
+                <div className="form-row">
+                  <label>BACKUP_DIR // 备份目录（CD2 建议填 NAS 本地绝对路径）</label>
+                  <input
+                    className="field mono"
+                    value={settings.organize.backup_dir}
+                    onChange={(e) => patchOrg('backup_dir', e.target.value)}
+                    placeholder="如 /volume1/downloads/.organize_backup"
+                  />
+                </div>
+                <div className="form-row">
+                  <label>VERIFY_MODE // 移动后校验方式</label>
+                  <select
+                    className="field"
+                    value={settings.organize.verify_target_mode}
+                    onChange={(e) => patchOrg('verify_target_mode', e.target.value as VerifyTargetMode)}
+                  >
+                    <option value="size">字节大小校验（CD2/网盘推荐，不回源）</option>
+                    <option value="sha256">SHA-256 完整校验（本地硬盘推荐）</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="form-row" style={{ marginBottom: 0 }}>
+                <label>MOUNT_SENTINEL // 挂载哨兵文件或目录（可选，防 CD2 掉挂载写穿本地盘）</label>
+                <input
+                  className="field mono"
+                  value={settings.organize.mount_sentinel}
+                  onChange={(e) => patchOrg('mount_sentinel', e.target.value)}
+                  placeholder="例如 .cd2_ready 或 mp3（位于 sync_root 下）"
+                />
+              </div>
             </div>
 
             <div className="form-row" style={{ marginBottom: 0 }}>

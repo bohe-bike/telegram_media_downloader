@@ -560,3 +560,40 @@ class OrganizerTestCase(unittest.TestCase):
         self.assertTrue(cleaned["ok"])
         self.assertEqual(1, cleaned["removed_batches"])
         self.assertEqual([], cleaned["backups"]["batches"])
+
+    def test_remote_mount_mode_uses_size_verify_and_sentinel_guard(self):
+        local_backup = os.path.join(self.root, "local_backup")
+        self.config.remote_mount_mode = True
+        self.config.backup_dir = local_backup
+        self.config.mount_sentinel = ".cd2_ready"
+
+        video = self._touch(os.path.join(self.downloads, "Alice - stream.mp4"), b"123456789")
+        organizer.enqueue_downloaded_file(video)
+        plan = organizer.build_plan()
+
+        # Without sentinel file, mount health blocks execution to prevent write-through.
+        self.assertFalse(plan["mount_health"]["ok"])
+        blocked = organizer.execute_plan()
+        self.assertFalse(blocked["ok"])
+        self.assertIn(".cd2_ready", blocked["message"])
+        self.assertTrue(os.path.isfile(video))
+
+        # Create sentinel file -> execution succeeds using size check without calling _sha256!
+        self._touch(os.path.join(self.sync_root, ".cd2_ready"), b"ok")
+        with mock.patch.object(
+            organizer, "_sha256", side_effect=AssertionError("should not read remote target for sha256")
+        ):
+            res = organizer.execute_plan()
+
+        self.assertTrue(res["ok"])
+        target = os.path.join(self.sync_root, "mp4", "Alice", "Alice - stream.mp4")
+        self.assertTrue(os.path.isfile(target))
+        self.assertTrue(os.path.isdir(local_backup))
+
+    def test_remote_mount_mode_warns_when_backup_is_inside_sync_root(self):
+        self.config.remote_mount_mode = True
+        self.config.backup_dir = ".organize_backup"
+        os.makedirs(os.path.join(self.sync_root, "mp3"), exist_ok=True)
+        health = organizer.check_mount_health(self.config)
+        self.assertTrue(health["ok"])
+        self.assertTrue(any("backup_dir" in w for w in health["warnings"]))

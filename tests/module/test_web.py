@@ -229,12 +229,23 @@ class WebRoutesTestCase(unittest.TestCase):
                 self.assertIn("organize", settings_before)
                 save_resp = client.post(
                     "/save_settings",
-                    json={"organize": {"conflict_policy": "rename", "fallback_move_on_tag_error": True}},
+                    json={
+                        "organize": {
+                            "conflict_policy": "rename",
+                            "fallback_move_on_tag_error": True,
+                            "remote_mount_mode": True,
+                            "verify_target_mode": "size",
+                            "mount_sentinel": ".cd2_ready",
+                        }
+                    },
                 )
                 self.assertEqual(200, save_resp.status_code)
                 saved = save_resp.get_json()["settings"]
                 self.assertEqual("rename", saved["organize"]["conflict_policy"])
                 self.assertTrue(saved["organize"]["fallback_move_on_tag_error"])
+                self.assertTrue(saved["organize"]["remote_mount_mode"])
+                self.assertEqual("size", saved["organize"]["verify_target_mode"])
+                self.assertEqual(".cd2_ready", saved["organize"]["mount_sentinel"])
         finally:
             web.register_retry_handler(None)
             download_stat.clear_download_cancelled("777", 888)

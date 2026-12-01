@@ -130,6 +130,7 @@ _CAPTION_AUTHOR_RE = re.compile(
 )
 _CAPTION_HASHTAG_RE = re.compile(r"#([^\s#\[\]【】()（）/]{2,40})")
 VALID_CONFLICT_POLICIES = {"skip", "rename", "dedupe"}
+VALID_VERIFY_MODES = {"sha256", "size"}
 MAX_CAPTION_LENGTH = 500
 MAX_STORED_META_ENTRIES = 5000
 
@@ -154,6 +155,9 @@ class OrganizeConfig:
         self.write_audio_tags = True
         self.fallback_move_on_tag_error = False
         self.conflict_policy = "skip"
+        self.remote_mount_mode = False
+        self.verify_target_mode = "sha256"
+        self.mount_sentinel = ""
         self.auto_learn_aliases = True
         self.scan_library_roots = True
         self.scan_download_root = True
@@ -204,6 +208,14 @@ def assign_organize_config(config: OrganizeConfig, raw: dict) -> OrganizeConfig:
     policy = str(raw.get("conflict_policy", config.conflict_policy)).strip().lower()
     if policy in VALID_CONFLICT_POLICIES:
         config.conflict_policy = policy
+    config.remote_mount_mode = bool(
+        raw.get("remote_mount_mode", config.remote_mount_mode)
+    )
+    verify_mode = str(raw.get("verify_target_mode", config.verify_target_mode)).strip().lower()
+    if verify_mode in VALID_VERIFY_MODES:
+        config.verify_target_mode = verify_mode
+    if raw.get("mount_sentinel") is not None:
+        config.mount_sentinel = str(raw["mount_sentinel"]).strip()
     config.auto_learn_aliases = bool(
         raw.get("auto_learn_aliases", config.auto_learn_aliases)
     )
@@ -590,7 +602,7 @@ def _build_author_index(config: OrganizeConfig) -> _AuthorIndex:
         if channel_key and canonical_name:
             index.channel_authors[channel_key] = canonical_name
 
-    if config.auto_learn_aliases and MutagenFile is not None:
+    if config.auto_learn_aliases and not config.remote_mount_mode and MutagenFile is not None:
         _learn_aliases_from_directories(config, index)
     return index
 
@@ -835,11 +847,89 @@ def _channel_folder(config: OrganizeConfig, path: str, chat_title: str = "") -> 
     return chat_title or ""
 
 
-def _files_have_identical_content(left: str, right: str) -> bool:
-    """Return True if two distinct paths have identical size and SHA-256 content."""
+def _effective_verify_mode(config: OrganizeConfig) -> str:
+    if config.verify_target_mode in VALID_VERIFY_MODES:
+        if config.remote_mount_mode and config.verify_target_mode == "sha256":
+            return "size"
+        return config.verify_target_mode
+    return "size" if config.remote_mount_mode else "sha256"
+
+
+def check_mount_health(config: Optional[OrganizeConfig] = None) -> dict:
+    """Verify that sync_root (especially a CD2/FUSE mount) is mounted and safe to write."""
+    config = config or _config
+    if not config.enable or not config.sync_root:
+        return {"ok": True, "checked": False, "error": "", "warnings": []}
+
+    warnings: List[str] = []
+    sync_root = config.sync_root
+
+    if not os.path.isdir(sync_root):
+        return {
+            "ok": False,
+            "checked": True,
+            "error": f"同步库目录不存在：{sync_root}，请检查路径或确认 CD2 挂载已就绪",
+            "warnings": warnings,
+        }
+
+    if config.mount_sentinel:
+        sentinel_path = os.path.join(sync_root, config.mount_sentinel)
+        if not os.path.exists(sentinel_path):
+            return {
+                "ok": False,
+                "checked": True,
+                "error": (
+                    f"未检测到挂载哨兵「{config.mount_sentinel}」，疑似 CD2 掉挂载，"
+                    "已阻止写入以防止写穿本地磁盘"
+                ),
+                "warnings": warnings,
+            }
+    elif config.remote_mount_mode:
+        expected_dirs = [
+            os.path.join(sync_root, d)
+            for d in (config.audio_dir, config.video_dir, config.pending_dir)
+            if d
+        ]
+        has_sub = any(os.path.isdir(path) for path in expected_dirs)
+        try:
+            has_any = bool(os.listdir(sync_root))
+        except OSError:
+            has_any = False
+        if not has_sub and not has_any:
+            return {
+                "ok": False,
+                "checked": True,
+                "error": (
+                    "远程挂载目录为空且未找到 mp3/mp4 子目录，疑似 CD2 尚未挂载"
+                    "（若是全新空库，请先在网盘中新建 mp3 目录或配置挂载哨兵）"
+                ),
+                "warnings": warnings,
+            }
+
+    if config.remote_mount_mode:
+        backup_base = os.path.abspath(_backup_base_dir(config))
+        abs_sync = os.path.abspath(sync_root)
+        try:
+            inside_sync = os.path.commonpath([abs_sync, backup_base]) == abs_sync
+        except ValueError:
+            inside_sync = False
+        if inside_sync:
+            warnings.append(
+                "当前为 CD2 / 远程挂载模式，但备份目录位于同步库内部，建议将 backup_dir 改为 NAS 本地绝对路径以避免双倍上传"
+            )
+
+    return {"ok": True, "checked": True, "error": "", "warnings": warnings}
+
+
+def _files_have_identical_content(
+    left: str, right: str, *, size_only: bool = False
+) -> bool:
+    """Return True if two distinct paths match by size (and SHA-256 unless size_only)."""
     try:
         if os.path.getsize(left) != os.path.getsize(right):
             return False
+        if size_only:
+            return True
         return _sha256(left) == _sha256(right)
     except OSError:
         return False
@@ -887,11 +977,17 @@ def _apply_author(
         entry["action"] = "skip"
         entry["reason"] = f"{reason}；文件已在目标位置"
     elif entry["conflict"]:
-        is_dup = _files_have_identical_content(entry["source"], entry["target"])
+        is_dup = _files_have_identical_content(
+            entry["source"], entry["target"], size_only=config.remote_mount_mode
+        )
         entry["duplicate"] = is_dup
         entry["action"] = "skip"
         if is_dup:
-            entry["reason"] = f"{reason}；与库内文件完全重复"
+            entry["reason"] = (
+                f"{reason}；与库内同名文件大小一致（远程挂载模式未回源校验哈希）"
+                if config.remote_mount_mode
+                else f"{reason}；与库内文件完全重复"
+            )
         else:
             entry["reason"] = f"{reason}；目标文件已存在，默认不覆盖"
     else:
@@ -1190,19 +1286,27 @@ def get_plan(config: Optional[OrganizeConfig] = None, rebuild: bool = True) -> d
         "done": sum(1 for entry in entries if entry["status"] == "done"),
         "failed": sum(1 for entry in entries if entry["status"] == "failed"),
     }
-    warning = ""
+    warning_parts: List[str] = []
     if config.write_audio_tags and MutagenFile is None:
-        warning = "mutagen 未安装，音频标签不会写入；请执行 pip install mutagen"
+        warning_parts.append("mutagen 未安装，音频标签不会写入；请执行 pip install mutagen")
+    mount_health = check_mount_health(config)
+    if not mount_health["ok"] and mount_health["error"]:
+        warning_parts.append(mount_health["error"])
+    warning_parts.extend(mount_health.get("warnings", []))
+    warning = "；".join(warning_parts)
 
     return {
         "enabled": bool(config.enable and config.sync_root),
         "sync_root": config.sync_root,
         "generated_at": generated_at,
         "warning": warning,
+        "mount_health": mount_health,
         "summary": summary,
         "options": {
             "conflict_policy": config.conflict_policy,
             "fallback_move_on_tag_error": config.fallback_move_on_tag_error,
+            "remote_mount_mode": config.remote_mount_mode,
+            "verify_target_mode": _effective_verify_mode(config),
         },
         "known_authors": _known_authors(config, entries),
         "entries": entries,
@@ -1368,7 +1472,9 @@ def _execute_entry(
             entry["message"] = "文件已在目标位置"
             return entry
 
-        is_identical = _files_have_identical_content(source, target)
+        is_identical = _files_have_identical_content(
+            source, target, size_only=config.remote_mount_mode
+        )
         entry["duplicate"] = is_identical
         if is_identical and policy in ("dedupe", "rename"):
             try:
@@ -1385,7 +1491,7 @@ def _execute_entry(
                 entry["message"] = f"清理重复源文件失败: {exc}"
                 return entry
             entry["status"] = "done"
-            entry["message"] = f"与目标文件内容完全一致，已清理重复源文件（备份至 {backup}）"
+            entry["message"] = f"与目标文件内容一致，已清理重复源文件（备份至 {backup}）"
             with _plan_lock:
                 _pending_sources.pop(source, None)
             return entry
@@ -1397,7 +1503,7 @@ def _execute_entry(
         else:
             entry["status"] = "skipped"
             entry["message"] = (
-                "目标文件已存在且内容完全一致（可切换去重策略清理）"
+                "目标文件已存在且内容一致（可切换去重策略清理）"
                 if is_identical
                 else "目标文件已存在，未覆盖"
             )
@@ -1412,7 +1518,9 @@ def _execute_entry(
         return entry
     entry["backup"] = backup
 
-    entry["checksum_before"] = _sha256(source)
+    verify_mode = _effective_verify_mode(config)
+    if verify_mode == "sha256":
+        entry["checksum_before"] = _sha256(source)
     note = ""
     if (
         entry["kind"] == "audio"
@@ -1444,8 +1552,10 @@ def _execute_entry(
                         entry["message"] = message
                         return entry
 
-    hash_after = _sha256(source)
-    entry["checksum_after"] = hash_after
+    expected_size = os.path.getsize(source)
+    hash_after = _sha256(source) if verify_mode == "sha256" else ""
+    if hash_after:
+        entry["checksum_after"] = hash_after
     try:
         shutil.move(source, target)
     except Exception as exc:
@@ -1454,7 +1564,15 @@ def _execute_entry(
         entry["message"] = f"移动失败: {exc}"
         return entry
 
-    if not os.path.isfile(target) or _sha256(target) != hash_after:
+    if verify_mode == "size":
+        try:
+            move_ok = os.path.isfile(target) and os.path.getsize(target) == expected_size
+        except OSError:
+            move_ok = False
+    else:
+        move_ok = os.path.isfile(target) and _sha256(target) == hash_after
+
+    if not move_ok:
         try:
             if os.path.isfile(target):
                 os.remove(target)
@@ -1485,6 +1603,15 @@ def execute_plan(
         return {
             "ok": False,
             "message": "整理功能未启用或未配置 sync_root",
+            "results": [],
+            "plan": get_plan(config, rebuild=False),
+        }
+
+    mount_health = check_mount_health(config)
+    if not mount_health["ok"]:
+        return {
+            "ok": False,
+            "message": mount_health["error"],
             "results": [],
             "plan": get_plan(config, rebuild=False),
         }
@@ -1559,6 +1686,16 @@ def start_execute_plan(
             "ok": False,
             "started": False,
             "message": "整理功能未启用或未配置 sync_root",
+            "job": get_execute_status(),
+            "plan": get_plan(config, rebuild=False),
+        }
+
+    mount_health = check_mount_health(config)
+    if not mount_health["ok"]:
+        return {
+            "ok": False,
+            "started": False,
+            "message": mount_health["error"],
             "job": get_execute_status(),
             "plan": get_plan(config, rebuild=False),
         }

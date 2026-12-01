@@ -43,6 +43,14 @@ export interface AuthStatus {
 
 export type OrganizeStatus = 'planned' | 'done' | 'failed' | 'skipped'
 export type ConflictPolicy = 'skip' | 'rename' | 'dedupe'
+export type VerifyTargetMode = 'sha256' | 'size'
+
+export interface MountHealth {
+  ok: boolean
+  checked: boolean
+  error: string
+  warnings: string[]
+}
 
 export interface OrganizeEntry {
   id: string
@@ -78,10 +86,13 @@ export interface OrganizePlan {
   sync_root: string
   generated_at: number
   warning: string
+  mount_health?: MountHealth
   summary: OrganizeSummary
   options?: {
     conflict_policy: ConflictPolicy
     fallback_move_on_tag_error: boolean
+    remote_mount_mode?: boolean
+    verify_target_mode?: VerifyTargetMode
   }
   known_authors?: string[]
   entries: OrganizeEntry[]
@@ -236,6 +247,10 @@ export interface AppSettings {
     write_audio_tags: boolean
     fallback_move_on_tag_error: boolean
     conflict_policy: ConflictPolicy
+    remote_mount_mode: boolean
+    verify_target_mode: VerifyTargetMode
+    mount_sentinel: string
+    mount_health?: MountHealth
     auto_learn_aliases: boolean
     scan_library_roots: boolean
     scan_download_root: boolean

@@ -378,6 +378,12 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
         {plan && !plan.enabled && (
           <span className="badge badge--skipped"><i className="dot" />OFFLINE // 未启用</span>
         )}
+        {plan?.enabled && plan.options?.remote_mount_mode && (
+          <span className={`badge ${plan.mount_health?.ok === false ? 'badge--failed' : 'badge--planned'}`}>
+            <i className="dot" />
+            {plan.mount_health?.ok === false ? 'CD2 // 挂载异常' : 'CD2 // 远程挂载模式'}
+          </span>
+        )}
         <button className="btn btn--sm" onClick={refresh} disabled={busy}>
           <Icon name="refresh" size={14} /> 刷新
         </button>
@@ -410,7 +416,13 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
             </div>
           )}
 
-          {plan?.warning && (
+          {plan?.mount_health && !plan.mount_health.ok && (
+            <div className="card" style={{ padding: '12px 18px', marginBottom: 16, color: 'var(--danger)', borderColor: 'var(--danger)' }}>
+              [MOUNT BLOCKED] {plan.mount_health.error}
+            </div>
+          )}
+
+          {plan?.warning && plan?.mount_health?.ok !== false && (
             <div className="card" style={{ padding: '12px 18px', marginBottom: 16, color: 'var(--warning)', borderColor: 'var(--warning)' }}>
               [WARN] {plan.warning}
             </div>
@@ -476,14 +488,14 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                 {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
                 <button
                   className="btn btn--sm"
-                  disabled={busy || visibleSelectedIds.length === 0}
+                  disabled={busy || visibleSelectedIds.length === 0 || plan?.mount_health?.ok === false}
                   onClick={() => execute(visibleSelectedIds)}
                 >
                   执行选中 ({visibleSelectedIds.length})
                 </button>
                 <button
                   className="btn btn--primary btn--sm"
-                  disabled={busy || selectable.length === 0}
+                  disabled={busy || selectable.length === 0 || plan?.mount_health?.ok === false}
                   onClick={() => execute(selectable.map((e) => e.id))}
                 >
                   {busy ? 'EXECUTING…' : folder === 'all' ? '执行全部' : '执行当前筛选'}

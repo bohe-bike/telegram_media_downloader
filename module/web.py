@@ -727,6 +727,10 @@ def _serialize_settings() -> dict:
             "write_audio_tags": bool(org.write_audio_tags),
             "fallback_move_on_tag_error": bool(org.fallback_move_on_tag_error),
             "conflict_policy": org.conflict_policy or "skip",
+            "remote_mount_mode": bool(org.remote_mount_mode),
+            "verify_target_mode": org.verify_target_mode or "sha256",
+            "mount_sentinel": org.mount_sentinel or "",
+            "mount_health": organizer.check_mount_health(org),
             "auto_learn_aliases": bool(org.auto_learn_aliases),
             "scan_library_roots": bool(org.scan_library_roots),
             "scan_download_root": bool(org.scan_download_root),
@@ -779,6 +783,14 @@ def save_settings():
             policy = str(org_in["conflict_policy"] or "").strip().lower()
             if policy in organizer.VALID_CONFLICT_POLICIES:
                 org.conflict_policy = policy
+        if "remote_mount_mode" in org_in:
+            org.remote_mount_mode = bool(org_in["remote_mount_mode"])
+        if "verify_target_mode" in org_in:
+            vmode = str(org_in["verify_target_mode"] or "").strip().lower()
+            if vmode in organizer.VALID_VERIFY_MODES:
+                org.verify_target_mode = vmode
+        if "mount_sentinel" in org_in:
+            org.mount_sentinel = str(org_in["mount_sentinel"] or "").strip()
         if "auto_learn_aliases" in org_in:
             org.auto_learn_aliases = bool(org_in["auto_learn_aliases"])
         if "scan_library_roots" in org_in:
@@ -841,6 +853,9 @@ def save_settings():
             org_cfg["write_audio_tags"] = org.write_audio_tags
             org_cfg["fallback_move_on_tag_error"] = org.fallback_move_on_tag_error
             org_cfg["conflict_policy"] = org.conflict_policy
+            org_cfg["remote_mount_mode"] = org.remote_mount_mode
+            org_cfg["verify_target_mode"] = org.verify_target_mode
+            org_cfg["mount_sentinel"] = org.mount_sentinel
             org_cfg["auto_learn_aliases"] = org.auto_learn_aliases
             org_cfg["scan_library_roots"] = org.scan_library_roots
             org_cfg["scan_download_root"] = org.scan_download_root
