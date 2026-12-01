@@ -14,50 +14,54 @@ interface ShellProps {
 
 export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, children }: ShellProps) {
   const statusLabel = systemStatus.paused
-    ? '已暂停'
+    ? 'PAUSED // 已暂停'
     : systemStatus.downloading > 0
-      ? '正在下载'
-      : '运行中'
+      ? 'ACTIVE // 下载中'
+      : 'ONLINE // 待机'
   const statusColor = systemStatus.paused
     ? 'var(--warning)'
     : systemStatus.downloading > 0
       ? 'var(--success)'
-      : 'var(--info)'
+      : 'var(--accent)'
 
   return (
     <div className="app">
       <aside className="side">
         <div className="brand">
-          <span className="brand__mark"><Icon name="send" size={20} /></span>
+          <span className="brand__mark"><Icon name="send" size={19} /></span>
           <span className="brand__txt">
-            <b>Media Fetch</b>
-            <span>TELEGRAM DOWNLOADER</span>
+            <b className="glitch-hover">MEDIA.FETCH</b>
+            <span>NETDECK // TG-DL</span>
           </span>
         </div>
 
         <nav className="nav">
-          <span className="nav__label">监控</span>
+          <span className="nav__label">OPS // 监控</span>
           <NavLink to="/" end className={({ isActive }) => (isActive ? 'is-active' : '')}>
-            <Icon name="activity" /> 进行中 <span className="count">{counts.active}</span>
+            <span className="nav__idx">01</span>
+            <Icon name="activity" /> 进行中 <span className="count">[{counts.active}]</span>
           </NavLink>
           <NavLink to="/results" className={({ isActive }) => (isActive ? 'is-active' : '')}>
-            <Icon name="check-circle" /> 任务结果 <span className="count">{counts.results}</span>
+            <span className="nav__idx">02</span>
+            <Icon name="check-circle" /> 任务结果 <span className="count">[{counts.results}]</span>
           </NavLink>
           <NavLink to="/organize" className={({ isActive }) => (isActive ? 'is-active' : '')}>
-            <Icon name="folder-plus" /> 整理计划 <span className="count">{counts.organize}</span>
+            <span className="nav__idx">03</span>
+            <Icon name="folder-plus" /> 整理计划 <span className="count">[{counts.organize}]</span>
           </NavLink>
-          <span className="nav__label" style={{ marginTop: 14 }}>系统</span>
+          <span className="nav__label" style={{ marginTop: 14 }}>SYS // 系统</span>
           <NavLink to="/settings" className={({ isActive }) => (isActive ? 'is-active' : '')}>
-            <Icon name="settings" /> 设置
+            <span className="nav__idx">04</span>
+            <Icon name="settings" /> 系统设置
           </NavLink>
         </nav>
 
         <div className="side__foot">
           <div className="sysstat">
             <div className="sysstat__row">
-              <span>运行状态</span>
+              <span>LINK</span>
               <b style={{ color: statusColor }}>
-                ● {statusLabel}
+                ■ {statusLabel}
               </b>
             </div>
             <div className="sysstat__row"><span>活跃 / 排队</span><b>{systemStatus.downloading} / {systemStatus.queued}</b></div>
@@ -65,15 +69,15 @@ export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, chil
           </div>
           <div className="theme-toggle" role="group" aria-label="主题">
             <button className={theme === 'dark' ? 'is-on' : ''} onClick={() => setTheme('dark')} aria-pressed={theme === 'dark'}>
-              <Icon name="moon" size={14} /> 深色
+              <Icon name="moon" size={13} /> NIGHT
             </button>
             <button className={theme === 'light' ? 'is-on' : ''} onClick={() => setTheme('light')} aria-pressed={theme === 'light'}>
-              <Icon name="sun" size={14} /> 浅色
+              <Icon name="sun" size={13} /> LAB
             </button>
           </div>
           {onLogout && (
             <button className="btn btn--ghost btn--sm" style={{ justifyContent: 'center' }} onClick={onLogout}>
-              <Icon name="log-out" size={14} /> 退出登录
+              <Icon name="log-out" size={14} /> 断开会话
             </button>
           )}
         </div>

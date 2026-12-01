@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
 import { api, AuthRequiredError } from '../api/client'
 import type { DownloadItem } from '../api/types'
 import { Icon } from '../components/Icon'
@@ -15,7 +14,6 @@ export function ResultsPage({ onAuthRequired }: Props) {
   const [channel, setChannel] = useState('all')
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
-  const navigate = useNavigate()
   const pendingRef = useRef(false)
   const aliveRef = useRef(true)
 
@@ -56,25 +54,19 @@ export function ResultsPage({ onAuthRequired }: Props) {
     <>
       <div className="topbar">
         <div className="topbar__title">
+          <span className="hud-kicker">SYS // 02 · ARCHIVE LOG</span>
           <h1>任务结果</h1>
-          <p>本次会话已结束的下载任务 · 按完成时间倒序</p>
+          <p>COMPLETED SESSION QUEUE · NEWEST FIRST</p>
         </div>
         <div className="topbar__spacer" />
         <button className="btn btn--sm" onClick={handleRefresh} disabled={refreshing}>
-          <Icon name="refresh" size={14} /> {refreshing ? '刷新中…' : '刷新'}
+          <Icon name="refresh" size={14} /> {refreshing ? 'SYNCING…' : '刷新'}
         </button>
-      </div>
-
-      <div className="tabs">
-        <button className="tab" onClick={() => navigate('/')}>进行中</button>
-        <button className="tab is-active">任务结果 <span className="count">{items.length}</span></button>
-        <button className="tab" onClick={() => navigate('/organize')}>整理计划</button>
-        <span className="tabs__spacer" />
       </div>
 
       <div className="toolbar">
         <select className="field filter-select" value={channel} onChange={(e) => setChannel(e.target.value)}>
-          <option value="all">全部频道</option>
+          <option value="all">全部频道 ({items.length})</option>
           {channels.map(([chat, title]) => (
             <option key={chat} value={chat}>{title}</option>
           ))}
@@ -85,19 +77,19 @@ export function ResultsPage({ onAuthRequired }: Props) {
         <table className="tbl">
           <thead>
             <tr>
-              <th style={{ width: '40%' }}>文件</th>
-              <th style={{ width: '16%' }}>频道</th>
-              <th>大小</th>
-              <th>状态</th>
-              <th>原因</th>
+              <th style={{ width: '40%' }}>PAYLOAD // 文件</th>
+              <th style={{ width: '16%' }}>CHANNEL // 频道</th>
+              <th>SIZE</th>
+              <th>STATUS</th>
+              <th>DIAGNOSTIC // 原因</th>
             </tr>
           </thead>
           <tbody>
             {loading && items.length === 0 && (
-              <tr><td colSpan={5} className="empty">加载中…</td></tr>
+              <tr><td colSpan={5} className="empty">[ LOADING // 正在读取日志… ]</td></tr>
             )}
             {!loading && filtered.length === 0 && (
-              <tr><td colSpan={5} className="empty">暂无已完成的任务</td></tr>
+              <tr><td colSpan={5} className="empty">[ EMPTY // 暂无已完成的任务 ]</td></tr>
             )}
             {filtered.map((item) => (
               <tr key={`${item.chat}-${item.id}`}>
@@ -115,7 +107,7 @@ export function ResultsPage({ onAuthRequired }: Props) {
                 </td>
                 <td className="num muted">{item.total_size}</td>
                 <td><DownloadBadge status={item.status} retryCount={item.retry_count} /></td>
-                <td className="muted" style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.reason}>
+                <td className="muted mono" style={{ maxWidth: 240, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.reason}>
                   {item.reason || '—'}
                 </td>
               </tr>

@@ -1,120 +1,133 @@
 /* =========================================================
-   Telegram Media Downloader — Design Tokens
-   风格：专业科技控制台（深色默认 + 浅色可切换）
-   颜色按语义角色定义，组件只引用变量
+   MEDIA.FETCH // NETDECK — Cyberpunk HUD Design Tokens
+   默认：NIGHTCITY 暗黑赛博终端
+   浅色：TACTICAL LAB 高对比战术白
    ========================================================= */
 
-/* ---------- 深色（默认） ---------- */
+/* ---------- 深色（默认：NIGHTCITY HUD） ---------- */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: #0b0f17;            /* 页面底 */
-  --bg-elevated: #111725;   /* 抬升区/侧栏 */
-  --surface: #151c2b;       /* 卡片表面 */
-  --surface-2: #1b2436;     /* 卡片内次级 */
-  --surface-hover: #202b40;
+  --bg: #05060b;
+  --bg-elevated: #090c14;
+  --surface: #0d111c;
+  --surface-2: #121828;
+  --surface-hover: #182035;
 
-  --text: #e8edf7;          /* 主文字 */
-  --text-muted: #a6b3c9;    /* 次要文字 */
-  --text-faint: #8695ad;    /* 更弱 */
+  --text: #e6f4ff;
+  --text-muted: #8aa3ba;
+  --text-faint: #51667c;
 
-  --line: #26324a;          /* 分隔线 */
-  --line-soft: #1d2738;
+  --line: rgba(0, 240, 255, 0.22);
+  --line-strong: rgba(0, 240, 255, 0.52);
+  --line-soft: rgba(0, 240, 255, 0.09);
 
-  --primary: #5f8bff;       /* 主色 */
-  --primary-ink: #0b0f17;
-  --primary-on: #5f8bff;    /* 用作文字时（浅底上）的对比友好色 */
-  --primary-soft: rgba(95, 139, 255, 0.16);
-  --accent: #22d3c5;        /* 点缀（青） */
-  --accent-soft: rgba(34, 211, 197, 0.14);
+  /* 核心赛博信号色 */
+  --primary: #fcee0a;          /* 高压赛博黄：核心主操作 */
+  --primary-ink: #05060b;
+  --primary-on: #00f0ff;       /* 导航激活/文本高亮：电光青 */
+  --primary-soft: rgba(252, 238, 10, 0.14);
 
-  --success: #34d182;
-  --success-soft: rgba(52, 209, 130, 0.16);
-  --warning: #f7b64c;
-  --warning-soft: rgba(247, 182, 76, 0.16);
-  --danger: #ff7378;
-  --danger-soft: rgba(255, 115, 120, 0.16);
-  --info: #7aa2ff;
-  --info-soft: rgba(122, 162, 255, 0.16);
+  --accent: #00f0ff;           /* HUD 主遥测青 */
+  --accent-soft: rgba(0, 240, 255, 0.12);
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.45);
-  --glow: 0 0 0 1px rgba(76, 125, 255, 0.35), 0 8px 26px rgba(76, 125, 255, 0.12);
+  --magenta: #ff2a6d;          /* 霓虹洋红：故障/警示点缀 */
+  --magenta-soft: rgba(255, 42, 109, 0.14);
 
-  --grid-line: rgba(255, 255, 255, 0.03);
+  --success: #05ffa1;          /* 矩阵翠绿 */
+  --success-soft: rgba(5, 255, 161, 0.12);
+  --warning: #ff9f1c;          /* 战术琥珀 */
+  --warning-soft: rgba(255, 159, 28, 0.14);
+  --danger: #ff2a6d;           /* 警戒绯红 */
+  --danger-soft: rgba(255, 42, 109, 0.14);
+  --info: #00f0ff;
+  --info-soft: rgba(0, 240, 255, 0.12);
+
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.55);
+  --shadow-md: 0 14px 40px rgba(0, 0, 0, 0.72);
+  --glow: 0 0 0 1px rgba(0, 240, 255, 0.55), 0 0 18px rgba(0, 240, 255, 0.2);
+  --glow-primary: 0 0 18px rgba(252, 238, 10, 0.32);
+
+  --grid-line: rgba(0, 240, 255, 0.045);
+  --scanline: rgba(0, 240, 255, 0.028);
+  --reticle: #00f0ff;
 }
 
-/* ---------- 浅色 ---------- */
+/* ---------- 浅色（TACTICAL LAB 工业白） ---------- */
 [data-theme="light"] {
   color-scheme: light;
 
-  --bg: #f5f7fb;
-  --bg-elevated: #ffffff;
+  --bg: #ebeff5;
+  --bg-elevated: #f5f7fb;
   --surface: #ffffff;
-  --surface-2: #f6f8fc;
-  --surface-hover: #eef2fa;
+  --surface-2: #edf2f8;
+  --surface-hover: #e2eaf4;
 
-  --text: #0f172a;
-  --text-muted: #55657d;
-  --text-faint: #8794a8;
+  --text: #0a0f1c;
+  --text-muted: #46576e;
+  --text-faint: #7b8da6;
 
-  --line: #e2e8f0;
-  --line-soft: #edf1f7;
+  --line: rgba(10, 22, 46, 0.16);
+  --line-strong: rgba(0, 125, 168, 0.55);
+  --line-soft: rgba(10, 22, 46, 0.07);
 
-  --primary: #2457f5;
-  --primary-ink: #ffffff;
-  --primary-on: #2457f5;
-  --primary-soft: rgba(36, 87, 245, 0.1);
-  --accent: #0f8f8e;
-  --accent-soft: rgba(15, 143, 142, 0.1);
+  --primary: #0a0f1c;
+  --primary-ink: #fcee0a;
+  --primary-on: #0077a8;
+  --primary-soft: rgba(0, 119, 168, 0.1);
 
-  --success: #148d55;
-  --success-soft: rgba(20, 141, 85, 0.1);
-  --warning: #b9760a;
-  --warning-soft: rgba(185, 118, 10, 0.1);
-  --danger: #d3313a;
-  --danger-soft: rgba(211, 49, 58, 0.1);
-  --info: #2457f5;
-  --info-soft: rgba(36, 87, 245, 0.1);
+  --accent: #0077a8;
+  --accent-soft: rgba(0, 119, 168, 0.1);
 
-  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.08);
-  --shadow-md: 0 12px 32px rgba(15, 23, 42, 0.1);
-  --glow: 0 0 0 1px rgba(36, 87, 245, 0.25), 0 8px 24px rgba(36, 87, 245, 0.1);
+  --magenta: #d91b5c;
+  --magenta-soft: rgba(217, 27, 92, 0.1);
 
-  --grid-line: rgba(15, 23, 42, 0.03);
+  --success: #048a55;
+  --success-soft: rgba(4, 138, 85, 0.1);
+  --warning: #c26d00;
+  --warning-soft: rgba(194, 109, 0, 0.11);
+  --danger: #d91b5c;
+  --danger-soft: rgba(217, 27, 92, 0.1);
+  --info: #0077a8;
+  --info-soft: rgba(0, 119, 168, 0.1);
+
+  --shadow-sm: 0 2px 6px rgba(10, 15, 28, 0.06);
+  --shadow-md: 0 12px 28px rgba(10, 15, 28, 0.1);
+  --glow: 0 0 0 1px rgba(0, 119, 168, 0.45), 0 0 14px rgba(0, 119, 168, 0.14);
+  --glow-primary: 0 4px 16px rgba(10, 15, 28, 0.22);
+
+  --grid-line: rgba(10, 22, 46, 0.045);
+  --scanline: rgba(10, 22, 46, 0.015);
+  --reticle: #0077a8;
 }
 
-/* ---------- 与主题无关的尺度 ---------- */
+/* ---------- 尺度与字族 ---------- */
 :root {
-  --font-ui: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: "SFMono-Regular", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --font-display: "Chakra Petch", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-ui: "HarmonyOS Sans SC", "PingFang SC", "MiSans", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
 
+  --fs-2xs: 10px;
   --fs-xs: 12px;
   --fs-sm: 13px;
   --fs-base: 14px;
   --fs-md: 15px;
   --fs-lg: 18px;
   --fs-xl: 24px;
-  --fs-2xl: 32px;
+  --fs-2xl: 30px;
   --fs-3xl: 44px;
 
-  --sp-1: 4px;
-  --sp-2: 8px;
-  --sp-3: 12px;
-  --sp-4: 16px;
-  --sp-5: 20px;
-  --sp-6: 24px;
-  --sp-8: 32px;
-  --sp-10: 40px;
-  --sp-12: 48px;
+  --radius-sm: 2px;
+  --radius: 2px;
+  --radius-lg: 3px;
+  --radius-pill: 2px;
 
-  --radius-sm: 6px;
-  --radius: 8px;
-  --radius-lg: 12px;
-  --radius-pill: 999px;
+  --chamfer-sm: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
+  --chamfer: polygon(0 0, calc(100% - 11px) 0, 100% 11px, 100% 100%, 11px 100%, 0 calc(100% - 11px));
+  --chamfer-tr: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%);
 
   --row-h: 46px;
-  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --dur: 180ms;
+  --ease: cubic-bezier(0.2, 0.85, 0.25, 1);
+  --dur: 160ms;
 }

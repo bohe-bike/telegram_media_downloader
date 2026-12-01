@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
 import { api, AuthRequiredError } from '../api/client'
 import type { ConflictPolicy, OrganizeEntry, OrganizeExecuteJob, OrganizePlan } from '../api/types'
 import { Icon } from '../components/Icon'
@@ -36,7 +35,6 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   const [fallbackTagError, setFallbackTagError] = useState(false)
   const [job, setJob] = useState<OrganizeExecuteJob | null>(null)
   const optionsInitRef = useRef(false)
-  const navigate = useNavigate()
 
   const load = useCallback(async (refresh = false) => {
     try {
@@ -220,56 +218,52 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     <>
       <div className="topbar">
         <div className="topbar__title">
+          <span className="hud-kicker">SYS // 03 · MEDIA ORGANIZER</span>
           <h1>整理计划</h1>
-          <p>确认后才会移动文件 · 执行前自动备份并校验</p>
+          <p>VERIFY &amp; ARCHIVE · BACKUP &amp; SHA-256 BEFORE MOVE</p>
         </div>
         <div className="topbar__spacer" />
         {plan && !plan.enabled && (
-          <span className="badge badge--skipped"><i className="dot" />整理未启用</span>
+          <span className="badge badge--skipped"><i className="dot" />OFFLINE // 未启用</span>
         )}
         <button className="btn btn--sm" onClick={refresh} disabled={busy}>
           <Icon name="refresh" size={14} /> 刷新计划
         </button>
       </div>
 
-      <div className="tabs">
-        <button className="tab" onClick={() => navigate('/')}>进行中</button>
-        <button className="tab" onClick={() => navigate('/results')}>任务结果</button>
-        <button className="tab is-active">整理计划 <span className="count">{plan?.entries.length ?? 0}</span></button>
-        <span className="tabs__spacer" />
-      </div>
-
       {plan && !plan.enabled && (
-        <div className="card" style={{ padding: '20px 24px', marginTop: 16, color: 'var(--text-muted)' }}>
-          整理功能未启用。请在 <code className="mono">config.yaml</code> 中配置 <code className="mono">organize.enable: true</code> 和 <code className="mono">organize.sync_root</code> 后重启。
+        <div className="card" style={{ padding: '20px 24px', color: 'var(--text-muted)' }}>
+          整理引擎未启用。请在 <code className="mono" style={{ color: 'var(--accent)' }}>config.yaml</code> 中配置{' '}
+          <code className="mono" style={{ color: 'var(--accent)' }}>organize.enable: true</code> 与{' '}
+          <code className="mono" style={{ color: 'var(--accent)' }}>organize.sync_root</code> 后重启。
         </div>
       )}
 
       {plan?.warning && (
-        <div className="card" style={{ padding: '12px 18px', marginTop: 16, color: 'var(--warning)', borderColor: 'var(--warning-soft)' }}>
-          ⚠ {plan.warning}
+        <div className="card" style={{ padding: '12px 18px', marginBottom: 16, color: 'var(--warning)', borderColor: 'var(--warning)' }}>
+          [WARN] {plan.warning}
         </div>
       )}
 
       {plan?.enabled && (
         <>
-          <div className="summary" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 20 }}>
-            <span className="chip" style={chipStyle}><i style={{ ...dotStyle, background: 'var(--info)' }} />待执行 <b>{summary?.move ?? 0}</b></span>
-            <span className="chip" style={chipStyle}><i style={{ ...dotStyle, background: 'var(--warning)' }} />冲突 <b>{summary?.conflict ?? 0}</b></span>
-            <span className="chip" style={chipStyle}><i style={{ ...dotStyle, background: 'var(--text-faint)' }} />未整理 <b>{summary?.pending ?? 0}</b></span>
-            <span className="chip" style={chipStyle}><i style={{ ...dotStyle, background: 'var(--success)' }} />已执行 <b>{summary?.done ?? 0}</b></span>
-            <span className="chip" style={chipStyle}><i style={{ ...dotStyle, background: 'var(--danger)' }} />失败 <b>{summary?.failed ?? 0}</b></span>
+          <div className="summary-bar">
+            <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--accent)' }} />待执行 <b>{summary?.move ?? 0}</b></span>
+            <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--warning)' }} />冲突 <b>{summary?.conflict ?? 0}</b></span>
+            <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--text-faint)' }} />未整理 <b>{summary?.pending ?? 0}</b></span>
+            <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--success)' }} />已执行 <b>{summary?.done ?? 0}</b></span>
+            <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--danger)' }} />失败 <b>{summary?.failed ?? 0}</b></span>
           </div>
 
           {job?.running && (
-            <div className="card" style={{ padding: '14px 18px', marginTop: 16 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, fontSize: 'var(--fs-sm)' }}>
+            <div className="card" style={{ padding: '14px 18px', marginBottom: 16 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 'var(--fs-sm)' }}>
                 <span>
-                  <b>正在后台执行整理</b>
-                  {job.current_file ? <span className="muted"> · {job.current_file}</span> : null}
+                  <b className="display" style={{ color: 'var(--accent)', letterSpacing: '0.06em' }}>EXECUTING // 后台整理中</b>
+                  {job.current_file ? <span className="muted mono" style={{ fontSize: 12 }}> · {job.current_file}</span> : null}
                 </span>
-                <span className="mono muted">
-                  {job.completed} / {job.total}（成功 {job.done} · 跳过 {job.skipped} · 失败 {job.failed}）
+                <span className="mono muted" style={{ fontSize: 12 }}>
+                  {job.completed} / {job.total}（OK {job.done} · SKIP {job.skipped} · ERR {job.failed}）
                 </span>
               </div>
               <div className="progress">
@@ -281,9 +275,9 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
             </div>
           )}
 
-          <div className="toolbar" style={{ flexWrap: 'wrap', gap: 10 }}>
+          <div className="toolbar">
             <select className="field filter-select" value={folder} onChange={(e) => setFolder(e.target.value)}>
-              <option value="all">全部频道文件夹</option>
+              <option value="all">全部频道文件夹 ({plan.entries.length})</option>
               {folders.map((f) => <option key={f} value={f}>{f}</option>)}
             </select>
             <select
@@ -300,14 +294,15 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', cursor: 'pointer', whiteSpace: 'nowrap' }}>
               <input
                 type="checkbox"
+                className="rowcheck"
                 checked={fallbackTagError}
                 disabled={busy}
                 onChange={(e) => setFallbackTagError(e.target.checked)}
               />
-              标签写入失败时仍移动
+              标签失败仍移动
             </label>
             <span className="toolbar__spacer" />
-            {toast && <span className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{toast}</span>}
+            {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
             <button
               className="btn btn--sm"
               disabled={busy || visibleSelectedIds.length === 0}
@@ -320,7 +315,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
               disabled={busy || selectable.length === 0}
               onClick={() => execute(selectable.map((e) => e.id))}
             >
-              {busy ? '执行中…' : folder === 'all' ? '执行全部' : '执行当前筛选'}
+              {busy ? 'EXECUTING…' : folder === 'all' ? '执行全部' : '执行当前筛选'}
             </button>
           </div>
 
@@ -335,21 +330,21 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
               <thead>
                 <tr>
                   <th style={{ width: 44 }}>
-                    <input type="checkbox" className="rowcheck" checked={allSelected} onChange={toggleAll} style={checkStyle} />
+                    <input type="checkbox" className="rowcheck" checked={allSelected} onChange={toggleAll} />
                   </th>
-                  <th style={{ width: 72 }}>类型</th>
-                  <th style={{ width: '14%' }}>频道文件夹</th>
-                  <th style={{ width: '24%' }}>作者</th>
-                  <th>目标路径</th>
-                  <th style={{ width: 96 }}>状态</th>
+                  <th style={{ width: 84 }}>TYPE</th>
+                  <th style={{ width: '14%' }}>CHANNEL // 频道</th>
+                  <th style={{ width: '24%' }}>AUTHOR // 作者</th>
+                  <th>TARGET PATH // 目标路径</th>
+                  <th style={{ width: 104 }}>STATUS</th>
                 </tr>
               </thead>
               <tbody>
                 {loading && (
-                  <tr><td colSpan={6} className="empty">加载中…</td></tr>
+                  <tr><td colSpan={6} className="empty">[ SCANNING // 正在生成计划… ]</td></tr>
                 )}
                 {!loading && filtered.length === 0 && (
-                  <tr><td colSpan={6} className="empty">没有待整理的条目</td></tr>
+                  <tr><td colSpan={6} className="empty">[ CLEAN // 没有待整理的条目 ]</td></tr>
                 )}
                 {filtered.map((entry: OrganizeEntry) => {
                   const canSelect = canSelectEntry(entry, conflictPolicy)
@@ -365,13 +360,12 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                           disabled={!canSelect}
                           checked={selected.has(entry.id)}
                           onChange={() => toggleOne(entry.id)}
-                          style={{ ...checkStyle, opacity: canSelect ? 1 : 0.3 }}
+                          style={{ opacity: canSelect ? 1 : 0.28 }}
                         />
                       </td>
                       <td>
                         <span className="kind" style={{ display: 'inline-flex', alignItems: 'center', gap: 7, whiteSpace: 'nowrap' }}>
                           <span className={`fname__ic ${fileKind(entry.filename)}`}>{fileTag(entry.filename)}</span>
-                          {entry.kind === 'audio' ? '音频' : '视频'}
                         </span>
                       </td>
                       <td>
@@ -385,7 +379,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                               <input
-                                className="field"
+                                className="field mono"
                                 list="organize-known-authors"
                                 value={editAuthor}
                                 onChange={(e) => setEditAuthor(e.target.value)}
@@ -395,10 +389,11 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                 }}
                                 placeholder="输入或选择作者（留空重置）"
                                 autoFocus
-                                style={{ height: 32, fontSize: 'var(--fs-xs)', padding: '0 10px', minWidth: 120 }}
+                                style={{ height: 30, fontSize: 12, padding: '0 8px', minWidth: 120 }}
                               />
                               <button
                                 className="btn btn--primary btn--sm"
+                                style={{ height: 30 }}
                                 disabled={busy}
                                 onClick={() => submitEdit(entry)}
                               >
@@ -406,6 +401,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                               </button>
                               <button
                                 className="btn btn--ghost btn--sm"
+                                style={{ height: 30 }}
                                 disabled={busy}
                                 onClick={cancelEdit}
                               >
@@ -413,7 +409,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                               </button>
                             </div>
                             {(canSaveAlias || (entry.channel_folder && trimmedEdit)) && (
-                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 12, color: 'var(--text-muted)' }}>
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11, color: 'var(--text-muted)' }}>
                                 {canSaveAlias && (
                                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
                                     <input
@@ -441,20 +437,20 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }} title={entry.reason}>
                             {entry.author ? (
                               <>
-                                <i style={{ ...dotStyle, background: channelColor(entry.author) }} />
+                                <i style={{ width: 6, height: 6, display: 'inline-block', transform: 'rotate(45deg)', background: channelColor(entry.author) }} />
                                 {entry.author}
-                                <span className="conf" style={confStyle(entry.confidence)}>
+                                <span style={confStyle(entry.confidence)}>
                                   {entry.confidence.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}
                                 </span>
                               </>
                             ) : (
-                              <span className="faint">未确认</span>
+                              <span className="faint mono" style={{ fontSize: 12 }}>UNCONFIRMED</span>
                             )}
                             {entry.status === 'planned' && (
                               <button
                                 type="button"
                                 className="btn btn--ghost btn--sm"
-                                style={{ height: 24, padding: '0 6px', borderColor: 'transparent', color: 'var(--text-faint)' }}
+                                style={{ height: 22, padding: '0 6px', borderColor: 'transparent', color: 'var(--text-faint)' }}
                                 title="修改作者"
                                 aria-label="修改作者"
                                 disabled={busy}
@@ -490,26 +486,24 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   )
 }
 
-const chipStyle: React.CSSProperties = {
-  display: 'inline-flex', alignItems: 'center', gap: 8, height: 40, padding: '0 16px',
-  borderRadius: 'var(--radius)', background: 'var(--surface)', border: '1px solid var(--line)',
-  fontSize: 'var(--fs-sm)', color: 'var(--text-muted)',
-}
-const dotStyle: React.CSSProperties = { width: 8, height: 8, borderRadius: '50%', display: 'inline-block' }
-const checkStyle: React.CSSProperties = { width: 18, height: 18, accentColor: 'var(--primary)', cursor: 'pointer' }
-
 function confStyle(confidence: number): React.CSSProperties {
   const base: React.CSSProperties = {
-    fontFamily: 'var(--font-mono)', fontSize: 12, padding: '1px 7px', borderRadius: 999,
-    border: '1px solid var(--line)', color: 'var(--text-muted)',
+    fontFamily: 'var(--font-mono)',
+    fontSize: 10,
+    padding: '1px 5px',
+    border: '1px solid var(--line)',
+    color: 'var(--text-muted)',
   }
-  if (confidence >= 0.95) return { ...base, color: 'var(--success)', borderColor: 'var(--success-soft)', background: 'var(--success-soft)' }
-  if (confidence >= 0.6) return { ...base, color: 'var(--warning)', borderColor: 'var(--warning-soft)', background: 'var(--warning-soft)' }
+  if (confidence >= 0.95) {
+    return { ...base, color: 'var(--success)', borderColor: 'rgba(5, 255, 161, 0.45)', background: 'var(--success-soft)' }
+  }
+  if (confidence >= 0.6) {
+    return { ...base, color: 'var(--warning)', borderColor: 'rgba(255, 159, 28, 0.45)', background: 'var(--warning-soft)' }
+  }
   return base
 }
 
 function renderPath(entry: OrganizeEntry) {
-  // 目标路径形如 <sync_root>/mp3|mp4|未整理/<...>/<file>：只展示库内相对部分并突出目录
   const target = (entry.target || '').replace(/\\/g, '/')
   const markers = ['/mp3/', '/mp4/', '/未整理/']
   let idx = -1
@@ -524,7 +518,6 @@ function renderPath(entry: OrganizeEntry) {
     const file = rel.slice(lastSlash + 1)
     return <><b>{dir}</b>{file}</>
   }
-  // 兜底：只显示文件名
   const lastSlash = target.lastIndexOf('/')
   return lastSlash >= 0 ? target.slice(lastSlash + 1) : target
 }

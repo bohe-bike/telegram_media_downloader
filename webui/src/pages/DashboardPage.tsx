@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
 import { api, AuthRequiredError } from '../api/client'
 import type { DownloadItem, DownloadSummary } from '../api/types'
 import { Icon } from '../components/Icon'
@@ -23,7 +22,6 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
   const [channel, setChannel] = useState('all')
   const [toggling, setToggling] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const navigate = useNavigate()
   const pendingRef = useRef(false)
   const aliveRef = useRef(true)
 
@@ -78,20 +76,23 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
     }
   }
 
+  const isPaused = downloadState === 'continue'
+
   return (
     <>
       <div className="topbar">
         <div className="topbar__title">
+          <span className="hud-kicker">SYS // 01 · LIVE DOWNLOADS</span>
           <h1>下载任务面板</h1>
-          <p>实时监控下载进度 · 每 1 秒自动刷新</p>
+          <p>REALTIME TELEMETRY · 1S INTERVAL</p>
         </div>
         <div className="topbar__spacer" />
-        <div className="speed">
-          <span className="speed__pulse" />
-          <b>{speed}</b>
+        <div className="speed" title="实时传输速率">
+          <span className={`speed__pulse ${isPaused ? 'is-paused' : ''}`} />
+          <b>↓ {speed}</b>
           <span>↑ {uploadSpeed}</span>
         </div>
-        <button className="btn" onClick={toggleState} disabled={toggling}>
+        <button className="btn btn--primary" onClick={toggleState} disabled={toggling}>
           {downloadState === 'pause'
             ? <><Icon name="pause" /> 暂停全部</>
             : <><Icon name="arrow-right" /> 继续下载</>}
@@ -101,55 +102,48 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
       <section className="kpis">
         <article className="kpi kpi--active">
           <div className="kpi__top">
+            <span className="kpi__code">CH.01 // ACTIVE</span>
             <span className="kpi__label">进行中</span>
-            <span className="kpi__icon"><Icon name="activity" size={16} /></span>
           </div>
-          <div className="kpi__val">{summary.downloading + summary.queued}<small>个任务</small></div>
-          <div className="kpi__foot">下载中 {summary.downloading} · 排队 {summary.queued}</div>
+          <div className="kpi__val">{summary.downloading + summary.queued}<small>项</small></div>
+          <div className="kpi__foot">DL {summary.downloading} · QUEUE {summary.queued}</div>
         </article>
         <article className="kpi kpi--retry">
           <div className="kpi__top">
+            <span className="kpi__code">CH.02 // RETRY</span>
             <span className="kpi__label">等待重试</span>
-            <span className="kpi__icon"><Icon name="retry" size={16} /></span>
           </div>
-          <div className="kpi__val">{summary.retrying}<small>个任务</small></div>
-          <div className="kpi__foot">自动重新入队</div>
+          <div className="kpi__val">{summary.retrying}<small>项</small></div>
+          <div className="kpi__foot">AUTO RE-QUEUE</div>
         </article>
         <article className="kpi kpi--success">
           <div className="kpi__top">
-            <span className="kpi__label">成功</span>
-            <span className="kpi__icon"><Icon name="check-circle" size={16} /></span>
+            <span className="kpi__code">CH.03 // VERIFIED</span>
+            <span className="kpi__label">已完成</span>
           </div>
-          <div className="kpi__val">{summary.success}<small>个任务</small></div>
-          <div className="kpi__foot">本次会话累计</div>
+          <div className="kpi__val">{summary.success}<small>项</small></div>
+          <div className="kpi__foot">SESSION TOTAL</div>
         </article>
         <article className="kpi kpi--fail">
           <div className="kpi__top">
+            <span className="kpi__code">CH.04 // FAULT</span>
             <span className="kpi__label">失败</span>
-            <span className="kpi__icon"><Icon name="inbox" size={16} /></span>
           </div>
-          <div className="kpi__val">{summary.failed}<small>个任务</small></div>
-          <div className="kpi__foot">可在任务结果查看原因</div>
+          <div className="kpi__val">{summary.failed}<small>项</small></div>
+          <div className="kpi__foot">CHECK ARCHIVE LOG</div>
         </article>
       </section>
 
-      <div className="tabs">
-        <button className="tab is-active">进行中 <span className="count">{items.length}</span></button>
-        <button className="tab" onClick={() => navigate('/results')}>任务结果</button>
-        <button className="tab" onClick={() => navigate('/organize')}>整理计划</button>
-        <span className="tabs__spacer" />
-      </div>
-
       <div className="toolbar">
         <select className="field filter-select" value={channel} onChange={(e) => setChannel(e.target.value)}>
-          <option value="all">全部频道</option>
+          <option value="all">全部频道 ({items.length})</option>
           {channels.map(([chat, title]) => (
             <option key={chat} value={chat}>{title}</option>
           ))}
         </select>
         <span className="toolbar__spacer" />
         <button className="btn btn--sm" onClick={handleRefresh} disabled={refreshing}>
-          <Icon name="refresh" size={14} /> {refreshing ? '刷新中…' : '刷新'}
+          <Icon name="refresh" size={14} /> {refreshing ? 'SYNCING…' : '刷新'}
         </button>
       </div>
 
@@ -157,17 +151,17 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
         <table className="tbl">
           <thead>
             <tr>
-              <th style={{ width: '34%' }}>文件</th>
-              <th style={{ width: '15%' }}>频道</th>
-              <th style={{ width: '22%' }}>进度</th>
-              <th>大小</th>
-              <th>速度</th>
-              <th>状态</th>
+              <th style={{ width: '34%' }}>PAYLOAD // 文件</th>
+              <th style={{ width: '16%' }}>CHANNEL // 频道</th>
+              <th style={{ width: '22%' }}>PROGRESS // 进度</th>
+              <th>SIZE</th>
+              <th>RATE</th>
+              <th>STATUS</th>
             </tr>
           </thead>
           <tbody>
             {filtered.length === 0 && (
-              <tr><td colSpan={6} className="empty">当前没有下载中的任务</td></tr>
+              <tr><td colSpan={6} className="empty">[ IDLE // 当前没有下载中的任务 ]</td></tr>
             )}
             {filtered.map((item) => {
               const progress = toNumber(item.download_progress)

@@ -91,8 +91,18 @@ function AppInner() {
 
   if (auth === 'checking') {
     return (
-      <div style={{ display: 'grid', placeItems: 'center', minHeight: '100vh', color: 'var(--text-faint)' }}>
-        正在连接…
+      <div
+        className="mono"
+        style={{
+          display: 'grid',
+          placeItems: 'center',
+          minHeight: '100vh',
+          color: 'var(--accent)',
+          letterSpacing: '0.14em',
+          fontSize: 12,
+        }}
+      >
+        ESTABLISHING UPLINK // 正在连接终端…
       </div>
     )
   }
