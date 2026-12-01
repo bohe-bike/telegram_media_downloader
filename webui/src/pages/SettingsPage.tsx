@@ -1,55 +1,270 @@
 import { useEffect, useState } from 'react'
-import { api } from '../api/client'
+import { api, AuthRequiredError } from '../api/client'
+import type { AppSettings, ConflictPolicy } from '../api/types'
+import { Icon } from '../components/Icon'
 
-export function SettingsPage() {
-  const [version, setVersion] = useState('—')
+interface Props {
+  onAuthRequired: () => void
+}
+
+export function SettingsPage({ onAuthRequired }: Props) {
+  const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [markersText, setMarkersText] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [toast, setToast] = useState('')
 
   useEffect(() => {
-    api.getVersion().then((v) => setVersion(v.trim() || '—')).catch(() => setVersion('—'))
-  }, [])
+    api.getSettings()
+      .then((data) => {
+        setSettings(data)
+        setMarkersText((data.organize.source_markers || []).join('\n'))
+      })
+      .catch((e) => {
+        if (e instanceof AuthRequiredError) onAuthRequired()
+      })
+  }, [onAuthRequired])
+
+  function patchOrg<K extends keyof AppSettings['organize']>(key: K, val: AppSettings['organize'][K]) {
+    setSettings((prev) => (prev ? { ...prev, organize: { ...prev.organize, [key]: val } } : prev))
+  }
+
+  function patchGen<K extends keyof AppSettings['general']>(key: K, val: AppSettings['general'][K]) {
+    setSettings((prev) => (prev ? { ...prev, general: { ...prev.general, [key]: val } } : prev))
+  }
+
+  async function handleSave(e: React.FormEvent) {
+    e.preventDefault()
+    if (!settings) return
+    setSaving(true)
+    setToast('')
+    try {
+      const markers = markersText
+        .split(/[\n,，]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const res = await api.saveSettings({
+        general: settings.general,
+        organize: { ...settings.organize, source_markers: markers },
+      })
+      setSettings(res.settings)
+      setMarkersText((res.settings.organize.source_markers || []).join('\n'))
+      setToast(res.message)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('保存设置失败，请查看日志')
+    } finally {
+      setSaving(false)
+    }
+  }
 
   return (
-    <>
+    <form onSubmit={handleSave}>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">SYS // 04 · NODE CONFIG</span>
+          <span className="hud-kicker">SYS // 05 · NODE CONFIG</span>
           <h1>系统设置</h1>
-          <p>RUNTIME PARAMETERS &amp; CONFIGURATION</p>
+          <p>LIVE PARAMETERS · ORGANIZE ENGINE · DOWNLOAD RETRY</p>
         </div>
+        <div className="topbar__spacer" />
+        {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
+        <button className="btn btn--primary" type="submit" disabled={saving || !settings}>
+          <Icon name="check-circle" size={15} /> {saving ? 'SAVING…' : '保存并生效'}
+        </button>
       </div>
 
-      <div className="card" style={{ padding: '22px 26px', maxWidth: 680 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 14, marginBottom: 12, borderBottom: '1px solid var(--line-soft)' }}>
-          <h3 className="display" style={{ margin: 0, fontSize: 16, letterSpacing: '0.06em' }}>NODE.PARAMETERS // 运行信息</h3>
-          <span className="badge badge--done"><i className="dot" />ONLINE</span>
+      {!settings ? (
+        <div className="card empty">[ LOADING // 正在读取节点配置… ]</div>
+      ) : (
+        <div className="settings-grid">
+          {/* 整理引擎配置 */}
+          <div className="card" style={{ padding: '20px 22px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 16, borderBottom: '1px solid var(--line-soft)' }}>
+              <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>ORGANIZE.ENGINE // 整理配置</h3>
+              <label className="check-line">
+                <input
+                  type="checkbox"
+                  className="rowcheck"
+                  checked={settings.organize.enable}
+                  onChange={(e) => patchOrg('enable', e.target.checked)}
+                />
+                启用整理
+              </label>
+            </div>
+
+            <div className="form-row">
+              <label>SYNC_ROOT // 同步库根目录</label>
+              <input
+                className="field mono"
+                value={settings.organize.sync_root}
+                onChange={(e) => patchOrg('sync_root', e.target.value)}
+                placeholder="例如 E:\ASMR"
+              />
+            </div>
+
+            <div className="form-row">
+              <label>DOWNLOAD_ROOT // 下载扫描目录（留空使用 save_path）</label>
+              <input
+                className="field mono"
+                value={settings.organize.download_root}
+                onChange={(e) => patchOrg('download_root', e.target.value)}
+                placeholder="留空自动使用下载目录"
+              />
+            </div>
+
+            <div className="form-two">
+              <div className="form-row">
+                <label>AUDIO_DIR // 音频目录</label>
+                <input className="field mono" value={settings.organize.audio_dir} onChange={(e) => patchOrg('audio_dir', e.target.value)} />
+              </div>
+              <div className="form-row">
+                <label>VIDEO_DIR // 视频目录</label>
+                <input className="field mono" value={settings.organize.video_dir} onChange={(e) => patchOrg('video_dir', e.target.value)} />
+              </div>
+            </div>
+
+            <div className="form-two">
+              <div className="form-row">
+                <label>PENDING_DIR // 未整理目录</label>
+                <input className="field mono" value={settings.organize.pending_dir} onChange={(e) => patchOrg('pending_dir', e.target.value)} />
+              </div>
+              <div className="form-row">
+                <label>CONFLICT_POLICY // 默认冲突策略</label>
+                <select
+                  className="field"
+                  value={settings.organize.conflict_policy}
+                  onChange={(e) => patchOrg('conflict_policy', e.target.value as ConflictPolicy)}
+                >
+                  <option value="skip">跳过（默认）</option>
+                  <option value="rename">重命名保留 / 重复去重</option>
+                  <option value="dedupe">仅清理完全重复</option>
+                </select>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, margin: '8px 0 16px' }}>
+              <label className="check-line">
+                <input type="checkbox" className="rowcheck" checked={settings.organize.write_audio_tags} onChange={(e) => patchOrg('write_audio_tags', e.target.checked)} />
+                自动写入音频标签（artist / albumartist / album）
+              </label>
+              <label className="check-line">
+                <input type="checkbox" className="rowcheck" checked={settings.organize.fallback_move_on_tag_error} onChange={(e) => patchOrg('fallback_move_on_tag_error', e.target.checked)} />
+                标签写入失败时降级仅移动（先恢复备份）
+              </label>
+              <label className="check-line">
+                <input type="checkbox" className="rowcheck" checked={settings.organize.auto_learn_aliases} onChange={(e) => patchOrg('auto_learn_aliases', e.target.checked)} />
+                从已有作者目录自动学习别名
+              </label>
+              <label className="check-line">
+                <input type="checkbox" className="rowcheck" checked={settings.organize.scan_download_root} onChange={(e) => patchOrg('scan_download_root', e.target.checked)} />
+                启动时扫描下载目录待整理文件
+              </label>
+            </div>
+
+            <div className="form-row" style={{ marginBottom: 0 }}>
+              <label>SOURCE_MARKERS // 来源水印清理列表（每行一个）</label>
+              <textarea
+                className="field mono"
+                rows={4}
+                style={{ height: 'auto', padding: '8px 12px', resize: 'vertical' }}
+                value={markersText}
+                onChange={(e) => setMarkersText(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {/* 右侧：下载参数 + 节点只读信息 */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            <div className="card" style={{ padding: '20px 22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 16, borderBottom: '1px solid var(--line-soft)' }}>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>DOWNLOAD.PARAMS // 下载与重试</h3>
+              </div>
+
+              <div className="form-two">
+                <div className="form-row">
+                  <label>MAX_CONCURRENT // 最大并发数</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={64}
+                    className="field mono"
+                    value={settings.general.max_download_task}
+                    onChange={(e) => patchGen('max_download_task', Number(e.target.value) || 1)}
+                  />
+                </div>
+                <div className="form-row">
+                  <label>RETRY_COUNT // 失败重试次数</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={20}
+                    className="field mono"
+                    value={settings.general.failed_download_retry_count}
+                    onChange={(e) => patchGen('failed_download_retry_count', Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
+              </div>
+
+              <div className="form-two">
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>RETRY_INTERVAL // 重试间隔（秒）</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3600}
+                    className="field mono"
+                    value={settings.general.failed_download_retry_interval}
+                    onChange={(e) => patchGen('failed_download_retry_interval', Math.max(1, Number(e.target.value) || 1))}
+                  />
+                </div>
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>MEDIA_TIMEOUT // 单文件超时（秒）</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={86400}
+                    className="field mono"
+                    value={settings.general.download_media_timeout}
+                    onChange={(e) => patchGen('download_media_timeout', Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="card" style={{ padding: '20px 22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 10, borderBottom: '1px solid var(--line-soft)' }}>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>NODE.TELEMETRY // 运行信息</h3>
+                <span className="badge badge--done"><i className="dot" />v{settings.version}</span>
+              </div>
+              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                <tbody>
+                  <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
+                    <td className="mono muted" style={{ padding: '10px 0', width: 150, fontSize: 12 }}>SAVE_PATH</td>
+                    <td className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>{settings.general.save_path || '—'}</td>
+                  </tr>
+                  <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
+                    <td className="mono muted" style={{ padding: '10px 0', fontSize: 12 }}>PROXY</td>
+                    <td className="mono" style={{ fontSize: 12, color: settings.proxy.enabled ? 'var(--accent)' : 'var(--text-faint)' }}>
+                      {settings.proxy.enabled ? `${settings.proxy.scheme}://${settings.proxy.hostname}:${settings.proxy.port}` : 'DIRECT // 未配置'}
+                    </td>
+                  </tr>
+                  <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
+                    <td className="mono muted" style={{ padding: '10px 0', fontSize: 12 }}>CLOUD_DRIVE</td>
+                    <td className="mono" style={{ fontSize: 12, color: settings.cloud_drive.enable_upload_file ? 'var(--success)' : 'var(--text-faint)' }}>
+                      {settings.cloud_drive.enable_upload_file
+                        ? `${settings.cloud_drive.upload_adapter.toUpperCase()} → ${settings.cloud_drive.remote_dir}`
+                        : 'DISABLED // 未启用'}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="mono muted" style={{ padding: '10px 0', fontSize: 12 }}>RULES.FILE</td>
+                    <td className="mono muted" style={{ fontSize: 12 }}>log/organize_rules.json</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
-        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-          <tbody>
-            <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
-              <td className="mono muted" style={{ padding: '12px 0', width: 170, fontSize: 12 }}>NODE.VERSION</td>
-              <td className="mono" style={{ color: 'var(--accent)' }}>v{version}</td>
-            </tr>
-            <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
-              <td className="mono muted" style={{ padding: '12px 0', fontSize: 12 }}>ORGANIZE.ENGINE</td>
-              <td className="muted" style={{ fontSize: 'var(--fs-sm)' }}>
-                在 <code className="mono" style={{ color: 'var(--text)' }}>config.yaml</code> 的 <code className="mono" style={{ color: 'var(--accent)' }}>organize</code> 段调整默认策略后重启生效
-              </td>
-            </tr>
-            <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
-              <td className="mono muted" style={{ padding: '12px 0', fontSize: 12 }}>RULES.STORAGE</td>
-              <td className="muted" style={{ fontSize: 'var(--fs-sm)' }}>
-                页面保存的作者别名与频道默认规则持久化在 <code className="mono" style={{ color: 'var(--text)' }}>log/organize_rules.json</code>
-              </td>
-            </tr>
-            <tr>
-              <td className="mono muted" style={{ padding: '12px 0', fontSize: 12 }}>TELEGRAM.API</td>
-              <td className="muted" style={{ fontSize: 'var(--fs-sm)' }}>
-                在 <code className="mono" style={{ color: 'var(--text)' }}>config.yaml</code> 中维护 <code className="mono" style={{ color: 'var(--accent)' }}>api_id</code> / <code className="mono" style={{ color: 'var(--accent)' }}>api_hash</code>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </>
+      )}
+    </form>
   )
 }

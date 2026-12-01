@@ -1,6 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
-import type { ConflictPolicy, OrganizeEntry, OrganizeExecuteJob, OrganizePlan } from '../api/types'
+import type {
+  ConflictPolicy,
+  OrganizeBackupsResponse,
+  OrganizeEntry,
+  OrganizeExecuteJob,
+  OrganizePlan,
+  OrganizeRules,
+} from '../api/types'
 import { Icon } from '../components/Icon'
 import { OrganizeBadge } from '../components/Badges'
 import { channelColor, fileKind, fileTag } from '../lib/format'
@@ -9,6 +16,8 @@ interface Props {
   onAuthRequired: () => void
   onCount: (n: number) => void
 }
+
+type SubView = 'plan' | 'rules' | 'backups'
 
 function canSelectEntry(entry: OrganizeEntry, conflictPolicy: ConflictPolicy): boolean {
   if (entry.status !== 'planned') return false
@@ -20,7 +29,14 @@ function canSelectEntry(entry: OrganizeEntry, conflictPolicy: ConflictPolicy): b
   return false
 }
 
+function formatTs(ts: number): string {
+  if (!ts) return '—'
+  const d = new Date(ts * 1000)
+  return d.toLocaleString('zh-CN', { hour12: false })
+}
+
 export function OrganizePage({ onAuthRequired, onCount }: Props) {
+  const [view, setView] = useState<SubView>('plan')
   const [plan, setPlan] = useState<OrganizePlan | null>(null)
   const [folder, setFolder] = useState('all')
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -34,9 +50,24 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('skip')
   const [fallbackTagError, setFallbackTagError] = useState(false)
   const [job, setJob] = useState<OrganizeExecuteJob | null>(null)
+
+  // 媒体预览 Dock 状态
+  const [previewEntry, setPreviewEntry] = useState<OrganizeEntry | null>(null)
+  const [quickAuthor, setQuickAuthor] = useState('')
+
+  // 规则库状态
+  const [rules, setRules] = useState<OrganizeRules | null>(null)
+  const [newRuleType, setNewRuleType] = useState<'author_alias' | 'channel_author'>('author_alias')
+  const [newRuleKey, setNewRuleKey] = useState('')
+  const [newRuleVal, setNewRuleVal] = useState('')
+
+  // 备份回滚状态
+  const [backups, setBackups] = useState<OrganizeBackupsResponse | null>(null)
+  const [expandedBatch, setExpandedBatch] = useState<string | null>(null)
+
   const optionsInitRef = useRef(false)
 
-  const load = useCallback(async (refresh = false) => {
+  const loadPlan = useCallback(async (refresh = false) => {
     try {
       const data = refresh ? await api.refreshOrganizePlan() : await api.getOrganizePlan()
       setPlan(data)
@@ -46,7 +77,6 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
         setConflictPolicy(data.options.conflict_policy)
         setFallbackTagError(data.options.fallback_move_on_tag_error)
       }
-      // 默认选中已确认作者、待执行且无冲突的项；未确认作者的项留给用户先修正
       setSelected(
         new Set(
           data.entries
@@ -68,7 +98,29 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     }
   }, [onAuthRequired, onCount])
 
-  useEffect(() => { load() }, [load])
+  const loadRules = useCallback(async () => {
+    try {
+      const r = await api.getOrganizeRules()
+      setRules(r)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+    }
+  }, [onAuthRequired])
+
+  const loadBackups = useCallback(async () => {
+    try {
+      const b = await api.getOrganizeBackups()
+      setBackups(b)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+    }
+  }, [onAuthRequired])
+
+  useEffect(() => { loadPlan() }, [loadPlan])
+  useEffect(() => {
+    if (view === 'rules') loadRules()
+    else if (view === 'backups') loadBackups()
+  }, [view, loadRules, loadBackups])
 
   // 后台异步执行进度轮询
   useEffect(() => {
@@ -149,16 +201,24 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     setSaveChannelRule(false)
   }
 
-  async function submitEdit(entry: OrganizeEntry) {
-    const trimmed = editAuthor.trim()
+  function openPreview(entry: OrganizeEntry) {
+    setPreviewEntry(entry)
+    setQuickAuthor(entry.author || '')
+  }
+
+  async function applyAuthorUpdate(
+    entry: OrganizeEntry,
+    authorValue: string,
+    opts?: { alias?: string; channelRule?: boolean },
+  ) {
     setBusy(true)
     setToast('')
     try {
       const res = await api.updateOrganizeEntry({
         entry_id: entry.id,
-        author: trimmed,
-        save_alias: saveAlias && entry.author && entry.author !== trimmed ? entry.author : '',
-        save_channel_rule: saveChannelRule && Boolean(entry.channel_folder) && Boolean(trimmed),
+        author: authorValue.trim(),
+        save_alias: opts?.alias || '',
+        save_channel_rule: Boolean(opts?.channelRule),
       })
       setToast(res.message)
       setPlan(res.plan)
@@ -175,18 +235,33 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
         }
         return next
       })
-      cancelEdit()
+      if (previewEntry && previewEntry.id === entry.id && res.entry) {
+        setPreviewEntry(res.entry)
+        setQuickAuthor(res.entry.author || '')
+      }
+      return true
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
       else setToast('更新作者失败，请稍后重试')
+      return false
     } finally {
       setBusy(false)
     }
   }
 
+  async function submitEdit(entry: OrganizeEntry) {
+    const trimmed = editAuthor.trim()
+    const ok = await applyAuthorUpdate(entry, trimmed, {
+      alias: saveAlias && entry.author && entry.author !== trimmed ? entry.author : '',
+      channelRule: saveChannelRule && Boolean(entry.channel_folder) && Boolean(trimmed),
+    })
+    if (ok) cancelEdit()
+  }
+
   async function execute(ids?: string[]) {
     setBusy(true)
     setToast('')
+    setPreviewEntry(null)
     try {
       const res = await api.startExecuteOrganizePlan({
         entry_ids: ids,
@@ -209,280 +284,668 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
 
   async function refresh() {
     setBusy(true)
-    try { await load(true) } finally { setBusy(false) }
+    try {
+      if (view === 'plan') await loadPlan(true)
+      else if (view === 'rules') await loadRules()
+      else await loadBackups()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleAddRule(e: React.FormEvent) {
+    e.preventDefault()
+    if (!newRuleKey.trim() || !newRuleVal.trim()) return
+    setBusy(true)
+    setToast('')
+    try {
+      const res = await api.saveOrganizeRule(newRuleType, newRuleKey.trim(), newRuleVal.trim())
+      setRules(res.rules)
+      setToast(res.message)
+      setNewRuleKey('')
+      setNewRuleVal('')
+      await loadPlan(true)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('保存规则失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleDeleteRule(ruleType: 'author_alias' | 'channel_author', key: string) {
+    setBusy(true)
+    setToast('')
+    try {
+      const res = await api.deleteOrganizeRule(ruleType, key)
+      setRules(res.rules)
+      setToast(res.message)
+      await loadPlan(true)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('删除规则失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleRollback(batchId: string) {
+    if (!window.confirm(`确认将批次 ${batchId} 回滚到整理前的位置？`)) return
+    setBusy(true)
+    setToast('')
+    try {
+      const res = await api.rollbackOrganizeBackup(batchId)
+      setBackups(res.backups)
+      setToast(res.message)
+      await loadPlan(true)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('回滚失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleCleanupBackup(payload: { batch_id?: string; older_than_days?: number }, confirmText: string) {
+    if (!window.confirm(confirmText)) return
+    setBusy(true)
+    setToast('')
+    try {
+      const res = await api.cleanupOrganizeBackups(payload)
+      setBackups(res.backups)
+      setToast(res.message)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('清理备份失败')
+    } finally {
+      setBusy(false)
+    }
   }
 
   const summary = plan?.summary
+  const aliasEntries = Object.entries(rules?.author_aliases ?? {})
+  const channelEntries = Object.entries(rules?.channel_authors ?? {})
 
   return (
-    <>
+    <div style={{ paddingBottom: previewEntry ? 140 : 0 }}>
       <div className="topbar">
         <div className="topbar__title">
           <span className="hud-kicker">SYS // 03 · MEDIA ORGANIZER</span>
           <h1>整理计划</h1>
-          <p>VERIFY &amp; ARCHIVE · BACKUP &amp; SHA-256 BEFORE MOVE</p>
+          <p>VERIFY &amp; ARCHIVE · PREVIEW · RULES · BACKUP ROLLBACK</p>
         </div>
         <div className="topbar__spacer" />
         {plan && !plan.enabled && (
           <span className="badge badge--skipped"><i className="dot" />OFFLINE // 未启用</span>
         )}
         <button className="btn btn--sm" onClick={refresh} disabled={busy}>
-          <Icon name="refresh" size={14} /> 刷新计划
+          <Icon name="refresh" size={14} /> 刷新
         </button>
       </div>
 
-      {plan && !plan.enabled && (
-        <div className="card" style={{ padding: '20px 24px', color: 'var(--text-muted)' }}>
-          整理引擎未启用。请在 <code className="mono" style={{ color: 'var(--accent)' }}>config.yaml</code> 中配置{' '}
-          <code className="mono" style={{ color: 'var(--accent)' }}>organize.enable: true</code> 与{' '}
-          <code className="mono" style={{ color: 'var(--accent)' }}>organize.sync_root</code> 后重启。
+      <div className="subnav" role="tablist">
+        <button className={`subnav__btn ${view === 'plan' ? 'is-active' : ''}`} onClick={() => setView('plan')}>
+          01 PLAN // 整理计划 [{plan?.entries.length ?? 0}]
+        </button>
+        <button className={`subnav__btn ${view === 'rules' ? 'is-active' : ''}`} onClick={() => setView('rules')}>
+          02 RULES // 规则库
+        </button>
+        <button className={`subnav__btn ${view === 'backups' ? 'is-active' : ''}`} onClick={() => setView('backups')}>
+          03 BACKUPS // 备份与回滚
+        </button>
+      </div>
+
+      {toast && view !== 'plan' && (
+        <div className="card mono" style={{ padding: '10px 16px', marginBottom: 16, fontSize: 12, color: 'var(--accent)' }}>
+          {toast}
         </div>
       )}
 
-      {plan?.warning && (
-        <div className="card" style={{ padding: '12px 18px', marginBottom: 16, color: 'var(--warning)', borderColor: 'var(--warning)' }}>
-          [WARN] {plan.warning}
-        </div>
-      )}
-
-      {plan?.enabled && (
+      {/* ==================== VIEW 1: PLAN ==================== */}
+      {view === 'plan' && (
         <>
-          <div className="summary-bar">
-            <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--accent)' }} />待执行 <b>{summary?.move ?? 0}</b></span>
-            <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--warning)' }} />冲突 <b>{summary?.conflict ?? 0}</b></span>
-            <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--text-faint)' }} />未整理 <b>{summary?.pending ?? 0}</b></span>
-            <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--success)' }} />已执行 <b>{summary?.done ?? 0}</b></span>
-            <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--danger)' }} />失败 <b>{summary?.failed ?? 0}</b></span>
-          </div>
-
-          {job?.running && (
-            <div className="card" style={{ padding: '14px 18px', marginBottom: 16 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 'var(--fs-sm)' }}>
-                <span>
-                  <b className="display" style={{ color: 'var(--accent)', letterSpacing: '0.06em' }}>EXECUTING // 后台整理中</b>
-                  {job.current_file ? <span className="muted mono" style={{ fontSize: 12 }}> · {job.current_file}</span> : null}
-                </span>
-                <span className="mono muted" style={{ fontSize: 12 }}>
-                  {job.completed} / {job.total}（OK {job.done} · SKIP {job.skipped} · ERR {job.failed}）
-                </span>
-              </div>
-              <div className="progress">
-                <div
-                  className="progress__bar"
-                  style={{ width: `${job.total > 0 ? Math.min(100, Math.round((job.completed / job.total) * 100)) : 0}%` }}
-                />
-              </div>
+          {plan && !plan.enabled && (
+            <div className="card" style={{ padding: '20px 24px', color: 'var(--text-muted)' }}>
+              整理引擎未启用。请在「系统设置」页开启整理并填写同步库根目录（<code className="mono" style={{ color: 'var(--accent)' }}>sync_root</code>）。
             </div>
           )}
 
-          <div className="toolbar">
-            <select className="field filter-select" value={folder} onChange={(e) => setFolder(e.target.value)}>
-              <option value="all">全部频道文件夹 ({plan.entries.length})</option>
-              {folders.map((f) => <option key={f} value={f}>{f}</option>)}
-            </select>
-            <select
-              className="field filter-select"
-              value={conflictPolicy}
-              disabled={busy}
-              onChange={(e) => setConflictPolicy(e.target.value as ConflictPolicy)}
-              title="同名目标文件处理策略"
-            >
-              <option value="skip">冲突：跳过（默认）</option>
-              <option value="rename">冲突：重命名保留 / 重复去重</option>
-              <option value="dedupe">冲突：仅清理完全重复</option>
-            </select>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+          {plan?.warning && (
+            <div className="card" style={{ padding: '12px 18px', marginBottom: 16, color: 'var(--warning)', borderColor: 'var(--warning)' }}>
+              [WARN] {plan.warning}
+            </div>
+          )}
+
+          {plan?.enabled && (
+            <>
+              <div className="summary-bar">
+                <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--accent)' }} />待执行 <b>{summary?.move ?? 0}</b></span>
+                <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--warning)' }} />冲突 <b>{summary?.conflict ?? 0}</b></span>
+                <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--text-faint)' }} />未整理 <b>{summary?.pending ?? 0}</b></span>
+                <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--success)' }} />已执行 <b>{summary?.done ?? 0}</b></span>
+                <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--danger)' }} />失败 <b>{summary?.failed ?? 0}</b></span>
+              </div>
+
+              {job?.running && (
+                <div className="card" style={{ padding: '14px 18px', marginBottom: 16 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 'var(--fs-sm)' }}>
+                    <span>
+                      <b className="display" style={{ color: 'var(--accent)', letterSpacing: '0.06em' }}>EXECUTING // 后台整理中</b>
+                      {job.current_file ? <span className="muted mono" style={{ fontSize: 12 }}> · {job.current_file}</span> : null}
+                    </span>
+                    <span className="mono muted" style={{ fontSize: 12 }}>
+                      {job.completed} / {job.total}（OK {job.done} · SKIP {job.skipped} · ERR {job.failed}）
+                    </span>
+                  </div>
+                  <div className="progress">
+                    <div
+                      className="progress__bar"
+                      style={{ width: `${job.total > 0 ? Math.min(100, Math.round((job.completed / job.total) * 100)) : 0}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="toolbar">
+                <select className="field filter-select" value={folder} onChange={(e) => setFolder(e.target.value)}>
+                  <option value="all">全部频道文件夹 ({plan.entries.length})</option>
+                  {folders.map((f) => <option key={f} value={f}>{f}</option>)}
+                </select>
+                <select
+                  className="field filter-select"
+                  value={conflictPolicy}
+                  disabled={busy}
+                  onChange={(e) => setConflictPolicy(e.target.value as ConflictPolicy)}
+                  title="同名目标文件处理策略"
+                >
+                  <option value="skip">冲突：跳过（默认）</option>
+                  <option value="rename">冲突：重命名保留 / 重复去重</option>
+                  <option value="dedupe">冲突：仅清理完全重复</option>
+                </select>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                  <input
+                    type="checkbox"
+                    className="rowcheck"
+                    checked={fallbackTagError}
+                    disabled={busy}
+                    onChange={(e) => setFallbackTagError(e.target.checked)}
+                  />
+                  标签失败仍移动
+                </label>
+                <span className="toolbar__spacer" />
+                {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
+                <button
+                  className="btn btn--sm"
+                  disabled={busy || visibleSelectedIds.length === 0}
+                  onClick={() => execute(visibleSelectedIds)}
+                >
+                  执行选中 ({visibleSelectedIds.length})
+                </button>
+                <button
+                  className="btn btn--primary btn--sm"
+                  disabled={busy || selectable.length === 0}
+                  onClick={() => execute(selectable.map((e) => e.id))}
+                >
+                  {busy ? 'EXECUTING…' : folder === 'all' ? '执行全部' : '执行当前筛选'}
+                </button>
+              </div>
+
+              <datalist id="organize-known-authors">
+                {knownAuthors.map((name) => (
+                  <option key={name} value={name} />
+                ))}
+              </datalist>
+
+              <div className="tablecard">
+                <table className="tbl">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 42 }}>
+                        <input type="checkbox" className="rowcheck" checked={allSelected} onChange={toggleAll} />
+                      </th>
+                      <th style={{ width: 92 }}>TYPE</th>
+                      <th style={{ width: '13%' }}>CHANNEL // 频道</th>
+                      <th style={{ width: '24%' }}>AUTHOR // 作者</th>
+                      <th>TARGET PATH // 目标路径</th>
+                      <th style={{ width: 104 }}>STATUS</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {loading && (
+                      <tr><td colSpan={6} className="empty">[ SCANNING // 正在生成计划… ]</td></tr>
+                    )}
+                    {!loading && filtered.length === 0 && (
+                      <tr><td colSpan={6} className="empty">[ CLEAN // 没有待整理的条目 ]</td></tr>
+                    )}
+                    {filtered.map((entry: OrganizeEntry) => {
+                      const canSelect = canSelectEntry(entry, conflictPolicy)
+                      const isEditing = editingId === entry.id
+                      const trimmedEdit = editAuthor.trim()
+                      const canSaveAlias = Boolean(entry.author && trimmedEdit && entry.author !== trimmedEdit)
+                      const isPreviewing = previewEntry?.id === entry.id
+                      return (
+                        <tr key={entry.id}>
+                          <td>
+                            <input
+                              type="checkbox"
+                              className="rowcheck"
+                              disabled={!canSelect}
+                              checked={selected.has(entry.id)}
+                              onChange={() => toggleOne(entry.id)}
+                              style={{ opacity: canSelect ? 1 : 0.28 }}
+                            />
+                          </td>
+                          <td>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}>
+                              <button
+                                type="button"
+                                className="btn btn--ghost btn--sm"
+                                style={{
+                                  height: 22,
+                                  width: 24,
+                                  padding: 0,
+                                  justifyContent: 'center',
+                                  color: isPreviewing ? 'var(--primary)' : 'var(--accent)',
+                                  borderColor: isPreviewing ? 'var(--primary)' : 'var(--line-soft)',
+                                }}
+                                title="试听 / 预览媒体"
+                                aria-label="试听或预览"
+                                onClick={() => openPreview(entry)}
+                              >
+                                <Icon name="play" size={11} />
+                              </button>
+                              <span className={`fname__ic ${fileKind(entry.filename)}`}>{fileTag(entry.filename)}</span>
+                            </span>
+                          </td>
+                          <td>
+                            <span className="chan">
+                              <i className="chan__dot" style={{ background: channelColor(entry.channel_folder) }} />
+                              <span className="chan__name">{entry.channel_folder || '下载根目录'}</span>
+                            </span>
+                          </td>
+                          <td style={{ paddingTop: isEditing ? 8 : undefined, paddingBottom: isEditing ? 8 : undefined }}>
+                            {isEditing ? (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                  <input
+                                    className="field mono"
+                                    list="organize-known-authors"
+                                    value={editAuthor}
+                                    onChange={(e) => setEditAuthor(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') submitEdit(entry)
+                                      else if (e.key === 'Escape') cancelEdit()
+                                    }}
+                                    placeholder="输入或选择作者（留空重置）"
+                                    autoFocus
+                                    style={{ height: 30, fontSize: 12, padding: '0 8px', minWidth: 120 }}
+                                  />
+                                  <button
+                                    className="btn btn--primary btn--sm"
+                                    style={{ height: 30 }}
+                                    disabled={busy}
+                                    onClick={() => submitEdit(entry)}
+                                  >
+                                    保存
+                                  </button>
+                                  <button
+                                    className="btn btn--ghost btn--sm"
+                                    style={{ height: 30 }}
+                                    disabled={busy}
+                                    onClick={cancelEdit}
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                                {(canSaveAlias || (entry.channel_folder && trimmedEdit)) && (
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11, color: 'var(--text-muted)' }}>
+                                    {canSaveAlias && (
+                                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                                        <input
+                                          type="checkbox"
+                                          checked={saveAlias}
+                                          onChange={(e) => setSaveAlias(e.target.checked)}
+                                        />
+                                        记住别名（{entry.author} → {trimmedEdit}）
+                                      </label>
+                                    )}
+                                    {entry.channel_folder && trimmedEdit && (
+                                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                                        <input
+                                          type="checkbox"
+                                          checked={saveChannelRule}
+                                          onChange={(e) => setSaveChannelRule(e.target.checked)}
+                                        />
+                                        设为「{entry.channel_folder}」默认作者
+                                      </label>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }} title={entry.reason}>
+                                {entry.author ? (
+                                  <>
+                                    <i style={{ width: 6, height: 6, display: 'inline-block', transform: 'rotate(45deg)', background: channelColor(entry.author) }} />
+                                    {entry.author}
+                                    <span style={confStyle(entry.confidence)}>
+                                      {entry.confidence.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="faint mono" style={{ fontSize: 12 }}>UNCONFIRMED</span>
+                                )}
+                                {entry.status === 'planned' && (
+                                  <button
+                                    type="button"
+                                    className="btn btn--ghost btn--sm"
+                                    style={{ height: 22, padding: '0 6px', borderColor: 'transparent', color: 'var(--text-faint)' }}
+                                    title="修改作者"
+                                    aria-label="修改作者"
+                                    disabled={busy}
+                                    onClick={() => startEdit(entry)}
+                                  >
+                                    <Icon name="edit" size={13} />
+                                  </button>
+                                )}
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            <span className="path" title={entry.target}>{renderPath(entry)}</span>
+                          </td>
+                          <td title={entry.message || entry.reason}>
+                            <OrganizeBadge
+                              status={entry.status}
+                              conflict={entry.conflict}
+                              duplicate={entry.duplicate}
+                              action={entry.action}
+                              author={entry.author}
+                            />
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      {/* ==================== VIEW 2: RULES ==================== */}
+      {view === 'rules' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+          <form className="card" style={{ padding: '18px 20px' }} onSubmit={handleAddRule}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span className="hud-kicker" style={{ marginRight: 6 }}>ADD RULE</span>
+              <select
+                className="field"
+                style={{ width: 170, height: 34, fontSize: 12 }}
+                value={newRuleType}
+                onChange={(e) => setNewRuleType(e.target.value as 'author_alias' | 'channel_author')}
+              >
+                <option value="author_alias">作者别名映射</option>
+                <option value="channel_author">频道默认作者</option>
+              </select>
               <input
-                type="checkbox"
-                className="rowcheck"
-                checked={fallbackTagError}
-                disabled={busy}
-                onChange={(e) => setFallbackTagError(e.target.checked)}
+                className="field"
+                style={{ width: 210, height: 34, fontSize: 12 }}
+                placeholder={newRuleType === 'author_alias' ? '别名（如 小A）' : '频道文件夹名'}
+                value={newRuleKey}
+                onChange={(e) => setNewRuleKey(e.target.value)}
               />
-              标签失败仍移动
-            </label>
+              <span className="mono muted">→</span>
+              <input
+                className="field"
+                list="organize-known-authors"
+                style={{ width: 210, height: 34, fontSize: 12 }}
+                placeholder="正式作者名"
+                value={newRuleVal}
+                onChange={(e) => setNewRuleVal(e.target.value)}
+              />
+              <button className="btn btn--primary btn--sm" type="submit" disabled={busy || !newRuleKey.trim() || !newRuleVal.trim()}>
+                <Icon name="plus" size={14} /> 添加规则
+              </button>
+            </div>
+          </form>
+
+          <div className="settings-grid">
+            <div className="tablecard">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>ALIAS // 作者别名</th>
+                    <th>CANONICAL // 正式作者</th>
+                    <th style={{ width: 70 }}>OP</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {aliasEntries.length === 0 && (
+                    <tr><td colSpan={3} className="empty">[ EMPTY // 暂无已保存的别名规则 ]</td></tr>
+                  )}
+                  {aliasEntries.map(([alias, canonical]) => (
+                    <tr key={alias}>
+                      <td className="mono">{alias}</td>
+                      <td style={{ color: 'var(--accent)' }}>{canonical}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          style={{ height: 26, padding: '0 8px', color: 'var(--danger)' }}
+                          disabled={busy}
+                          onClick={() => handleDeleteRule('author_alias', alias)}
+                        >
+                          <Icon name="trash" size={13} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="tablecard">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>CHANNEL // 频道文件夹</th>
+                    <th>DEFAULT AUTHOR // 默认作者</th>
+                    <th style={{ width: 70 }}>OP</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {channelEntries.length === 0 && (
+                    <tr><td colSpan={3} className="empty">[ EMPTY // 暂无频道默认作者规则 ]</td></tr>
+                  )}
+                  {channelEntries.map(([ch, canonical]) => (
+                    <tr key={ch}>
+                      <td>{ch}</td>
+                      <td style={{ color: 'var(--accent)' }}>{canonical}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          style={{ height: 26, padding: '0 8px', color: 'var(--danger)' }}
+                          disabled={busy}
+                          onClick={() => handleDeleteRule('channel_author', ch)}
+                        >
+                          <Icon name="trash" size={13} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== VIEW 3: BACKUPS ==================== */}
+      {view === 'backups' && (
+        <>
+          <div className="toolbar">
+            <span className="hud-chip">
+              <i className="hud-chip__dot" style={{ background: 'var(--accent)' }} />
+              备份总占用 <b>{backups?.total_size ?? '0 B'}</b>（{backups?.batches.length ?? 0} 批）
+            </span>
             <span className="toolbar__spacer" />
-            {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
             <button
               className="btn btn--sm"
-              disabled={busy || visibleSelectedIds.length === 0}
-              onClick={() => execute(visibleSelectedIds)}
+              disabled={busy || !backups?.batches.length}
+              onClick={() => handleCleanupBackup({ older_than_days: 7 }, '确认清理 7 天前的所有整理备份？')}
             >
-              执行选中 ({visibleSelectedIds.length})
+              <Icon name="trash" size={14} /> 清理 7 天前
             </button>
             <button
-              className="btn btn--primary btn--sm"
-              disabled={busy || selectable.length === 0}
-              onClick={() => execute(selectable.map((e) => e.id))}
+              className="btn btn--danger btn--sm"
+              disabled={busy || !backups?.batches.length}
+              onClick={() => handleCleanupBackup({ older_than_days: 0 }, '确认清空全部整理备份？清空后将无法回滚历史批次。')}
             >
-              {busy ? 'EXECUTING…' : folder === 'all' ? '执行全部' : '执行当前筛选'}
+              <Icon name="trash" size={14} /> 清空全部备份
             </button>
           </div>
-
-          <datalist id="organize-known-authors">
-            {knownAuthors.map((name) => (
-              <option key={name} value={name} />
-            ))}
-          </datalist>
 
           <div className="tablecard">
             <table className="tbl">
               <thead>
                 <tr>
-                  <th style={{ width: 44 }}>
-                    <input type="checkbox" className="rowcheck" checked={allSelected} onChange={toggleAll} />
-                  </th>
-                  <th style={{ width: 84 }}>TYPE</th>
-                  <th style={{ width: '14%' }}>CHANNEL // 频道</th>
-                  <th style={{ width: '24%' }}>AUTHOR // 作者</th>
-                  <th>TARGET PATH // 目标路径</th>
-                  <th style={{ width: 104 }}>STATUS</th>
+                  <th>BATCH ID // 批次</th>
+                  <th>TIME // 时间</th>
+                  <th>FILES</th>
+                  <th>SIZE</th>
+                  <th style={{ width: 210 }}>ACTIONS</th>
                 </tr>
               </thead>
               <tbody>
-                {loading && (
-                  <tr><td colSpan={6} className="empty">[ SCANNING // 正在生成计划… ]</td></tr>
+                {(!backups || backups.batches.length === 0) && (
+                  <tr><td colSpan={5} className="empty">[ CLEAN // 当前没有整理备份记录 ]</td></tr>
                 )}
-                {!loading && filtered.length === 0 && (
-                  <tr><td colSpan={6} className="empty">[ CLEAN // 没有待整理的条目 ]</td></tr>
-                )}
-                {filtered.map((entry: OrganizeEntry) => {
-                  const canSelect = canSelectEntry(entry, conflictPolicy)
-                  const isEditing = editingId === entry.id
-                  const trimmedEdit = editAuthor.trim()
-                  const canSaveAlias = Boolean(entry.author && trimmedEdit && entry.author !== trimmedEdit)
-                  return (
-                    <tr key={entry.id}>
+                {backups?.batches.map((b) => (
+                  <Fragment key={b.batch_id}>
+                    <tr>
+                      <td className="mono" style={{ color: 'var(--accent)' }}>
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          style={{ height: 24, padding: '0 6px', marginRight: 6 }}
+                          onClick={() => setExpandedBatch(expandedBatch === b.batch_id ? null : b.batch_id)}
+                        >
+                          {expandedBatch === b.batch_id ? '−' : '+'}
+                        </button>
+                        {b.batch_id}
+                      </td>
+                      <td className="mono muted" style={{ fontSize: 12 }}>{formatTs(b.created_at)}</td>
+                      <td className="num">{b.file_count}</td>
+                      <td className="num muted">{b.total_size}</td>
                       <td>
-                        <input
-                          type="checkbox"
-                          className="rowcheck"
-                          disabled={!canSelect}
-                          checked={selected.has(entry.id)}
-                          onChange={() => toggleOne(entry.id)}
-                          style={{ opacity: canSelect ? 1 : 0.28 }}
-                        />
-                      </td>
-                      <td>
-                        <span className="kind" style={{ display: 'inline-flex', alignItems: 'center', gap: 7, whiteSpace: 'nowrap' }}>
-                          <span className={`fname__ic ${fileKind(entry.filename)}`}>{fileTag(entry.filename)}</span>
-                        </span>
-                      </td>
-                      <td>
-                        <span className="chan">
-                          <i className="chan__dot" style={{ background: channelColor(entry.channel_folder) }} />
-                          <span className="chan__name">{entry.channel_folder || '下载根目录'}</span>
-                        </span>
-                      </td>
-                      <td style={{ paddingTop: isEditing ? 8 : undefined, paddingBottom: isEditing ? 8 : undefined }}>
-                        {isEditing ? (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <input
-                                className="field mono"
-                                list="organize-known-authors"
-                                value={editAuthor}
-                                onChange={(e) => setEditAuthor(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') submitEdit(entry)
-                                  else if (e.key === 'Escape') cancelEdit()
-                                }}
-                                placeholder="输入或选择作者（留空重置）"
-                                autoFocus
-                                style={{ height: 30, fontSize: 12, padding: '0 8px', minWidth: 120 }}
-                              />
-                              <button
-                                className="btn btn--primary btn--sm"
-                                style={{ height: 30 }}
-                                disabled={busy}
-                                onClick={() => submitEdit(entry)}
-                              >
-                                保存
-                              </button>
-                              <button
-                                className="btn btn--ghost btn--sm"
-                                style={{ height: 30 }}
-                                disabled={busy}
-                                onClick={cancelEdit}
-                              >
-                                取消
-                              </button>
-                            </div>
-                            {(canSaveAlias || (entry.channel_folder && trimmedEdit)) && (
-                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11, color: 'var(--text-muted)' }}>
-                                {canSaveAlias && (
-                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
-                                    <input
-                                      type="checkbox"
-                                      checked={saveAlias}
-                                      onChange={(e) => setSaveAlias(e.target.checked)}
-                                    />
-                                    记住别名（{entry.author} → {trimmedEdit}）
-                                  </label>
-                                )}
-                                {entry.channel_folder && trimmedEdit && (
-                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
-                                    <input
-                                      type="checkbox"
-                                      checked={saveChannelRule}
-                                      onChange={(e) => setSaveChannelRule(e.target.checked)}
-                                    />
-                                    设为「{entry.channel_folder}」默认作者
-                                  </label>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }} title={entry.reason}>
-                            {entry.author ? (
-                              <>
-                                <i style={{ width: 6, height: 6, display: 'inline-block', transform: 'rotate(45deg)', background: channelColor(entry.author) }} />
-                                {entry.author}
-                                <span style={confStyle(entry.confidence)}>
-                                  {entry.confidence.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}
-                                </span>
-                              </>
-                            ) : (
-                              <span className="faint mono" style={{ fontSize: 12 }}>UNCONFIRMED</span>
-                            )}
-                            {entry.status === 'planned' && (
-                              <button
-                                type="button"
-                                className="btn btn--ghost btn--sm"
-                                style={{ height: 22, padding: '0 6px', borderColor: 'transparent', color: 'var(--text-faint)' }}
-                                title="修改作者"
-                                aria-label="修改作者"
-                                disabled={busy}
-                                onClick={() => startEdit(entry)}
-                              >
-                                <Icon name="edit" size={13} />
-                              </button>
-                            )}
-                          </span>
-                        )}
-                      </td>
-                      <td>
-                        <span className="path" title={entry.target}>{renderPath(entry)}</span>
-                      </td>
-                      <td title={entry.message || entry.reason}>
-                        <OrganizeBadge
-                          status={entry.status}
-                          conflict={entry.conflict}
-                          duplicate={entry.duplicate}
-                          action={entry.action}
-                          author={entry.author}
-                        />
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            style={{ height: 28 }}
+                            disabled={busy || !b.has_manifest}
+                            title={b.has_manifest ? '将本批文件还原到整理前路径' : '旧批次缺少 manifest.json，无法自动回滚'}
+                            onClick={() => handleRollback(b.batch_id)}
+                          >
+                            <Icon name="rotate-ccw" size={13} /> 一键回滚
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--sm"
+                            style={{ height: 28, color: 'var(--danger)' }}
+                            disabled={busy}
+                            onClick={() => handleCleanupBackup({ batch_id: b.batch_id }, `确认删除备份批次 ${b.batch_id}？`)}
+                          >
+                            <Icon name="trash" size={13} />
+                          </button>
+                        </div>
                       </td>
                     </tr>
-                  )
-                })}
+                    {expandedBatch === b.batch_id && (
+                      <tr key={`${b.batch_id}-detail`}>
+                        <td colSpan={5} style={{ padding: '10px 20px', background: 'var(--bg-elevated)', height: 'auto' }}>
+                          {b.items.length === 0 ? (
+                            <span className="faint mono" style={{ fontSize: 12 }}>无清单明细</span>
+                          ) : (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                              {b.items.map((it, i) => (
+                                <div key={`${b.batch_id}-${i}`} className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                  <span style={{ color: 'var(--accent)', marginRight: 8 }}>[{it.mode.toUpperCase()}]</span>
+                                  <b style={{ color: 'var(--text)' }}>{it.filename}</b>
+                                  <span style={{ margin: '0 8px' }}>→</span>
+                                  <span>{it.target}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                ))}
               </tbody>
             </table>
           </div>
         </>
       )}
-    </>
+
+      {/* ==================== FLOATING MEDIA PREVIEW DOCK ==================== */}
+      {previewEntry && (
+        <div className="preview-dock">
+          <div className="preview-dock__head">
+            <span className="hud-kicker">MEDIA.PREVIEW</span>
+            <span className={`fname__ic ${fileKind(previewEntry.filename)}`}>{fileTag(previewEntry.filename)}</span>
+            <b style={{ fontSize: 13, maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={previewEntry.filename}>
+              {previewEntry.filename}
+            </b>
+            <span style={{ flex: 1 }} />
+            {previewEntry.status === 'planned' && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  className="field mono"
+                  list="organize-known-authors"
+                  value={quickAuthor}
+                  onChange={(e) => setQuickAuthor(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') applyAuthorUpdate(previewEntry, quickAuthor)
+                  }}
+                  placeholder="听后直接输入作者，回车保存"
+                  style={{ width: 200, height: 30, fontSize: 12 }}
+                />
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  style={{ height: 30 }}
+                  disabled={busy}
+                  onClick={() => applyAuthorUpdate(previewEntry, quickAuthor)}
+                >
+                  指定作者
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              style={{ height: 30, padding: '0 8px' }}
+              onClick={() => setPreviewEntry(null)}
+              aria-label="关闭预览"
+            >
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+          <div className="preview-dock__media">
+            {previewEntry.kind === 'audio' ? (
+              <audio key={previewEntry.id} controls autoPlay src={api.previewOrganizeUrl(previewEntry.id)} />
+            ) : (
+              <video key={previewEntry.id} controls autoPlay src={api.previewOrganizeUrl(previewEntry.id)} />
+            )}
+          </div>
+        </div>
+      )}
+    </div>
   )
 }
 

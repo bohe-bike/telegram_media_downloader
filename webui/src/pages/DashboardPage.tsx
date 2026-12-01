@@ -22,6 +22,8 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
   const [channel, setChannel] = useState('all')
   const [toggling, setToggling] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [cancellingKey, setCancellingKey] = useState('')
+  const [toast, setToast] = useState('')
   const pendingRef = useRef(false)
   const aliveRef = useRef(true)
 
@@ -73,6 +75,22 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
       if (e instanceof AuthRequiredError) onAuthRequired()
     } finally {
       setToggling(false)
+    }
+  }
+
+  async function handleCancel(item: DownloadItem) {
+    const key = `${item.chat}-${item.id}`
+    setCancellingKey(key)
+    setToast('')
+    try {
+      const res = await api.cancelDownloadTask(item.chat, item.id)
+      setToast(res.message)
+      await fetchData()
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('取消任务失败')
+    } finally {
+      if (aliveRef.current) setCancellingKey('')
     }
   }
 
@@ -142,6 +160,7 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
           ))}
         </select>
         <span className="toolbar__spacer" />
+        {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
         <button className="btn btn--sm" onClick={handleRefresh} disabled={refreshing}>
           <Icon name="refresh" size={14} /> {refreshing ? 'SYNCING…' : '刷新'}
         </button>
@@ -151,23 +170,25 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
         <table className="tbl">
           <thead>
             <tr>
-              <th style={{ width: '34%' }}>PAYLOAD // 文件</th>
-              <th style={{ width: '16%' }}>CHANNEL // 频道</th>
-              <th style={{ width: '22%' }}>PROGRESS // 进度</th>
+              <th style={{ width: '32%' }}>PAYLOAD // 文件</th>
+              <th style={{ width: '15%' }}>CHANNEL // 频道</th>
+              <th style={{ width: '21%' }}>PROGRESS // 进度</th>
               <th>SIZE</th>
               <th>RATE</th>
               <th>STATUS</th>
+              <th style={{ width: 76 }}>OP</th>
             </tr>
           </thead>
           <tbody>
             {filtered.length === 0 && (
-              <tr><td colSpan={6} className="empty">[ IDLE // 当前没有下载中的任务 ]</td></tr>
+              <tr><td colSpan={7} className="empty">[ IDLE // 当前没有下载中的任务 ]</td></tr>
             )}
             {filtered.map((item) => {
+              const key = `${item.chat}-${item.id}`
               const progress = toNumber(item.download_progress)
               const done = progress >= 100
               return (
-                <tr key={`${item.chat}-${item.id}`}>
+                <tr key={key}>
                   <td>
                     <span className="fname">
                       <span className={`fname__ic ${fileKind(item.filename)}`}>{fileTag(item.filename)}</span>
@@ -191,6 +212,18 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
                   <td className="num muted">{item.total_size}</td>
                   <td className="num" style={{ color: 'var(--accent)' }}>{item.download_speed}</td>
                   <td><DownloadBadge status={item.status} retryCount={item.retry_count} /></td>
+                  <td>
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--sm"
+                      style={{ height: 26, padding: '0 8px', color: 'var(--danger)' }}
+                      disabled={cancellingKey === key}
+                      title="取消该下载任务"
+                      onClick={() => handleCancel(item)}
+                    >
+                      <Icon name="x" size={13} /> 取消
+                    </button>
+                  </td>
                 </tr>
               )
             })}

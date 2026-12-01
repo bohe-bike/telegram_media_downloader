@@ -50,8 +50,12 @@ export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, chil
             <Icon name="folder-plus" /> 整理计划 <span className="count">[{counts.organize}]</span>
           </NavLink>
           <span className="nav__label" style={{ marginTop: 14 }}>SYS // 系统</span>
-          <NavLink to="/settings" className={({ isActive }) => (isActive ? 'is-active' : '')}>
+          <NavLink to="/logs" className={({ isActive }) => (isActive ? 'is-active' : '')}>
             <span className="nav__idx">04</span>
+            <Icon name="terminal" /> 实时日志
+          </NavLink>
+          <NavLink to="/settings" className={({ isActive }) => (isActive ? 'is-active' : '')}>
+            <span className="nav__idx">05</span>
             <Icon name="settings" /> 系统设置
           </NavLink>
         </nav>

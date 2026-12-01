@@ -141,3 +141,116 @@ export interface UpdateOrganizeEntryResult {
   entry: OrganizeEntry | null
   plan: OrganizePlan
 }
+
+export interface OrganizeRules {
+  author_aliases: Record<string, string>
+  channel_authors: Record<string, string>
+  config_author_aliases: Record<string, string>
+  config_channel_authors: Record<string, string>
+  source_markers: string[]
+}
+
+export interface OrganizeRuleMutationResult {
+  ok: boolean
+  message: string
+  rules: OrganizeRules
+}
+
+export interface BackupManifestItem {
+  filename: string
+  source: string
+  target: string
+  backup: string
+  author: string
+  mode: 'move' | 'dedupe' | string
+}
+
+export interface OrganizeBackupBatch {
+  batch_id: string
+  created_at: number
+  file_count: number
+  total_bytes: number
+  total_size: string
+  has_manifest: boolean
+  items: BackupManifestItem[]
+}
+
+export interface OrganizeBackupsResponse {
+  batches: OrganizeBackupBatch[]
+  total_bytes: number
+  total_size: string
+}
+
+export interface BackupActionResult {
+  ok: boolean
+  message: string
+  backups: OrganizeBackupsResponse
+}
+
+export interface LogEntry {
+  seq: number
+  ts: number
+  time: string
+  level: string
+  module: string
+  message: string
+}
+
+export interface LogsResponse {
+  logs: LogEntry[]
+  latest_seq: number
+}
+
+export interface TaskActionResult {
+  ok: boolean
+  message: string
+  queued?: number
+  failed?: number
+  cancelled?: boolean
+}
+
+export interface AppSettings {
+  version: string
+  can_save: boolean
+  general: {
+    save_path: string
+    max_download_task: number
+    failed_download_retry_count: number
+    failed_download_retry_interval: number
+    download_media_timeout: number
+  }
+  proxy: {
+    enabled: boolean
+    scheme: string
+    hostname: string
+    port: number
+  }
+  organize: {
+    enable: boolean
+    sync_root: string
+    download_root: string
+    audio_dir: string
+    video_dir: string
+    pending_dir: string
+    backup_dir: string
+    write_audio_tags: boolean
+    fallback_move_on_tag_error: boolean
+    conflict_policy: ConflictPolicy
+    auto_learn_aliases: boolean
+    scan_library_roots: boolean
+    scan_download_root: boolean
+    source_markers: string[]
+  }
+  cloud_drive: {
+    enable_upload_file: boolean
+    upload_adapter: string
+    remote_dir: string
+  }
+}
+
+export interface SaveSettingsResult {
+  ok: boolean
+  persisted?: boolean
+  message: string
+  settings: AppSettings
+}

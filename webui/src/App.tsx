@@ -4,6 +4,7 @@ import { AppShell } from './components/AppShell'
 import { DashboardPage } from './pages/DashboardPage'
 import { ResultsPage } from './pages/ResultsPage'
 import { OrganizePage } from './pages/OrganizePage'
+import { LogsPage } from './pages/LogsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { LoginPage } from './pages/LoginPage'
 import { api, AuthRequiredError, probeAuth } from './api/client'
@@ -150,7 +151,8 @@ function AppInner() {
         } />
         <Route path="/results" element={<ResultsPage onAuthRequired={onAuthRequired} />} />
         <Route path="/organize" element={<OrganizePage onAuthRequired={onAuthRequired} onCount={setOrganizeCount} />} />
-        <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/logs" element={<LogsPage onAuthRequired={onAuthRequired} />} />
+        <Route path="/settings" element={<SettingsPage onAuthRequired={onAuthRequired} />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </AppShell>

@@ -1,0 +1,157 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { api, AuthRequiredError } from '../api/client'
+import type { LogEntry } from '../api/types'
+import { Icon } from '../components/Icon'
+
+interface Props {
+  onAuthRequired: () => void
+}
+
+const LEVELS = ['ALL', 'INFO', 'SUCCESS', 'WARNING', 'ERROR'] as const
+
+export function LogsPage({ onAuthRequired }: Props) {
+  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [level, setLevel] = useState<string>('ALL')
+  const [query, setQuery] = useState('')
+  const [paused, setPaused] = useState(false)
+  const [autoScroll, setAutoScroll] = useState(true)
+  const [connected, setConnected] = useState(false)
+  const consoleRef = useRef<HTMLDivElement | null>(null)
+  const pausedRef = useRef(false)
+  pausedRef.current = paused
+
+  useEffect(() => {
+    let alive = true
+    let es: EventSource | null = null
+
+    async function init() {
+      try {
+        const res = await api.getLogs({ limit: 300 })
+        if (!alive) return
+        setLogs(res.logs)
+        const afterSeq = res.latest_seq || 0
+        es = new EventSource(`/stream_logs?after_seq=${afterSeq}`, { withCredentials: true })
+        es.onopen = () => { if (alive) setConnected(true) }
+        es.onerror = () => { if (alive) setConnected(false) }
+        es.onmessage = (ev) => {
+          if (!alive || pausedRef.current) return
+          try {
+            const item = JSON.parse(ev.data) as LogEntry
+            setLogs((prev) => {
+              if (prev.length > 0 && prev[prev.length - 1].seq >= item.seq) return prev
+              const next = [...prev, item]
+              return next.length > 1000 ? next.slice(next.length - 1000) : next
+            })
+          } catch { /* ignore malformed frame */ }
+        }
+      } catch (e) {
+        if (alive && e instanceof AuthRequiredError) onAuthRequired()
+      }
+    }
+
+    init()
+    return () => {
+      alive = false
+      if (es) es.close()
+    }
+  }, [onAuthRequired])
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return logs.filter((item) => {
+      if (level !== 'ALL' && item.level !== level) return false
+      if (q && !item.message.toLowerCase().includes(q) && !item.module.toLowerCase().includes(q)) {
+        return false
+      }
+      return true
+    })
+  }, [logs, level, query])
+
+  useEffect(() => {
+    if (!autoScroll || !consoleRef.current) return
+    consoleRef.current.scrollTop = consoleRef.current.scrollHeight
+  }, [filtered.length, autoScroll])
+
+  async function handleClear() {
+    try {
+      await api.clearLogs()
+      setLogs([])
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+    }
+  }
+
+  return (
+    <>
+      <div className="topbar">
+        <div className="topbar__title">
+          <span className="hud-kicker">SYS // 04 · LIVE CONSOLE</span>
+          <h1>实时日志终端</h1>
+          <p>SSE STREAMING RUNTIME LOGS · RING BUFFER 1000</p>
+        </div>
+        <div className="topbar__spacer" />
+        <span className={`badge ${connected && !paused ? 'badge--done' : 'badge--retrying'}`}>
+          <i className="dot" />
+          {paused ? 'PAUSED // 已暂停' : connected ? 'LIVE // 已连接' : 'CONNECTING…'}
+        </span>
+        <button className="btn btn--sm" onClick={() => setPaused((p) => !p)}>
+          <Icon name={paused ? 'play' : 'pause'} size={13} /> {paused ? '恢复滚动' : '暂停接收'}
+        </button>
+        <button className="btn btn--ghost btn--sm" onClick={handleClear}>
+          <Icon name="trash" size={13} /> 清屏
+        </button>
+      </div>
+
+      <div className="toolbar">
+        <div className="subnav" style={{ marginBottom: 0 }}>
+          {LEVELS.map((lv) => (
+            <button
+              key={lv}
+              type="button"
+              className={`subnav__btn ${level === lv ? 'is-active' : ''}`}
+              style={{ height: 30, padding: '0 10px' }}
+              onClick={() => setLevel(lv)}
+            >
+              {lv}
+            </button>
+          ))}
+        </div>
+        <input
+          className="field mono"
+          style={{ width: 240, height: 34, fontSize: 12 }}
+          placeholder="搜索日志关键字或模块..."
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <label className="check-line" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+          <input
+            type="checkbox"
+            className="rowcheck"
+            checked={autoScroll}
+            onChange={(e) => setAutoScroll(e.target.checked)}
+          />
+          自动滚动到底部
+        </label>
+        <span className="toolbar__spacer" />
+        <span className="mono muted" style={{ fontSize: 11 }}>{filtered.length} LINES</span>
+      </div>
+
+      <div className="log-console" ref={consoleRef}>
+        {filtered.length === 0 ? (
+          <div className="empty">[ NO LOGS // 等待后端输出日志… ]</div>
+        ) : (
+          filtered.map((item) => (
+            <div key={item.seq} className="log-line">
+              <span className="faint">{item.time}</span>
+              <span className={`log-lvl log-lvl--${item.level}`}>{item.level}</span>
+              <span className="muted log-mod" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.module}>
+                {item.module || 'system'}
+              </span>
+              <span>{item.message}</span>
+            </div>
+          ))
+        )}
+      </div>
+    </>
+  )
+}

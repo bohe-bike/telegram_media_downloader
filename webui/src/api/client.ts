@@ -1,14 +1,22 @@
 /** 与 Flask 后端通信的 API 客户端（相对路径，开发时由 Vite 代理） */
 import type {
+  AppSettings,
   AuthStatus,
+  BackupActionResult,
   DownloadItem,
   DownloadStatus,
   DownloadSummary,
   ExecuteResult,
   ExecuteStatusResponse,
+  LogsResponse,
+  OrganizeBackupsResponse,
   OrganizePlan,
+  OrganizeRuleMutationResult,
+  OrganizeRules,
+  SaveSettingsResult,
   StartExecutePayload,
   StartExecuteResult,
+  TaskActionResult,
   UpdateOrganizeEntryPayload,
   UpdateOrganizeEntryResult,
 } from './types'
@@ -97,6 +105,72 @@ export const api = {
   },
   updateOrganizeEntry(payload: UpdateOrganizeEntryPayload): Promise<UpdateOrganizeEntryResult> {
     return request<UpdateOrganizeEntryResult>('/update_organize_entry', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+  previewOrganizeUrl(entryId: string): string {
+    return `/preview_organize_entry/${encodeURIComponent(entryId)}`
+  },
+  getOrganizeRules(): Promise<OrganizeRules> {
+    return request<OrganizeRules>('/get_organize_rules')
+  },
+  saveOrganizeRule(rule_type: 'author_alias' | 'channel_author', key: string, value: string): Promise<OrganizeRuleMutationResult> {
+    return request<OrganizeRuleMutationResult>('/save_organize_rule', {
+      method: 'POST',
+      body: JSON.stringify({ rule_type, key, value }),
+    })
+  },
+  deleteOrganizeRule(rule_type: 'author_alias' | 'channel_author', key: string): Promise<OrganizeRuleMutationResult> {
+    return request<OrganizeRuleMutationResult>('/delete_organize_rule', {
+      method: 'POST',
+      body: JSON.stringify({ rule_type, key }),
+    })
+  },
+  getOrganizeBackups(): Promise<OrganizeBackupsResponse> {
+    return request<OrganizeBackupsResponse>('/get_organize_backups')
+  },
+  rollbackOrganizeBackup(batch_id: string): Promise<BackupActionResult> {
+    return request<BackupActionResult>('/rollback_organize_backup', {
+      method: 'POST',
+      body: JSON.stringify({ batch_id }),
+    })
+  },
+  cleanupOrganizeBackups(payload: { batch_id?: string; older_than_days?: number }): Promise<BackupActionResult> {
+    return request<BackupActionResult>('/cleanup_organize_backups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+  getLogs(params?: { limit?: number; level?: string; q?: string; after_seq?: number }): Promise<LogsResponse> {
+    const qs = new URLSearchParams()
+    if (params?.limit) qs.set('limit', String(params.limit))
+    if (params?.level) qs.set('level', params.level)
+    if (params?.q) qs.set('q', params.q)
+    if (params?.after_seq) qs.set('after_seq', String(params.after_seq))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<LogsResponse>(`/get_logs${suffix}`)
+  },
+  clearLogs(): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>('/clear_logs', { method: 'POST' })
+  },
+  cancelDownloadTask(chat: string, id: string): Promise<TaskActionResult> {
+    return request<TaskActionResult>('/cancel_download_task', {
+      method: 'POST',
+      body: JSON.stringify({ chat, id }),
+    })
+  },
+  retryDownloadTasks(items: Array<{ chat: string; id: string }>): Promise<TaskActionResult> {
+    return request<TaskActionResult>('/retry_download_task', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    })
+  },
+  getSettings(): Promise<AppSettings> {
+    return request<AppSettings>('/get_settings')
+  },
+  saveSettings(payload: Partial<AppSettings>): Promise<SaveSettingsResult> {
+    return request<SaveSettingsResult>('/save_settings', {
       method: 'POST',
       body: JSON.stringify(payload),
     })
