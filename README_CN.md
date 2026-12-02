@@ -42,9 +42,9 @@
 | `01` | **进行中（Dashboard）** | 实时下载速率与进度监控、全局暂停/继续、单任务取消、按频道筛选；支持 **Web 端直接新建下载任务**（粘贴 Telegram 消息链接、频道区间扫描，或直连 **MeTube / YouTube** 推送外部链接）；内置基于 SQLite 的 **累计下载量 / 去重节省空间 / 近 7 天趋势图 / Top 频道统计** |
 | `02` | **任务结果（Results）** | 4 个子视图：本次会话结果（支持单个/批量一键重试）、SQLite 持久下载历史（按状态/频道/关键词分页检索）、SQLite 整理流水审计、全局去重指纹库（检索或删除指纹以允许重新下载） |
 | `03` | **整理计划（Organize）** | 3 个子视图：**计划审阅与执行**（列表/缩略图审核墙双视图、基于 `ffmpeg` 抽帧与封面预览、多选批量指定作者、内置 **音视频 Range 流式试听预览 Dock**、冲突策略与后台异步进度条）、**规则库管理**（作者别名、频道默认作者与正则命名模板 `pattern_rules` 增删改）、**备份管理**（查看批次与磁盘占用、一键回滚、按批次或保留天数清理） |
-| `04` | **频道订阅（Channels）** | 可视化管理 `config.yaml` 中的频道订阅列表（添加、编辑、删除频道 ID / `@用户名` / `t.me` 链接 / `me`、游标 `last_read_message_id`、过滤表达式、转发目标），支持单频道**一键立即增量扫描** |
+| `04` | **频道订阅（Channels）** | 可视化管理 `config.yaml` 中的频道订阅列表（添加、编辑、删除频道 ID / `@用户名` / `t.me` 链接 / `me`、游标 `last_read_message_id`、过滤表达式、转发目标、自动追更开关），支持单频道**立即扫描**与**一键同步全部** |
 | `05` | **实时日志（Logs）** | 基于 SSE（`/stream_logs`）的实时日志终端，1000 条环形缓冲，支持断线自动游标续传、按级别（`ALL` / `INFO` / `SUCCESS` / `WARNING` / `ERROR`）与关键词过滤、暂停滚动与清屏 |
-| `06` | **系统设置（Settings）** | 在线可视化修改并持久化到 `config.yaml`：下载并发/超时/重试、全局去重开关、代理与云盘状态概览、整理/额外扫描目录与 CD2 远程挂载参数（含实时挂载健康状态）、定时自动整理与备份清理（含立即触发）、**MeTube 联动**（含连通性测试）、多渠道通知（含一键测试）、媒体服务器刷新（含一键测试） |
+| `06` | **系统设置（Settings）** | 在线可视化修改并持久化到 `config.yaml`：下载并发/超时/重试、全局去重、**频道定时自动追更**、**本地磁盘水位保护**、**压缩包自动解压（密码本 + 一键扫描解压）**、整理/额外扫描目录与 CD2 远程挂载参数、定时自动整理与备份清理、**MeTube 联动**、多渠道通知与媒体服务器刷新 |
 
 ### 2. 高并发下载、过滤与容错
 
@@ -99,7 +99,13 @@
 - **YouTube / MeTube（yt-dlp）联动**：配置自建 MeTube 地址后，可在 Web 控制台「新建下载任务」直接推送 YouTube / 外部视频与音频链接（自定义清晰度、格式与子目录）；配合 `organize.extra_scan_dirs` 与 `.info.json` 伴随解析，下载完成后自动纳入同一套整理入库流程。
 - **内网免代理优化**：访问局域网私有 IP、`localhost`、`.local` 或 Docker 内部服务名（如 `http://emby:8096`、`http://metube:8081`）时自动绕过容器级 `http_proxy` / `https_proxy`。
 
-### 7. 多渠道通知与告警推送
+### 7. 无人值守自动化：定时追更、磁盘水位保护与压缩包自动解压
+
+- **频道定时自动追更（`auto_sync_enable`）**：支持按周期（5–1440 分钟）自动对已订阅频道执行增量扫描（支持按单频道开关 `auto_sync`），衔接高置信自动整理与媒体服务器刷新，实现 7×24 全自动入库。
+- **本地磁盘水位保护（`disk_guard`）**：定时监测 `save_path` 所在磁盘剩余空间；低于暂停阈值（`min_free_gb`）时自动暂停下载队列并推送 `disk_low` 告警，清理或整理腾出空间至恢复阈值（`resume_free_gb`）后自动恢复下载（绝不覆盖人工暂停）。
+- **压缩包自动解压（`archive`）**：支持 `zip` / `tar` / `tar.gz` / `tgz` 以及 `7z` / `rar` / 加密压缩包（Docker 镜像内置 `7zip`）；支持多行密码本依次尝试、ZipSlip 路径穿越拦截与分卷识别，解压出的音视频保留原频道与正文上下文自动入队整理计划，可选成功产出媒体后清理原压缩包。
+
+### 8. 多渠道通知与告警推送
 
 内置轻量通知分发器，支持以下渠道同时配置与一键测试：
 
@@ -108,7 +114,7 @@
 - **飞书（Feishu / Lark）机器人 Webhook**
 - **Telegram Bot 独立通知推送**
 
-支持按事件粒度开关：`on_download_complete`、`on_download_failed`、`on_organize_complete`、`on_mount_blocked`（告警类通知内置 10 分钟冷却防刷屏）。
+支持按事件粒度开关：`on_download_complete`、`on_download_failed`、`on_organize_complete`、`on_mount_blocked`、`on_disk_low`（告警类通知内置 10 分钟冷却防刷屏）。
 
 ---
 
@@ -116,7 +122,7 @@
 
 ### 方式一：Docker Compose 部署（推荐）
 
-项目提供三阶段多架构友好的 [Dockerfile](./Dockerfile)（Node 22 自动构建 React 前端 + Python 3.11 Alpine 运行时 + 内置 `rclone` 与 `ffmpeg`）以及针对 NAS / CD2 优化的 [docker-compose.yaml](./docker-compose.yaml)。
+项目提供三阶段多架构友好的 [Dockerfile](./Dockerfile)（Node 22 自动构建 React 前端 + Python 3.11 Alpine 运行时 + 内置 `rclone`、`ffmpeg` 与 `7zip`）以及针对 NAS / CD2 优化的 [docker-compose.yaml](./docker-compose.yaml)。
 
 1. **克隆仓库并准备配置文件**
 
@@ -238,6 +244,8 @@ run_until_all_task_finish_timeout: 0      # Bot 模式等待超时（秒），0 
 failed_download_retry_count: 2            # 单次运行内失败后额外重试次数
 failed_download_retry_interval: 30        # 重试等待间隔（秒）
 enable_global_dedup: true                 # 跨频道全局去重（基于 SQLite file_unique_id）
+auto_sync_enable: false                   # 开启订阅频道定时自动追更
+auto_sync_interval_minutes: 60            # 自动追更周期（5 ~ 1440 分钟）
 
 # === Web 控制台 ===
 web_host: 0.0.0.0
@@ -316,6 +324,23 @@ metube:
   default_format: any                     # any / mp4 / mp3 / m4a / opus / wav / flac
   default_folder: ""                      # 可选：MeTube 相对子目录
 
+# === 本地磁盘水位保护 ===
+disk_guard:
+  enable: false
+  min_free_gb: 5.0                        # 低于该剩余空间自动暂停下载并告警
+  resume_free_gb: 8.0                     # 空间恢复至该阈值后自动继续下载
+  check_interval_seconds: 60
+  auto_pause: true
+  auto_resume: true
+
+# === 压缩包自动解压（ZIP / TAR / 7z / RAR） ===
+archive:
+  enable: false
+  passwords: []                           # 常用解压密码本（依次尝试）
+  enqueue_to_organizer: true              # 解压产物保留频道/正文上下文自动入整理队列
+  delete_after_extract: false             # 解压产出音视频后是否删除原压缩包
+  max_extract_size_mb: 10240
+
 # === 多渠道通知与告警推送 ===
 notify:
   enable: false
@@ -328,6 +353,7 @@ notify:
   on_download_failed: false
   on_organize_complete: true
   on_mount_blocked: true
+  on_disk_low: true
 
 # === 云盘直传（可选：rclone / aligo） ===
 # upload_drive:
@@ -404,8 +430,10 @@ telegram_media_downloader/
 ├── media_downloader.py          # 主程序入口（下载队列、去重、重试、Bot 与 Web 集成）
 ├── module/
 │   ├── app.py                   # 配置模型与持久化
+│   ├── archive.py               # ZIP / TAR / 7z / RAR 安全解压与整理衔接
 │   ├── bot.py                   # Telegram Bot 命令与转发处理
 │   ├── cloud_drive.py           # rclone / aligo 云盘上传适配器
+│   ├── disk_guard.py            # 本地磁盘水位监控与滞回自动暂停/恢复
 │   ├── download_stat.py         # 实时下载速率、状态与取消控制
 │   ├── filter.py                # PLY 表达式过滤引擎
 │   ├── history_store.py         # SQLite 历史记录、统计分析与全局去重指纹库

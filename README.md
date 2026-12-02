@@ -42,9 +42,9 @@ Served by the built-in Flask backend at `http://<host>:5000` (automatically redi
 | `01` | **Active Dashboard** | Live download speed & per-task progress, global pause/resume, single-task cancellation, channel filtering, **Web-side New Download Task dialog** (Telegram message links, channel range scan, or **MeTube / YouTube** URL dispatch), and **SQLite-backed analytics** (lifetime totals, dedup savings, 7-day trend chart, Top channels) |
 | `02` | **Results & Archive** | 4 views: current-session completed items (with single/batch retry), SQLite persistent download history (filter by status, channel, keyword with pagination), SQLite organize audit log, and global deduplication fingerprint manager (search & remove fingerprints to allow re-download) |
 | `03` | **Organize Plan** | 3 views: **Plan Review & Execution** (table & **video/cover thumbnail review wall** via `ffmpeg`, multi-select bulk author assignment, built-in **HTTP Range audio/video preview dock**, conflict policy selector, async background execution progress bar), **Rules Manager** (`author_aliases`, `channel_authors`, and regex `pattern_rules`), and **Backups Manager** (batch inspection, disk usage, one-click rollback, manual/age-based cleanup) |
-| `04` | **Channel Subscriptions** | Visual CRUD for `config.yaml` channel entries (`chat_id` / `@username` / `t.me` link / `me`, `last_read_message_id` cursor, `download_filter`, `upload_telegram_chat_id`) plus **one-click immediate incremental sync** per channel |
+| `04` | **Channel Subscriptions** | Visual CRUD for `config.yaml` channel entries (`chat_id` / `@username` / `t.me` link / `me`, `last_read_message_id` cursor, `download_filter`, `upload_telegram_chat_id`, per-channel `auto_sync`), plus **immediate single-channel scan** and **Sync All** |
 | `05` | **Live Logs Terminal** | Real-time Server-Sent Events (`/stream_logs`) console backed by a 1000-entry ring buffer with cursor-aware auto-reconnect, level filters (`ALL` / `INFO` / `SUCCESS` / `WARNING` / `ERROR`), keyword search, pause/resume, and clear |
-| `06` | **System Settings** | Online editor that persists directly to `config.yaml`: download concurrency/timeout/retry, global dedup toggle, proxy & cloud-drive status, organizer / extra scan dirs & CD2 remote-mount settings (with live mount health status), scheduled auto-organize & backup cleanup (with "Run Now"), **MeTube bridge** (with connection test), multi-channel notifications (with test button), and media server refresh (with test button) |
+| `06` | **System Settings** | Online editor that persists directly to `config.yaml`: download concurrency/timeout/retry, global dedup, **scheduled channel auto-sync**, **local disk watermark guard**, **archive auto-extraction (password book + scan now)**, organizer / extra scan dirs & CD2 remote-mount settings, scheduled auto-organize & backup cleanup, **MeTube bridge**, multi-channel notifications, and media server refresh |
 
 ### 2. High-Concurrency Downloading, Filtering & Resilience
 
@@ -99,7 +99,13 @@ Built for NAS setups mounting cloud storage via CloudDrive2 / FUSE / SMB:
 - **YouTube / MeTube (`yt-dlp`) Bridge**: Dispatch YouTube and external video/audio URLs straight to a self-hosted MeTube instance from the Web Console's New Task dialog (with quality, format, and folder options). Pair with `organize.extra_scan_dirs` and `.info.json` metadata parsing to unify external downloads into the same organizer pipeline.
 - **LAN Proxy Bypass**: Requests to loopback, private LAN IPs, `.local` hosts, and single-label Docker service hostnames (e.g., `http://emby:8096`, `http://metube:8081`) automatically bypass container-level `http_proxy` / `https_proxy`.
 
-### 7. Multi-Channel Notifications & Alerts
+### 7. Unattended Automation: Auto-Sync, Disk Guard & Archive Extraction
+
+- **Scheduled Channel Auto-Sync (`auto_sync_enable`)**: Periodically performs incremental scans across subscribed channels every 5–1440 minutes (with per-channel `auto_sync` opt-in/out), chaining cleanly with high-confidence auto-organizing and media server refreshes for 24/7 hands-off archiving.
+- **Local Disk Watermark Guard (`disk_guard`)**: Monitors free space on the download disk with hysteresis thresholds — automatically pauses downloads and sends a `disk_low` alert when below `min_free_gb`, and auto-resumes once space recovers to `resume_free_gb` (never overriding a manual pause).
+- **Archive Auto-Extraction (`archive`)**: Extracts `zip`, `tar`, `tar.gz`, `tgz`, plus `7z`, `rar`, and AES-encrypted archives (via bundled `7zip` in Docker); includes ZipSlip path-traversal protection, multi-part archive handling, a configurable password book, automatic organizer handoff preserving channel & caption metadata, and optional post-extract archive deletion.
+
+### 8. Multi-Channel Notifications & Alerts
 
 Supports simultaneous delivery and one-click testing across:
 
@@ -108,7 +114,7 @@ Supports simultaneous delivery and one-click testing across:
 - **Feishu (Lark) Bot Webhook**
 - **Telegram Bot Push**
 
-Configurable per event: `on_download_complete`, `on_download_failed`, `on_organize_complete`, and `on_mount_blocked` (with a 10-minute alert cooldown).
+Configurable per event: `on_download_complete`, `on_download_failed`, `on_organize_complete`, `on_mount_blocked`, and `on_disk_low` (with a 10-minute alert cooldown).
 
 ---
 
@@ -116,7 +122,7 @@ Configurable per event: `on_download_complete`, `on_download_failed`, `on_organi
 
 ### Option 1: Docker Compose (Recommended)
 
-The repository includes a 3-stage [Dockerfile](./Dockerfile) (Node 22 for React Web UI build + Python 3.11 Alpine runtime + bundled `rclone` & `ffmpeg`) and a NAS/CD2-ready [docker-compose.yaml](./docker-compose.yaml).
+The repository includes a 3-stage [Dockerfile](./Dockerfile) (Node 22 for React Web UI build + Python 3.11 Alpine runtime + bundled `rclone`, `ffmpeg`, and `7zip`) and a NAS/CD2-ready [docker-compose.yaml](./docker-compose.yaml).
 
 1. **Clone the repository and prepare persistence directories**
 
@@ -235,6 +241,8 @@ run_until_all_task_finish_timeout: 0      # Bot mode idle timeout (seconds); 0 k
 failed_download_retry_count: 2            # Extra same-run retries after failure
 failed_download_retry_interval: 30        # Seconds before requeuing a failed task
 enable_global_dedup: true                 # Cross-channel SQLite file_unique_id dedup
+auto_sync_enable: false                   # Enable periodic incremental channel auto-sync
+auto_sync_interval_minutes: 60            # Auto-sync interval (5 ~ 1440 minutes)
 
 # === Web Console ===
 web_host: 0.0.0.0
@@ -313,6 +321,23 @@ metube:
   default_format: any                     # any / mp4 / mp3 / m4a / opus / wav / flac
   default_folder: ""                      # Optional relative folder inside MeTube
 
+# === Local Disk Watermark Guard ===
+disk_guard:
+  enable: false
+  min_free_gb: 5.0                        # Auto-pause & alert below this free space
+  resume_free_gb: 8.0                     # Auto-resume once free space recovers
+  check_interval_seconds: 60
+  auto_pause: true
+  auto_resume: true
+
+# === Archive Auto-Extraction (ZIP / TAR / 7z / RAR) ===
+archive:
+  enable: false
+  passwords: []                           # Password list tried in order
+  enqueue_to_organizer: true              # Hand off extracted media with channel/caption metadata
+  delete_after_extract: false             # Remove source archive after media is extracted
+  max_extract_size_mb: 10240
+
 # === Multi-Channel Notifications ===
 notify:
   enable: false
@@ -325,6 +350,7 @@ notify:
   on_download_failed: false
   on_organize_complete: true
   on_mount_blocked: true
+  on_disk_low: true
 
 # === Cloud Drive Upload (Optional: rclone / aligo) ===
 # upload_drive:
@@ -397,8 +423,10 @@ telegram_media_downloader/
 ├── media_downloader.py          # Main entry point (download queue, dedup, retries, Bot & Web init)
 ├── module/
 │   ├── app.py                   # Config model & YAML persistence
+│   ├── archive.py               # Safe ZIP / TAR / 7z / RAR extraction & organizer handoff
 │   ├── bot.py                   # Telegram Bot command & forward handlers
 │   ├── cloud_drive.py           # rclone / aligo upload adapters
+│   ├── disk_guard.py            # Local disk watermark watchdog with hysteresis pause/resume
 │   ├── download_stat.py         # Real-time speed, progress & cancellation state
 │   ├── filter.py                # PLY expression filter parser
 │   ├── history_store.py         # SQLite history, analytics & global dedup fingerprints
