@@ -11,6 +11,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [markersText, setMarkersText] = useState('')
   const [extraDirsText, setExtraDirsText] = useState('')
+  const [archivePasswordsText, setArchivePasswordsText] = useState('')
   const [tgBotTokenInput, setTgBotTokenInput] = useState('')
   const [embyKeyInput, setEmbyKeyInput] = useState('')
   const [jellyfinKeyInput, setJellyfinKeyInput] = useState('')
@@ -20,6 +21,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
   const [testingMedia, setTestingMedia] = useState(false)
   const [testingMeTube, setTestingMeTube] = useState(false)
   const [runningAuto, setRunningAuto] = useState(false)
+  const [extractingArchives, setExtractingArchives] = useState(false)
   const [toast, setToast] = useState('')
 
   useEffect(() => {
@@ -28,6 +30,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
         setSettings(data)
         setMarkersText((data.organize.source_markers || []).join('\n'))
         setExtraDirsText((data.organize.extra_scan_dirs || []).join('\n'))
+        setArchivePasswordsText((data.archive?.passwords || []).join('\n'))
       })
       .catch((e) => {
         if (e instanceof AuthRequiredError) onAuthRequired()
@@ -52,6 +55,28 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
   function patchMeTube<K extends keyof AppSettings['metube']>(key: K, val: AppSettings['metube'][K]) {
     setSettings((prev) => (prev ? { ...prev, metube: { ...prev.metube, [key]: val } } : prev))
+  }
+
+  function patchDiskGuard<K extends keyof AppSettings['disk_guard']>(key: K, val: AppSettings['disk_guard'][K]) {
+    setSettings((prev) => (prev ? { ...prev, disk_guard: { ...prev.disk_guard, [key]: val } } : prev))
+  }
+
+  function patchArchive<K extends keyof AppSettings['archive']>(key: K, val: AppSettings['archive'][K]) {
+    setSettings((prev) => (prev ? { ...prev, archive: { ...prev.archive, [key]: val } } : prev))
+  }
+
+  async function handleExtractArchivesNow() {
+    setExtractingArchives(true)
+    setToast('')
+    try {
+      const res = await api.extractArchivesNow()
+      setToast(res.message)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('扫描解压压缩包失败')
+    } finally {
+      setExtractingArchives(false)
+    }
   }
 
   async function handleTestMeTube() {
@@ -147,6 +172,10 @@ export function SettingsPage({ onAuthRequired }: Props) {
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean)
+      const archivePasswords = archivePasswordsText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
       const res = await api.saveSettings({
         general: settings.general,
         organize: { ...settings.organize, source_markers: markers, extra_scan_dirs: extraDirs },
@@ -161,10 +190,13 @@ export function SettingsPage({ onAuthRequired }: Props) {
           ...(navidromePassInput.trim() ? { navidrome_password: navidromePassInput.trim() } : {}),
         },
         metube: settings.metube,
+        disk_guard: settings.disk_guard,
+        archive: { ...settings.archive, passwords: archivePasswords },
       })
       setSettings(res.settings)
       setMarkersText((res.settings.organize.source_markers || []).join('\n'))
       setExtraDirsText((res.settings.organize.extra_scan_dirs || []).join('\n'))
+      setArchivePasswordsText((res.settings.archive?.passwords || []).join('\n'))
       setTgBotTokenInput('')
       setEmbyKeyInput('')
       setJellyfinKeyInput('')
@@ -525,7 +557,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                 </div>
               </div>
 
-              <div style={{ paddingTop: 6 }}>
+              <div style={{ paddingTop: 6, display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <label className="check-line">
                   <input
                     type="checkbox"
@@ -534,6 +566,138 @@ export function SettingsPage({ onAuthRequired }: Props) {
                     onChange={(e) => patchGen('enable_global_dedup', e.target.checked)}
                   />
                   全局跨频道去重（下载前按 Telegram file_unique_id 拦截重复转发）
+                </label>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', paddingTop: 4, borderTop: '1px solid var(--line-soft)' }}>
+                  <label className="check-line">
+                    <input
+                      type="checkbox"
+                      className="rowcheck"
+                      checked={Boolean(settings.general.auto_sync_enable)}
+                      onChange={(e) => patchGen('auto_sync_enable', e.target.checked)}
+                    />
+                    启用频道定时自动追更（7×24 无人值守增量扫描）
+                  </label>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <span className="mono muted" style={{ fontSize: 11 }}>周期(分钟)</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={1440}
+                      className="field mono"
+                      style={{ width: 84, height: 30, padding: '0 8px' }}
+                      value={settings.general.auto_sync_interval_minutes}
+                      onChange={(e) => patchGen('auto_sync_interval_minutes', Math.max(5, Number(e.target.value) || 60))}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 本地磁盘水位保护 */}
+            <div className="card" style={{ padding: '20px 22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>DISK.GUARD // 磁盘水位保护</h3>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                  {settings.disk_guard.status?.ok && (
+                    <span className={`badge ${settings.disk_guard.status.low ? 'badge--failed' : 'badge--done'}`}>
+                      <i className="dot" /> 剩余 {settings.disk_guard.status.free_gb.toFixed(1)} GB / {settings.disk_guard.status.total_gb.toFixed(1)} GB
+                    </span>
+                  )}
+                  <label className="check-line" style={{ fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      className="rowcheck"
+                      checked={settings.disk_guard.enable}
+                      onChange={(e) => patchDiskGuard('enable', e.target.checked)}
+                    />
+                    启用保护
+                  </label>
+                </div>
+              </div>
+              <div className="form-two">
+                <div className="form-row">
+                  <label>MIN_FREE_GB // 低空间暂停阈值（GB）</label>
+                  <input
+                    type="number"
+                    min={0.5}
+                    max={500}
+                    step={0.5}
+                    className="field mono"
+                    value={settings.disk_guard.min_free_gb}
+                    onChange={(e) => patchDiskGuard('min_free_gb', Math.max(0.5, Number(e.target.value) || 5))}
+                  />
+                </div>
+                <div className="form-row">
+                  <label>RESUME_FREE_GB // 空间恢复阈值（GB）</label>
+                  <input
+                    type="number"
+                    min={0.5}
+                    max={1000}
+                    step={0.5}
+                    className="field mono"
+                    value={settings.disk_guard.resume_free_gb}
+                    onChange={(e) => patchDiskGuard('resume_free_gb', Math.max(settings.disk_guard.min_free_gb, Number(e.target.value) || 8))}
+                  />
+                </div>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input type="checkbox" className="rowcheck" checked={settings.disk_guard.auto_pause} onChange={(e) => patchDiskGuard('auto_pause', e.target.checked)} />
+                  低于阈值自动暂停下载队列并推送告警
+                </label>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input type="checkbox" className="rowcheck" checked={settings.disk_guard.auto_resume} onChange={(e) => patchDiskGuard('auto_resume', e.target.checked)} />
+                  空间释放至恢复阈值后自动继续下载
+                </label>
+              </div>
+            </div>
+
+            {/* 压缩包自动解压并衔接整理 */}
+            <div className="card" style={{ padding: '20px 22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>ARCHIVE.EXTRACT // 压缩包自动解压</h3>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                  <span className={`badge ${settings.archive.seven_z_available ? 'badge--done' : 'badge--retrying'}`}>
+                    <i className="dot" /> {settings.archive.seven_z_available ? '7Z READY' : 'ZIP/TAR ONLY'}
+                  </span>
+                  <label className="check-line" style={{ fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      className="rowcheck"
+                      checked={settings.archive.enable}
+                      onChange={(e) => patchArchive('enable', e.target.checked)}
+                    />
+                    启用自动解压
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={extractingArchives}
+                    onClick={handleExtractArchivesNow}
+                  >
+                    <Icon name="folder-plus" size={13} /> {extractingArchives ? '解压中…' : '立即扫描解压'}
+                  </button>
+                </div>
+              </div>
+              <div className="form-row">
+                <label>PASSWORD_BOOK // 常用解压密码本（每行一个，按顺序自动尝试）</label>
+                <textarea
+                  rows={2}
+                  className="field mono"
+                  value={archivePasswordsText}
+                  onChange={(e) => setArchivePasswordsText(e.target.value)}
+                  placeholder="留空仅尝试无密码解压；每行填一个常见密码"
+                />
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input type="checkbox" className="rowcheck" checked={settings.archive.enqueue_to_organizer} onChange={(e) => patchArchive('enqueue_to_organizer', e.target.checked)} />
+                  解压出的音视频自动入队整理计划（保留原频道与正文）
+                </label>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input type="checkbox" className="rowcheck" checked={settings.archive.delete_after_extract} onChange={(e) => patchArchive('delete_after_extract', e.target.checked)} />
+                  解压成功并产出媒体后删除原压缩包
                 </label>
               </div>
             </div>
@@ -655,6 +819,14 @@ export function SettingsPage({ onAuthRequired }: Props) {
                 <label className="check-line" style={{ fontSize: 12 }}>
                   <input type="checkbox" className="rowcheck" checked={settings.notify.on_download_complete} onChange={(e) => patchNotify('on_download_complete', e.target.checked)} />
                   下载任务通知
+                </label>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input type="checkbox" className="rowcheck" checked={settings.notify.on_download_failed} onChange={(e) => patchNotify('on_download_failed', e.target.checked)} />
+                  下载失败告警
+                </label>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input type="checkbox" className="rowcheck" checked={settings.notify.on_disk_low} onChange={(e) => patchNotify('on_disk_low', e.target.checked)} />
+                  磁盘空间不足告警
                 </label>
               </div>
             </div>

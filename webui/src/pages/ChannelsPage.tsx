@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
-import type { ChannelSubscription } from '../api/types'
+import type { AutoSyncStatus, ChannelSubscription } from '../api/types'
 import { Icon } from '../components/Icon'
 
 interface Props {
@@ -15,6 +15,7 @@ interface EditorState {
   lastReadId: string
   downloadFilter: string
   uploadChatId: string
+  autoSync: boolean
 }
 
 const EMPTY_EDITOR: EditorState = {
@@ -24,11 +25,14 @@ const EMPTY_EDITOR: EditorState = {
   lastReadId: '0',
   downloadFilter: '',
   uploadChatId: '',
+  autoSync: true,
 }
 
 export function ChannelsPage({ onAuthRequired, onCount }: Props) {
   const [channels, setChannels] = useState<ChannelSubscription[]>([])
   const [canSync, setCanSync] = useState(false)
+  const [canSyncAll, setCanSyncAll] = useState(false)
+  const [autoSyncStatus, setAutoSyncStatus] = useState<AutoSyncStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [busyKey, setBusyKey] = useState('')
   const [toast, setToast] = useState('')
@@ -39,6 +43,8 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
       const data = await api.getChannels()
       setChannels(data.channels)
       setCanSync(data.can_sync)
+      setCanSyncAll(Boolean(data.can_sync_all))
+      setAutoSyncStatus(data.auto_sync_status || null)
       onCount?.(data.total)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -65,6 +71,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
       lastReadId: String(ch.last_read_message_id),
       downloadFilter: ch.download_filter || '',
       uploadChatId: ch.upload_telegram_chat_id || '',
+      autoSync: ch.auto_sync !== false,
     })
     setToast('')
   }
@@ -84,16 +91,33 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
         last_read_message_id: Math.max(0, Number(editor.lastReadId) || 0),
         download_filter: editor.downloadFilter.trim(),
         upload_telegram_chat_id: editor.uploadChatId.trim(),
+        auto_sync: editor.autoSync,
       })
       setToast(res.message)
       if (res.ok) {
         setChannels(res.channels)
+        if (res.auto_sync_status) setAutoSyncStatus(res.auto_sync_status)
         onCount?.(res.total)
         setEditor(EMPTY_EDITOR)
       }
     } catch (err) {
       if (err instanceof AuthRequiredError) onAuthRequired()
       else setToast('保存频道订阅失败')
+    } finally {
+      setBusyKey('')
+    }
+  }
+
+  async function handleSyncAll() {
+    setBusyKey('__sync_all__')
+    setToast('')
+    try {
+      const res = await api.syncAllChannels()
+      setToast(res.message)
+      if (res.auto_sync_status) setAutoSyncStatus(res.auto_sync_status)
+    } catch (err) {
+      if (err instanceof AuthRequiredError) onAuthRequired()
+      else setToast('一键同步全部频道失败')
     } finally {
       setBusyKey('')
     }
@@ -152,6 +176,14 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
         <button className="btn btn--sm" onClick={load} disabled={loading}>
           <Icon name="refresh" size={14} /> 刷新
         </button>
+        <button
+          className="btn btn--sm"
+          onClick={handleSyncAll}
+          disabled={busyKey === '__sync_all__' || channels.length === 0 || !canSyncAll}
+          title={canSyncAll ? '立即扫描全部启用自动追更的频道' : '启动主程序后可用'}
+        >
+          <Icon name="play" size={13} /> {busyKey === '__sync_all__' ? '同步中…' : '一键同步全部'}
+        </button>
         <button className="btn btn--primary" onClick={openCreate}>
           <Icon name="plus" size={15} /> 添加频道订阅
         </button>
@@ -168,16 +200,25 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
         </div>
         <div className="card stat">
           <div className="stat__head">
-            <span className="stat__k">CH.02 // FILTERED</span>
-            <span className="stat__tag">含过滤规则</span>
+            <span className="stat__k">CH.02 // AUTO.SYNC</span>
+            <span className="stat__tag">定时自动追更</span>
           </div>
-          <div className="stat__v">{withFilter} <span>个</span></div>
-          <div className="stat__sub">EXPRESSION RULES ACTIVE</div>
+          <div className="stat__v">
+            {autoSyncStatus?.enabled ? `${autoSyncStatus.interval_minutes}` : 'OFF'}
+            <span>{autoSyncStatus?.enabled ? ' 分钟' : ''}</span>
+          </div>
+          <div className="stat__sub">
+            {autoSyncStatus?.last_message
+              ? autoSyncStatus.last_message
+              : autoSyncStatus?.enabled
+                ? 'SCHEDULER // ARMED · 系统设置可调周期'
+                : 'DISABLED // 可在系统设置开启定时追更'}
+          </div>
         </div>
         <div className="card stat">
           <div className="stat__head">
             <span className="stat__k">CH.03 // RETRY.QUEUE</span>
-            <span className="stat__tag">待重试消息</span>
+            <span className="stat__tag">过滤 {withFilter} · 待重试</span>
           </div>
           <div className="stat__v">{totalRetry} <span>条</span></div>
           <div className="stat__sub">
@@ -232,6 +273,9 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
                   </td>
                   <td>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className={`badge ${ch.auto_sync !== false ? 'badge--planned' : 'badge--skipped'}`}>
+                        <i className="dot" /> {ch.auto_sync !== false ? 'AUTO' : 'MANUAL'}
+                      </span>
                       {ch.ids_to_retry_count > 0 ? (
                         <span className="badge badge--retrying">
                           <i className="dot" /> 重试 {ch.ids_to_retry_count}
@@ -334,6 +378,18 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
                 onChange={(e) => setEditor((p) => ({ ...p, downloadFilter: e.target.value }))}
                 placeholder="例如 media_type == audio or file_size > 10MB"
               />
+            </div>
+
+            <div className="form-row">
+              <label className="check-line">
+                <input
+                  type="checkbox"
+                  className="rowcheck"
+                  checked={editor.autoSync}
+                  onChange={(e) => setEditor((p) => ({ ...p, autoSync: e.target.checked }))}
+                />
+                参与定时自动追更（开启全局自动追更或点击「一键同步全部」时自动增量扫描）
+              </label>
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 18 }}>

@@ -29,11 +29,29 @@ export interface DownloadSummary {
   skipped: number
 }
 
+export interface DiskStatus {
+  ok: boolean
+  path: string
+  total_bytes: number
+  used_bytes: number
+  free_bytes: number
+  total_gb: number
+  free_gb: number
+  used_pct: number
+  low: boolean
+  paused_by_guard: boolean
+  min_free_gb: number
+  resume_free_gb: number
+  error?: string
+  checked_at?: number
+}
+
 export interface DownloadStatus {
   download_speed: string
   upload_speed: string
   download_state?: 'pause' | 'continue'
   is_paused?: boolean
+  disk?: DiskStatus
 }
 
 export interface AuthStatus {
@@ -256,6 +274,51 @@ export interface SchedulerStatus {
   last_freed_size: string
 }
 
+export interface AutoSyncStatus {
+  enabled: boolean
+  interval_minutes: number
+  running: boolean
+  last_run_at: number
+  next_run_at: number
+  last_queued: number
+  last_channels: number
+  last_message: string
+}
+
+export interface DiskGuardSettings {
+  enable: boolean
+  min_free_gb: number
+  resume_free_gb: number
+  check_interval_seconds: number
+  auto_pause: boolean
+  auto_resume: boolean
+  status?: DiskStatus
+}
+
+export interface ArchiveSettings {
+  enable: boolean
+  passwords: string[]
+  delete_after_extract: boolean
+  enqueue_to_organizer: boolean
+  max_extract_size_mb: number
+  seven_z_available?: boolean
+}
+
+export interface ArchiveExtractResult {
+  ok: boolean
+  processed: number
+  succeeded: number
+  failed: number
+  extracted_media_count: number
+  message: string
+}
+
+export interface SyncAllChannelsResult {
+  ok: boolean
+  message: string
+  auto_sync_status?: AutoSyncStatus
+}
+
 export interface AppSettings {
   version: string
   can_save: boolean
@@ -266,6 +329,9 @@ export interface AppSettings {
     failed_download_retry_interval: number
     download_media_timeout: number
     enable_global_dedup: boolean
+    auto_sync_enable: boolean
+    auto_sync_interval_minutes: number
+    auto_sync_status?: AutoSyncStatus
   }
   proxy: {
     enabled: boolean
@@ -319,6 +385,7 @@ export interface AppSettings {
     on_mount_blocked: boolean
     on_download_complete: boolean
     on_download_failed: boolean
+    on_disk_low: boolean
   }
   media_server: {
     enable: boolean
@@ -341,6 +408,8 @@ export interface AppSettings {
     default_format: string
     default_folder: string
   }
+  disk_guard: DiskGuardSettings
+  archive: ArchiveSettings
 }
 
 export interface MeTubeTestResult {
@@ -387,6 +456,7 @@ export interface ChannelSubscription {
   last_read_message_id: number
   download_filter: string
   upload_telegram_chat_id: string
+  auto_sync: boolean
   ids_to_retry_count: number
   finish_task: number
   total_task: number
@@ -396,6 +466,8 @@ export interface ChannelsResponse {
   channels: ChannelSubscription[]
   total: number
   can_sync: boolean
+  can_sync_all: boolean
+  auto_sync_status?: AutoSyncStatus
 }
 
 export interface NavCounts {

@@ -54,6 +54,8 @@ export default defineConfig({
       '/save_channel': 'http://127.0.0.1:5000',
       '/delete_channel': 'http://127.0.0.1:5000',
       '/sync_channel': 'http://127.0.0.1:5000',
+      '/sync_all_channels': 'http://127.0.0.1:5000',
+      '/extract_archives_now': 'http://127.0.0.1:5000',
       '/login': 'http://127.0.0.1:5000',
       '/logout': 'http://127.0.0.1:5000',
       '/auth_status': 'http://127.0.0.1:5000',

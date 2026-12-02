@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
-import type { AnalyticsResponse, DownloadItem, DownloadSummary } from '../api/types'
+import type { AnalyticsResponse, DiskStatus, DownloadItem, DownloadSummary } from '../api/types'
 import { Icon } from '../components/Icon'
 import { DownloadBadge } from '../components/Badges'
 import { baseName, channelColor, fileKind, fileTag, toNumber } from '../lib/format'
@@ -8,6 +8,7 @@ import { baseName, channelColor, fileKind, fileTag, toNumber } from '../lib/form
 interface Props {
   speed: string
   uploadSpeed: string
+  diskStatus?: DiskStatus
   onSummary: (s: DownloadSummary) => void
   onStateChange: (s: 'pause' | 'continue') => void
   downloadState: 'pause' | 'continue'
@@ -16,7 +17,7 @@ interface Props {
 
 const EMPTY: DownloadSummary = { total: 0, queued: 0, retrying: 0, downloading: 0, success: 0, failed: 0, skipped: 0 }
 
-export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, downloadState, onAuthRequired }: Props) {
+export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onStateChange, downloadState, onAuthRequired }: Props) {
   const [summary, setSummary] = useState<DownloadSummary>(EMPTY)
   const [items, setItems] = useState<DownloadItem[]>([])
   const [channel, setChannel] = useState('all')
@@ -200,6 +201,23 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
           <p>REALTIME TELEMETRY · 1S INTERVAL</p>
         </div>
         <div className="topbar__spacer" />
+        {diskStatus && diskStatus.ok && (
+          <div
+            className="mono"
+            title={`本地下载目录磁盘：剩余 ${diskStatus.free_gb.toFixed(1)} GB / 共 ${diskStatus.total_gb.toFixed(1)} GB（已用 ${diskStatus.used_pct}%）`}
+            style={{
+              padding: '6px 10px',
+              borderRadius: 'var(--r-sm)',
+              border: `1px solid ${diskStatus.low || diskStatus.paused_by_guard ? 'var(--danger)' : 'var(--line)'}`,
+              background: diskStatus.low || diskStatus.paused_by_guard ? 'rgba(255, 72, 108, 0.12)' : 'var(--panel)',
+              color: diskStatus.low || diskStatus.paused_by_guard ? 'var(--danger)' : 'var(--text-dim)',
+              fontSize: 12,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            DISK {diskStatus.free_gb.toFixed(1)} GB FREE
+          </div>
+        )}
         <div className="speed" title="实时传输速率">
           <span className={`speed__pulse ${isPaused ? 'is-paused' : ''}`} />
           <b>↓ {speed}</b>
@@ -217,6 +235,25 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
             : <><Icon name="arrow-right" /> 继续下载</>}
         </button>
       </div>
+
+      {diskStatus && (diskStatus.low || diskStatus.paused_by_guard) && (
+        <div
+          className="card mono"
+          style={{
+            padding: '12px 16px',
+            marginBottom: 16,
+            borderColor: 'var(--danger)',
+            background: 'rgba(255, 72, 108, 0.10)',
+            color: 'var(--danger)',
+            fontSize: 12.5,
+          }}
+        >
+          [DISK.GUARD] 本地磁盘剩余空间仅 {diskStatus.free_gb.toFixed(2)} GB（阈值 {diskStatus.min_free_gb} GB）
+          {diskStatus.paused_by_guard
+            ? `，已自动暂停下载队列；清理或整理释放至 >= ${diskStatus.resume_free_gb} GB 后自动恢复`
+            : '，请尽快执行整理或清理空间'}
+        </div>
+      )}
 
       <section className="kpis">
         <article className="kpi kpi--active">

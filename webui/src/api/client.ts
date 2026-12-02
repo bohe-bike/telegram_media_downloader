@@ -2,6 +2,7 @@
 import type {
   AnalyticsResponse,
   AppSettings,
+  ArchiveExtractResult,
   AuthStatus,
   AutoOrganizeRunResult,
   BackupActionResult,
@@ -34,6 +35,7 @@ import type {
   SaveSettingsResult,
   StartExecutePayload,
   StartExecuteResult,
+  SyncAllChannelsResult,
   TaskActionResult,
   UpdateOrganizeEntryPayload,
   UpdateOrganizeEntryResult,
@@ -322,6 +324,7 @@ export const api = {
     last_read_message_id: number
     download_filter?: string
     upload_telegram_chat_id?: string
+    auto_sync?: boolean
   }): Promise<ChannelMutationResult> {
     const res = await fetch('/save_channel', {
       method: 'POST',
@@ -359,6 +362,26 @@ export const api = {
     const contentType = res.headers.get('content-type') || ''
     if (contentType.includes('text/html')) throw new AuthRequiredError()
     return (await res.json()) as CreateDownloadTaskResult
+  },
+  async syncAllChannels(): Promise<SyncAllChannelsResult> {
+    const res = await fetch('/sync_all_channels', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as SyncAllChannelsResult
+  },
+  async extractArchivesNow(): Promise<ArchiveExtractResult> {
+    const res = await fetch('/extract_archives_now', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as ArchiveExtractResult
   },
 }
 
