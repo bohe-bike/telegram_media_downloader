@@ -74,3 +74,9 @@ data.yaml
 # Organizer runtime data
 log/organize_plan.json
 log/organize_plan.json.tmp
+
+# Local AI tools & temporary test outputs
+.agents/
+.workbuddy/
+.zcode/
+unittest_out.log
