@@ -1,9 +1,11 @@
 # ---- Stage 1: Build React + Vite Web Console ----
-FROM --platform=$BUILDPLATFORM node:22-alpine AS webui-build
+# Use Debian slim (glibc) in this build-only stage so TypeScript 7, Vite 8 (Rolldown),
+# and LightningCSS resolve native Linux binaries cleanly without musl/cross-OS lockfile issues.
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS webui-build
 
 WORKDIR /webui
-COPY webui/package.json webui/package-lock.json ./
-RUN npm ci
+COPY webui/package.json ./
+RUN npm install --no-audit --no-fund
 COPY webui/ ./
 # vite.config.ts outputs to ../module/static/app -> /module/static/app
 RUN npm run build
