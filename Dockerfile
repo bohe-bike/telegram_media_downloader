@@ -30,7 +30,7 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai
 
 WORKDIR /app
-RUN apk add --no-cache tzdata
+RUN apk add --no-cache tzdata ffmpeg
 
 # Python dependencies & rclone binary
 COPY --from=py-build /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages

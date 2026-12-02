@@ -322,3 +322,181 @@ class WebRoutesTestCase(unittest.TestCase):
         finally:
             web.register_create_task_handler(None)
             notifier.configure(original_notify)
+
+    def test_channel_subscription_crud_and_sync(self):
+        self.flask_app.config["LOGIN_DISABLED"] = True
+        orig_app = web._bound_app
+        dispatched = []
+        web.register_create_task_handler(
+            lambda p: (dispatched.append(p) or True, "已触发频道扫描", {"queued": 1})
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "config.yaml")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write("api_id: 1\napi_hash: x\nchat: []\n")
+
+            from module.app import Application
+
+            fake_app = Application(cfg_path, os.path.join(tmp, "data.yaml"), "test_app")
+            fake_app.config = {"api_id": 1, "api_hash": "x", "chat": []}
+            web.bind_app(fake_app)
+            try:
+                with self.flask_app.test_client() as client:
+                    # Initially empty
+                    r0 = client.get("/get_channels")
+                    self.assertEqual(200, r0.status_code)
+                    self.assertEqual(0, r0.get_json()["total"])
+                    self.assertTrue(r0.get_json()["can_sync"])
+
+                    # Create a channel
+                    r1 = client.post(
+                        "/save_channel",
+                        json={
+                            "chat_id": "-10099887766",
+                            "last_read_message_id": 50,
+                            "download_filter": "media_type == audio",
+                        },
+                    )
+                    self.assertEqual(200, r1.status_code)
+                    d1 = r1.get_json()
+                    self.assertTrue(d1["ok"])
+                    self.assertTrue(d1["persisted"])
+                    self.assertEqual(1, d1["total"])
+                    self.assertEqual(-10099887766, d1["channels"][0]["chat_id"])
+
+                    # Trigger single-channel sync (defaults start_id = last_read + 1 = 51)
+                    rsync = client.post(
+                        "/sync_channel",
+                        json={"chat_id": "-10099887766"},
+                    )
+                    self.assertEqual(200, rsync.status_code)
+                    self.assertEqual(1, len(dispatched))
+                    self.assertEqual(51, dispatched[0]["start_id"])
+                    self.assertEqual("media_type == audio", dispatched[0]["download_filter"])
+
+                    # Update existing channel
+                    r2 = client.post(
+                        "/save_channel",
+                        json={
+                            "original_chat_id": "-10099887766",
+                            "chat_id": "-10099887766",
+                            "last_read_message_id": 100,
+                            "download_filter": "",
+                        },
+                    )
+                    self.assertEqual(200, r2.status_code)
+                    self.assertEqual(100, r2.get_json()["channels"][0]["last_read_message_id"])
+
+                    # Delete channel
+                    r3 = client.post("/delete_channel", json={"chat_id": "-10099887766"})
+                    self.assertEqual(200, r3.status_code)
+                    self.assertEqual(0, r3.get_json()["total"])
+            finally:
+                web.register_create_task_handler(None)
+                web.bind_app(orig_app)
+
+    def test_media_server_and_auto_organize_endpoints(self):
+        from module import media_server
+
+        self.flask_app.config["LOGIN_DISABLED"] = True
+        orig_ms = media_server.get_config()
+        orig_org = organizer.get_config()
+        try:
+            with self.flask_app.test_client() as client:
+                save_resp = client.post(
+                    "/save_settings",
+                    json={
+                        "organize": {
+                            "auto_organize_enable": True,
+                            "auto_organize_interval_minutes": 30,
+                            "auto_organize_min_confidence": 0.95,
+                            "auto_organize_existing_only": True,
+                            "auto_backup_cleanup_enable": True,
+                            "auto_backup_retention_days": 14,
+                        },
+                        "media_server": {
+                            "enable": True,
+                            "refresh_after_organize": True,
+                            "emby_url": "http://127.0.0.1:8096",
+                            "emby_api_key": "TOPSECRET",
+                        },
+                    },
+                )
+                self.assertEqual(200, save_resp.status_code)
+                st = save_resp.get_json()["settings"]
+                self.assertTrue(st["organize"]["auto_organize_enable"])
+                self.assertEqual(30, st["organize"]["auto_organize_interval_minutes"])
+                self.assertTrue(st["media_server"]["enable"])
+                self.assertTrue(st["media_server"]["has_emby_api_key"])
+                self.assertNotIn("emby_api_key", st["media_server"])
+
+                with mock.patch.object(media_server, "_refresh_emby_like") as mock_emby:
+                    test_resp = client.post("/test_media_server", json={})
+                    self.assertEqual(200, test_resp.status_code)
+                    self.assertTrue(test_resp.get_json()["ok"])
+                    self.assertEqual(1, mock_emby.call_count)
+        finally:
+            media_server.configure(orig_ms)
+            organizer.configure(orig_org)
+            organizer.reset()
+
+    def test_bulk_update_pattern_rule_and_thumbnail_endpoints(self):
+        self.flask_app.config["LOGIN_DISABLED"] = True
+        orig_org = organizer.get_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            sync_root = os.path.join(tmp, "library")
+            dl_root = os.path.join(tmp, "downloads")
+            os.makedirs(sync_root, exist_ok=True)
+            os.makedirs(dl_root, exist_ok=True)
+            sample = os.path.join(dl_root, "ASMR剧情_测试一.mp4")
+            with open(sample, "wb") as fh:
+                fh.write(b"fake-video")
+
+            cfg = organizer.OrganizeConfig()
+            cfg.enable = True
+            cfg.sync_root = sync_root
+            cfg.download_root = dl_root
+            cfg.plan_file = os.path.join(tmp, "plan.json")
+            organizer.configure(cfg)
+            organizer.reset()
+            organizer.enqueue_downloaded_file(sample)
+            plan = organizer.build_plan()
+            entry_id = plan["entries"][0]["id"]
+
+            try:
+                with self.flask_app.test_client() as client:
+                    # Invalid regex rejected with 400
+                    bad_rule = client.post(
+                        "/save_organize_rule",
+                        json={"rule_type": "pattern_rule", "key": "[unclosed", "value": "Alice"},
+                    )
+                    self.assertEqual(400, bad_rule.status_code)
+
+                    # Bulk assign + save regex pattern rule
+                    bulk = client.post(
+                        "/bulk_update_organize_entries",
+                        json={
+                            "entry_ids": [entry_id],
+                            "author": "Alice",
+                            "save_pattern": "^ASMR剧情",
+                        },
+                    )
+                    self.assertEqual(200, bulk.status_code)
+                    bdata = bulk.get_json()
+                    self.assertTrue(bdata["ok"])
+                    self.assertEqual(1, bdata["updated"])
+                    new_id = bdata["plan"]["entries"][0]["id"]
+
+                    # Thumbnail endpoint returns 200 image/jpeg when available, 404 otherwise
+                    with mock.patch.object(
+                        organizer, "get_entry_thumbnail", return_value=(b"\xff\xd8\xff", "image/jpeg")
+                    ):
+                        t_ok = client.get(f"/thumbnail_organize_entry/{new_id}?slot=1")
+                        self.assertEqual(200, t_ok.status_code)
+                        self.assertEqual("image/jpeg", t_ok.mimetype)
+                    with mock.patch.object(organizer, "get_entry_thumbnail", return_value=None):
+                        t_404 = client.get(f"/thumbnail_organize_entry/{new_id}?slot=0")
+                        self.assertEqual(404, t_404.status_code)
+            finally:
+                organizer.configure(orig_org)
+                organizer.reset()

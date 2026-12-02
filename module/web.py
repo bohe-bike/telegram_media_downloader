@@ -28,8 +28,8 @@ from flask_login import (
 from werkzeug.utils import safe_join
 
 import utils
-from module import history_store, notifier, organizer, web_log
-from module.app import Application
+from module import history_store, media_server, notifier, organizer, web_log
+from module.app import Application, ChatDownloadConfig
 from module.download_stat import (
     DownloadState,
     get_download_result,
@@ -138,9 +138,11 @@ def init_web(app: Application):
     web_log.install_log_sink()
     history_store.configure(os.path.join(app.log_file_path, "history.db"))
     notifier.configure(app.notify_config)
+    media_server.configure(app.media_server_config)
     if not app.organize_config.download_root:
         app.organize_config.download_root = app.save_path
     organizer.configure(app.organize_config)
+    organizer.start_scheduler()
     if app.web_login_secret:
         web_login_users = {"root": app.web_login_secret}
     else:
@@ -463,6 +465,26 @@ def update_organize_entry():
     )
 
 
+@_flask_app.route("/bulk_update_organize_entries", methods=["POST"])
+@login_required
+def bulk_update_organize_entries():
+    """Batch-assign an author to multiple planned entries and optionally persist a regex rule."""
+    payload = request.get_json(silent=True) or {}
+    entry_ids = payload.get("entry_ids")
+    if not isinstance(entry_ids, list) or not entry_ids:
+        return jsonify({"ok": False, "message": "请提供非空的 entry_ids 列表"}), 400
+    author = str(payload.get("author") or "")
+    save_pattern = str(payload.get("save_pattern") or "")
+    save_channel_rule = bool(payload.get("save_channel_rule", False))
+    result = organizer.bulk_update_entries_author(
+        entry_ids=[str(eid) for eid in entry_ids if str(eid).strip()],
+        author=author,
+        save_pattern=save_pattern,
+        save_channel_rule=save_channel_rule,
+    )
+    return jsonify(result), (200 if result["ok"] else 400)
+
+
 @_flask_app.route("/preview_organize_entry/<entry_id>")
 @login_required
 def preview_organize_entry(entry_id: str):
@@ -472,6 +494,25 @@ def preview_organize_entry(entry_id: str):
         return jsonify({"ok": False, "message": "未找到可预览的媒体文件"}), 404
     file_path, _ = found
     return send_file(file_path, conditional=True)
+
+
+@_flask_app.route("/thumbnail_organize_entry/<entry_id>")
+@login_required
+def thumbnail_organize_entry(entry_id: str):
+    """Return a cached audio cover or video keyframe thumbnail (slot 0..2)."""
+    try:
+        slot = max(0, min(int(request.args.get("slot", 0)), 2))
+    except ValueError:
+        slot = 0
+    thumb = organizer.get_entry_thumbnail(entry_id, slot=slot)
+    if not thumb:
+        return jsonify({"ok": False, "message": "无可用缩略图或封面"}), 404
+    img_bytes, mime = thumb
+    return Response(
+        img_bytes,
+        mimetype=mime,
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 @_flask_app.route("/get_organize_rules")
@@ -749,6 +790,13 @@ def _serialize_settings() -> dict:
             "scan_library_roots": bool(org.scan_library_roots),
             "scan_download_root": bool(org.scan_download_root),
             "source_markers": list(org.source_markers or []),
+            "auto_organize_enable": bool(org.auto_organize_enable),
+            "auto_organize_interval_minutes": int(org.auto_organize_interval_minutes),
+            "auto_organize_min_confidence": float(org.auto_organize_min_confidence),
+            "auto_organize_existing_only": bool(org.auto_organize_existing_only),
+            "auto_backup_cleanup_enable": bool(org.auto_backup_cleanup_enable),
+            "auto_backup_retention_days": int(org.auto_backup_retention_days),
+            "scheduler_status": organizer.get_scheduler_status(),
         },
         "cloud_drive": {
             "enable_upload_file": bool(cloud.enable_upload_file) if cloud else False,
@@ -766,6 +814,21 @@ def _serialize_settings() -> dict:
             "on_mount_blocked": bool(notifier.get_config().on_mount_blocked),
             "on_download_complete": bool(notifier.get_config().on_download_complete),
             "on_download_failed": bool(notifier.get_config().on_download_failed),
+        },
+        "media_server": {
+            "enable": bool(media_server.get_config().enable),
+            "refresh_after_organize": bool(
+                media_server.get_config().refresh_after_organize
+            ),
+            "emby_url": media_server.get_config().emby_url or "",
+            "has_emby_api_key": bool(media_server.get_config().emby_api_key),
+            "jellyfin_url": media_server.get_config().jellyfin_url or "",
+            "has_jellyfin_api_key": bool(media_server.get_config().jellyfin_api_key),
+            "navidrome_url": media_server.get_config().navidrome_url or "",
+            "navidrome_username": media_server.get_config().navidrome_username or "",
+            "has_navidrome_password": bool(
+                media_server.get_config().navidrome_password
+            ),
         },
     }
 
@@ -827,6 +890,35 @@ def save_settings():
             org.source_markers = [
                 str(m).strip() for m in org_in["source_markers"] if str(m).strip()
             ]
+        if "auto_organize_enable" in org_in:
+            org.auto_organize_enable = bool(org_in["auto_organize_enable"])
+        if "auto_organize_interval_minutes" in org_in:
+            try:
+                org.auto_organize_interval_minutes = max(
+                    5, min(int(org_in["auto_organize_interval_minutes"]), 1440)
+                )
+            except (TypeError, ValueError):
+                pass
+        if "auto_organize_min_confidence" in org_in:
+            try:
+                org.auto_organize_min_confidence = round(
+                    max(0.5, min(float(org_in["auto_organize_min_confidence"]), 1.0)), 2
+                )
+            except (TypeError, ValueError):
+                pass
+        if "auto_organize_existing_only" in org_in:
+            org.auto_organize_existing_only = bool(
+                org_in["auto_organize_existing_only"]
+            )
+        if "auto_backup_cleanup_enable" in org_in:
+            org.auto_backup_cleanup_enable = bool(org_in["auto_backup_cleanup_enable"])
+        if "auto_backup_retention_days" in org_in:
+            try:
+                org.auto_backup_retention_days = max(
+                    1, min(int(org_in["auto_backup_retention_days"]), 365)
+                )
+            except (TypeError, ValueError):
+                pass
         organizer.configure(org)
 
     gen_in = payload.get("general")
@@ -884,6 +976,29 @@ def save_settings():
         if app is not None:
             app.notify_config = ncfg
 
+    ms_in = payload.get("media_server")
+    mscfg = media_server.get_config()
+    if isinstance(ms_in, dict):
+        if "enable" in ms_in:
+            mscfg.enable = bool(ms_in["enable"])
+        if "refresh_after_organize" in ms_in:
+            mscfg.refresh_after_organize = bool(ms_in["refresh_after_organize"])
+        for field in ("emby_url", "jellyfin_url", "navidrome_url", "navidrome_username"):
+            if field in ms_in:
+                setattr(mscfg, field, str(ms_in[field] or "").strip())
+        for secret_field, clear_flag in (
+            ("emby_api_key", "clear_emby_api_key"),
+            ("jellyfin_api_key", "clear_jellyfin_api_key"),
+            ("navidrome_password", "clear_navidrome_password"),
+        ):
+            if ms_in.get(secret_field):
+                setattr(mscfg, secret_field, str(ms_in[secret_field]).strip())
+            elif ms_in.get(clear_flag):
+                setattr(mscfg, secret_field, "")
+        media_server.configure(mscfg)
+        if app is not None:
+            app.media_server_config = mscfg
+
     persisted = False
     if app is not None:
         if isinstance(app.config, dict):
@@ -913,6 +1028,12 @@ def save_settings():
             org_cfg["scan_library_roots"] = org.scan_library_roots
             org_cfg["scan_download_root"] = org.scan_download_root
             org_cfg["source_markers"] = list(org.source_markers)
+            org_cfg["auto_organize_enable"] = org.auto_organize_enable
+            org_cfg["auto_organize_interval_minutes"] = org.auto_organize_interval_minutes
+            org_cfg["auto_organize_min_confidence"] = org.auto_organize_min_confidence
+            org_cfg["auto_organize_existing_only"] = org.auto_organize_existing_only
+            org_cfg["auto_backup_cleanup_enable"] = org.auto_backup_cleanup_enable
+            org_cfg["auto_backup_retention_days"] = org.auto_backup_retention_days
             app.config["notify"] = {
                 "enable": ncfg.enable,
                 "webhook_url": ncfg.webhook_url,
@@ -925,10 +1046,20 @@ def save_settings():
                 "on_download_complete": ncfg.on_download_complete,
                 "on_download_failed": ncfg.on_download_failed,
             }
+            app.config["media_server"] = {
+                "enable": mscfg.enable,
+                "refresh_after_organize": mscfg.refresh_after_organize,
+                "emby_url": mscfg.emby_url,
+                "emby_api_key": mscfg.emby_api_key,
+                "jellyfin_url": mscfg.jellyfin_url,
+                "jellyfin_api_key": mscfg.jellyfin_api_key,
+                "navidrome_url": mscfg.navidrome_url,
+                "navidrome_username": mscfg.navidrome_username,
+                "navidrome_password": mscfg.navidrome_password,
+            }
         if getattr(app, "config_file", "") and os.path.isfile(app.config_file):
             try:
-                app.update_config(False)
-                persisted = True
+                persisted = app.persist_config()
             except Exception as exc:
                 web_log.append_log(
                     "ERROR",
@@ -1086,3 +1217,317 @@ def test_notification():
         config=cfg,
     )
     return jsonify(result), (200 if result["ok"] else 400)
+
+
+@_flask_app.route("/test_media_server", methods=["POST"])
+@login_required
+def test_media_server():
+    """Trigger a manual library refresh (or test unsaved media server settings)."""
+    payload = request.get_json(silent=True) or {}
+    cfg = media_server.get_config()
+    if isinstance(payload.get("media_server"), dict):
+        temp = media_server.MediaServerConfig()
+        temp.emby_url = cfg.emby_url
+        temp.emby_api_key = cfg.emby_api_key
+        temp.jellyfin_url = cfg.jellyfin_url
+        temp.jellyfin_api_key = cfg.jellyfin_api_key
+        temp.navidrome_url = cfg.navidrome_url
+        temp.navidrome_username = cfg.navidrome_username
+        temp.navidrome_password = cfg.navidrome_password
+        ms_in = payload["media_server"]
+        for field in ("emby_url", "jellyfin_url", "navidrome_url", "navidrome_username"):
+            if field in ms_in:
+                setattr(temp, field, str(ms_in[field] or "").strip())
+        for secret_field in ("emby_api_key", "jellyfin_api_key", "navidrome_password"):
+            if ms_in.get(secret_field):
+                setattr(temp, secret_field, str(ms_in[secret_field]).strip())
+        cfg = temp
+
+    result = media_server.trigger_refresh(force=True, config=cfg)
+    return jsonify(result), (200 if result["ok"] else 400)
+
+
+@_flask_app.route("/run_auto_organize_now", methods=["POST"])
+@login_required
+def run_auto_organize_now():
+    """Run one cycle of conservative high-confidence auto-organizing immediately."""
+    payload = request.get_json(silent=True) or {}
+    include_cleanup = bool(payload.get("include_cleanup", False))
+    result = organizer.run_scheduled_maintenance(
+        force_organize=True,
+        force_cleanup=include_cleanup,
+    )
+    web_log.append_log(
+        "INFO" if result["ok"] else "WARNING",
+        f"Manual auto-organize cycle: {result['message']}",
+        "module.web:run_auto_organize_now",
+    )
+    return jsonify(result), (200 if result["ok"] else 400)
+
+
+def _parse_chat_id(raw_value):
+    """Normalize a chat_id string/int (numeric strings become int; usernames/me stay str)."""
+    if isinstance(raw_value, int) and not isinstance(raw_value, bool):
+        return raw_value
+    text = str(raw_value or "").strip()
+    if not text:
+        return None
+    if text.startswith("https://t.me/") or text.startswith("http://t.me/"):
+        slug = text.rstrip("/").split("/")[-1]
+        if slug:
+            text = f"@{slug}" if not slug.startswith("@") and not slug.lstrip("-").isdigit() else slug
+    if text.lstrip("-").isdigit() and (text.isdigit() or (text.startswith("-") and len(text) > 1)):
+        return int(text)
+    return text
+
+
+def _serialize_channels() -> dict:
+    app = _bound_app
+    channels = []
+    if app is not None and isinstance(app.chat_download_config, dict):
+        for chat_id, cfg in app.chat_download_config.items():
+            channels.append(
+                {
+                    "chat_id": chat_id,
+                    "chat_id_str": str(chat_id),
+                    "last_read_message_id": int(getattr(cfg, "last_read_message_id", 0) or 0),
+                    "download_filter": str(getattr(cfg, "download_filter", "") or ""),
+                    "upload_telegram_chat_id": (
+                        str(getattr(cfg, "upload_telegram_chat_id", "") or "")
+                    ),
+                    "ids_to_retry_count": len(getattr(cfg, "ids_to_retry", None) or []),
+                    "finish_task": int(getattr(cfg, "finish_task", 0) or 0),
+                    "total_task": int(getattr(cfg, "total_task", 0) or 0),
+                }
+            )
+    return {
+        "channels": channels,
+        "total": len(channels),
+        "can_sync": _create_task_handler is not None,
+    }
+
+
+def _sync_app_chat_list(app: Application) -> None:
+    """Rebuild ``app.config['chat']`` from ``app.chat_download_config`` cleanly."""
+    if not isinstance(app.config, dict):
+        return
+    chat_list = []
+    for cid, cfg in app.chat_download_config.items():
+        item = {
+            "chat_id": cid,
+            "last_read_message_id": int(getattr(cfg, "last_read_message_id", 0) or 0),
+        }
+        dl_filter = str(getattr(cfg, "download_filter", "") or "").strip()
+        if dl_filter:
+            item["download_filter"] = dl_filter
+        upload_cid = getattr(cfg, "upload_telegram_chat_id", None)
+        if upload_cid not in (None, ""):
+            item["upload_telegram_chat_id"] = upload_cid
+        chat_list.append(item)
+    app.config["chat"] = chat_list
+
+
+def _find_channel_key(app: Application, target_id):
+    """Find matching key in ``app.chat_download_config`` by value or string equality."""
+    if target_id in app.chat_download_config:
+        return target_id
+    target_str = str(target_id)
+    for key in app.chat_download_config:
+        if str(key) == target_str:
+            return key
+    return None
+
+
+@_flask_app.route("/get_channels")
+@login_required
+def get_channels():
+    """List subscribed Telegram channels configured for download."""
+    return jsonify(_serialize_channels())
+
+
+@_flask_app.route("/save_channel", methods=["POST"])
+@login_required
+def save_channel():
+    """Create or update a channel subscription in memory and config.yaml."""
+    app = _bound_app
+    if app is None:
+        return jsonify({"ok": False, "message": "未绑定应用实例"}), 503
+
+    payload = request.get_json(silent=True) or {}
+    chat_id = _parse_chat_id(payload.get("chat_id"))
+    if chat_id is None:
+        return jsonify({"ok": False, "message": "请填写有效的频道 ID 或 @用户名"}), 400
+
+    try:
+        last_read = max(0, int(payload.get("last_read_message_id", 0) or 0))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "message": "last_read_message_id 必须是非负整数"}), 400
+
+    dl_filter = str(payload.get("download_filter") or "").strip()
+    upload_raw = payload.get("upload_telegram_chat_id")
+    upload_cid = _parse_chat_id(upload_raw) if str(upload_raw or "").strip() else None
+
+    original_raw = payload.get("original_chat_id")
+    existing_key = (
+        _find_channel_key(app, _parse_chat_id(original_raw))
+        if original_raw not in (None, "")
+        else _find_channel_key(app, chat_id)
+    )
+
+    if existing_key is not None and existing_key != chat_id:
+        conflict_key = _find_channel_key(app, chat_id)
+        if conflict_key is not None:
+            return jsonify({"ok": False, "message": f"频道 {chat_id} 已存在于订阅列表"}), 400
+        cfg = app.chat_download_config.pop(existing_key)
+        app.chat_download_config[chat_id] = cfg
+    elif existing_key is not None:
+        cfg = app.chat_download_config[existing_key]
+        chat_id = existing_key
+    else:
+        cfg = ChatDownloadConfig()
+        app.chat_download_config[chat_id] = cfg
+
+    cfg.last_read_message_id = last_read
+    cfg.download_filter = dl_filter
+    cfg.upload_telegram_chat_id = upload_cid
+
+    _sync_app_chat_list(app)
+    persisted = False
+    try:
+        persisted = app.persist_config()
+    except Exception as exc:
+        web_log.append_log(
+            "ERROR",
+            f"Failed to persist channel {chat_id} to config.yaml: {exc}",
+            "module.web:save_channel",
+        )
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "message": f"内存已更新，但写入 config.yaml 失败: {exc}",
+                    **_serialize_channels(),
+                }
+            ),
+            500,
+        )
+
+    action = "已更新" if existing_key is not None else "已添加"
+    web_log.append_log(
+        "INFO",
+        f"Channel subscription saved ({chat_id}, last_read={last_read}, persisted={persisted})",
+        "module.web:save_channel",
+    )
+    return jsonify(
+        {
+            "ok": True,
+            "persisted": persisted,
+            "message": f"{action}频道订阅 {chat_id}"
+            + ("（已写入 config.yaml）" if persisted else "（仅当前会话生效）"),
+            **_serialize_channels(),
+        }
+    )
+
+
+@_flask_app.route("/delete_channel", methods=["POST"])
+@login_required
+def delete_channel():
+    """Remove a channel subscription from memory and config.yaml."""
+    app = _bound_app
+    if app is None:
+        return jsonify({"ok": False, "message": "未绑定应用实例"}), 503
+
+    payload = request.get_json(silent=True) or {}
+    chat_id = _parse_chat_id(payload.get("chat_id"))
+    if chat_id is None:
+        return jsonify({"ok": False, "message": "缺少频道 ID"}), 400
+
+    existing_key = _find_channel_key(app, chat_id)
+    if existing_key is None:
+        return jsonify({"ok": False, "message": f"未找到频道订阅 {chat_id}"}), 404
+
+    app.chat_download_config.pop(existing_key, None)
+    _sync_app_chat_list(app)
+    persisted = False
+    try:
+        persisted = app.persist_config()
+    except Exception as exc:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "message": f"内存已移除，但写入 config.yaml 失败: {exc}",
+                    **_serialize_channels(),
+                }
+            ),
+            500,
+        )
+
+    web_log.append_log(
+        "INFO",
+        f"Channel subscription deleted ({existing_key}, persisted={persisted})",
+        "module.web:delete_channel",
+    )
+    return jsonify(
+        {
+            "ok": True,
+            "persisted": persisted,
+            "message": f"已删除频道订阅 {existing_key}"
+            + ("（已写入 config.yaml）" if persisted else ""),
+            **_serialize_channels(),
+        }
+    )
+
+
+@_flask_app.route("/sync_channel", methods=["POST"])
+@login_required
+def sync_channel():
+    """Trigger an immediate incremental scan for a single subscribed channel."""
+    if _create_task_handler is None:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "message": "当前为本地预览模式，未连接 Telegram 客户端；运行 python media_downloader.py 后即可立即同步频道",
+                }
+            ),
+            503,
+        )
+
+    payload = request.get_json(silent=True) or {}
+    chat_id = _parse_chat_id(payload.get("chat_id"))
+    if chat_id is None:
+        return jsonify({"ok": False, "message": "缺少频道 ID"}), 400
+
+    start_id = payload.get("start_id")
+    end_id = payload.get("end_id")
+    dl_filter = str(payload.get("download_filter") or "").strip()
+
+    if _bound_app is not None:
+        key = _find_channel_key(_bound_app, chat_id)
+        if key is not None:
+            cfg = _bound_app.chat_download_config[key]
+            if start_id in (None, ""):
+                last_read = int(getattr(cfg, "last_read_message_id", 0) or 0)
+                start_id = max(1, last_read + 1)
+            if not dl_filter:
+                dl_filter = str(getattr(cfg, "download_filter", "") or "").strip()
+
+    if start_id in (None, ""):
+        start_id = 1
+
+    ok, msg, meta = _create_task_handler(
+        {
+            "mode": "range",
+            "chat_id": str(chat_id),
+            "start_id": start_id,
+            "end_id": end_id,
+            "download_filter": dl_filter,
+        }
+    )
+    web_log.append_log(
+        "INFO" if ok else "WARNING",
+        f"Web sync_channel ({chat_id}, start_id={start_id}): {msg}",
+        "module.web:sync_channel",
+    )
+    return jsonify({"ok": ok, "message": msg, "meta": meta}), (200 if ok else 400)

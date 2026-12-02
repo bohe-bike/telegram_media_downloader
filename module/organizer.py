@@ -17,12 +17,13 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 import unicodedata
 from typing import Dict, List, Optional, Tuple
 
-from module import history_store, notifier
+from module import history_store, media_server, notifier
 
 try:
     from mutagen import File as MutagenFile
@@ -72,12 +73,28 @@ _NOISE_TAGS = {
     "h265",
     "hevc",
     "hi-res",
+    "hi_res",
     "hires",
+    "hires无损",
+    "hires无损4k",
+    "hi_res无损音质",
+    "ku100",
+    "3dio",
+    "r_e_studio",
+    "rplay",
+    "fc2",
     "vip",
     "svip",
     "full",
     "new",
+    "cos",
+    "rp",
+    "ntr",
+    "bgm",
+    "无bgm",
+    "無bgm",
     "无损",
+    "無損",
     "高清",
     "超清",
     "蓝光",
@@ -94,7 +111,9 @@ _NOISE_TAGS = {
     "精选",
     "福利",
     "音频",
+    "音頻",
     "视频",
+    "視頻",
     "录音",
     "直播",
     "录播",
@@ -106,7 +125,127 @@ _NOISE_TAGS = {
     "未整理",
     "原创",
     "转载",
+    "会限",
+    "會限",
+    "会限asmr",
+    "會限asmr",
+    "二阶会限",
+    "二階會限",
+    "会员限定",
+    "會員限定",
+    "舰限",
+    "艦限",
+    "舰礼",
+    "艦禮",
+    "充电专属",
+    "上舰视频",
+    "情境式asmr",
+    "情境式语音",
+    "情境式語音",
+    "情景",
+    "剧情",
+    "劇情",
+    "asmr剧情",
+    "asmr自用",
+    "中文音声",
+    "中文音聲",
+    "口腔音",
+    "舔耳",
+    "耳舐",
+    "掏耳",
+    "哄睡",
+    "助眠",
+    "无人声",
+    "無人聲",
+    "双声道",
+    "雙聲道",
+    "补档",
+    "補檔",
+    "缩混",
+    "縮混",
+    "限定動画",
+    "直播结束转会限",
+    "直播結束轉會限",
+    "无广告",
+    "無廣告",
+    "広告なし",
 }
+_GENERIC_COMPOUND_STOPWORDS = {
+    "baby",
+    "sweet",
+    "angel",
+    "girl",
+    "asmr",
+    "audio",
+    "video",
+    "studio",
+    "live",
+    "chan",
+    "sama",
+    "sensei",
+    "music",
+    "voice",
+    "sleep",
+    "老师",
+    "老師",
+    "学姐",
+    "學姐",
+    "姐姐",
+    "姊姊",
+    "宝宝",
+    "寶寶",
+    "宝贝",
+    "寶貝",
+    "同学",
+    "同學",
+    "女仆",
+    "女僕",
+    "小猫",
+    "小貓",
+    "小姐姐",
+    "日记",
+    "日記",
+    "助眠",
+    "哄睡",
+    "小屋",
+    "音声",
+    "音聲",
+    "音声社",
+    "音聲社",
+    "工作室",
+    "触发音",
+    "觸發音",
+}
+_EXCLUDED_DIR_NAMES = {
+    "tag-backup-organizer",
+    "backup",
+    "backups",
+    "未整理",
+    "重复待删",
+    "重複待刪",
+}
+_DOMAIN_DIR_RE = re.compile(r"\.(?:org|com|net|cn|cc|me|tv|xyz|io)$", re.I)
+_BRACKET_NOISE_HINT_RE = re.compile(
+    r"(?:会限|會限|限定|触发音|觸發音|无损|無損|字幕|hires|hi_res|asmr|语音|語音|视频|視頻|"
+    r"剧场|劇場|白巧|黑巧|白丝|黑丝|肉丝|银丝|旗袍|女仆|常服|泳装|足音|按摩|哄睡|助眠|"
+    r"上舰|充电|無廣告|広告なし|崩坏|星穹铁道|胜利女神|碧蓝航线|绝区零)",
+    re.I,
+)
+_TRAD_TO_SIMP_TABLE = str.maketrans(
+    "淵銀烏絲禮車貓瑩葉織無來語會階愛戀聲聽夢風雲櫻蘭藝蘇寶兒師姊為與這個們對時間從開關點氣體覺邊裏裡親撫輕溫濕潤潔純廣錄視頻號萬樂歡獨異畫書學實專屬網線紅藍綠黃華國東曉陽陰靈雙單複雜檔補課試請說讀談讓誰變謝買賣貴費贈賞贊贏負財質購貨貧貪貼轉輪軟較載輝輩輯輸辦達違遠適選遺還邁郵鄰鄭釋針釣鈴鐵銅銘銷鎖鍋鍵鐘鏡長門閉問閒悶聞閨閣閱闊隊際陸陳險隨隱難霧靜響頁頂項順須預領頭顆題顏願類顧顯飛飯飲飾飽餅養餘館馬駐駕驗騎騙騷驚驟髮鬆鬧魚魯鮮鳴鳳鴨鴻鵝鶴鷹鹹麗麥麵黨齊齒齡龍龜",
+    "渊银乌丝礼车猫莹叶织无来语会阶爱恋声听梦风云樱兰艺苏宝儿师姐为与这个们对时间从开关点气体觉边里里亲抚轻温湿润洁纯广录视频号万乐欢独异画书学实专属网线红蓝绿黄华国东晓阳阴灵双单复杂档补课试请说读谈让谁变谢买卖贵费赠赏赞赢负材质购货贫贪贴转轮软较载辉辈辑输办达违远适选遗还迈邮邻郑释针钓铃铁铜铭销锁锅键钟镜长门闭问闲闷闻闺阁阅阔队际陆陈险随隐难雾静响页顶项顺须预领头颗题颜愿类顾显飞饭饮饰饱饼养余馆马驻驾验骑骗骚惊骤发松闹鱼鲁鲜鸣凤鸭鸿鹅鹤鹰咸丽麦面党齐齿龄龙龟",
+)
+_RE_STUDIO_RE = re.compile(
+    r"^(?:(?:asmr|record)[\s\-–—_·.|]+)*(.{1,60}?)[\s\-–—_·.|]+r_e_studio(?:$|[\s\-–—_·.|])",
+    re.I,
+)
+_TRAILING_DASH_AUTHOR_RE = re.compile(r"[—–]{2,}\s*([^\s\-–—_·.|/\\\[\]【】()（）]{2,30})$")
+_TRAILING_BRACKET_RE = re.compile(r"[\[【]\s*([^\]】]{2,50})\s*[\]】]\s*$")
+_HEX_HASH_STEM_RE = re.compile(r"^[0-9a-f]{16,}(?:_raw)?$", re.I)
+_UUID_STEM_RE = re.compile(r"^(?:copy_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_VIDEO_TIMESTAMP_RE = re.compile(r"^video[_-]?\d{4}[-_]\d{2}[-_]\d{2}", re.I)
+_SERIES_CHAPTER_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_ -]{2,40}?)[_\s\-]+(?:ch|ep|part)[_\s\-]*\d+", re.I)
+_MONTH_DAY_RE = re.compile(r"^(?:\d{1,2}\.\d{1,2}|\d{1,2}月\d{1,2}日?|\d{4}(?:舰限|艦限))$")
 _NUMBER_RE = re.compile(r"^\d+$")
 _DATE_RE = re.compile(
     r"^(?:\d{4}[-_.年/]?\d{1,2}(?:[-_.月/]?\d{1,2})?日?|"
@@ -154,6 +293,7 @@ class OrganizeConfig:
         self.source_markers = list(DEFAULT_SOURCE_MARKERS)
         self.author_aliases: Dict[str, str] = {}
         self.channel_authors: Dict[str, str] = {}
+        self.pattern_rules: Dict[str, str] = {}
         self.write_audio_tags = True
         self.fallback_move_on_tag_error = False
         self.conflict_policy = "skip"
@@ -163,6 +303,12 @@ class OrganizeConfig:
         self.auto_learn_aliases = True
         self.scan_library_roots = True
         self.scan_download_root = True
+        self.auto_organize_enable = False
+        self.auto_organize_interval_minutes = 60
+        self.auto_organize_min_confidence = 0.95
+        self.auto_organize_existing_only = True
+        self.auto_backup_cleanup_enable = False
+        self.auto_backup_retention_days = 7
 
 
 def assign_organize_config(config: OrganizeConfig, raw: dict) -> OrganizeConfig:
@@ -203,6 +349,12 @@ def assign_organize_config(config: OrganizeConfig, raw: dict) -> OrganizeConfig:
             for channel, canonical in raw["channel_authors"].items()
             if channel and canonical
         }
+    if isinstance(raw.get("pattern_rules"), dict):
+        config.pattern_rules = {
+            str(pattern): str(canonical)
+            for pattern, canonical in raw["pattern_rules"].items()
+            if pattern and canonical
+        }
     config.write_audio_tags = bool(raw.get("write_audio_tags", config.write_audio_tags))
     config.fallback_move_on_tag_error = bool(
         raw.get("fallback_move_on_tag_error", config.fallback_move_on_tag_error)
@@ -227,16 +379,49 @@ def assign_organize_config(config: OrganizeConfig, raw: dict) -> OrganizeConfig:
     config.scan_download_root = bool(
         raw.get("scan_download_root", config.scan_download_root)
     )
+    config.auto_organize_enable = bool(
+        raw.get("auto_organize_enable", config.auto_organize_enable)
+    )
+    if "auto_organize_interval_minutes" in raw:
+        try:
+            config.auto_organize_interval_minutes = max(
+                5, min(int(raw["auto_organize_interval_minutes"]), 1440)
+            )
+        except (TypeError, ValueError):
+            pass
+    if "auto_organize_min_confidence" in raw:
+        try:
+            config.auto_organize_min_confidence = round(
+                max(0.5, min(float(raw["auto_organize_min_confidence"]), 1.0)), 2
+            )
+        except (TypeError, ValueError):
+            pass
+    config.auto_organize_existing_only = bool(
+        raw.get("auto_organize_existing_only", config.auto_organize_existing_only)
+    )
+    config.auto_backup_cleanup_enable = bool(
+        raw.get("auto_backup_cleanup_enable", config.auto_backup_cleanup_enable)
+    )
+    if "auto_backup_retention_days" in raw:
+        try:
+            config.auto_backup_retention_days = max(
+                1, min(int(raw["auto_backup_retention_days"]), 365)
+            )
+        except (TypeError, ValueError):
+            pass
     return config
 
 
 class _AuthorIndex:
-    """Canonical author names, learned alias mappings, and channel defaults."""
+    """Canonical author names, learned alias mappings, channel defaults, and regex rules."""
 
     def __init__(self):
         self.canonical: Dict[str, str] = {}
+        self.sc_canonical: Dict[str, str] = {}
         self.aliases: Dict[str, str] = {}
+        self.sc_aliases: Dict[str, str] = {}
         self.channel_authors: Dict[str, str] = {}
+        self.pattern_rules: List[Tuple[re.Pattern, str, str]] = []
 
 
 _config = OrganizeConfig()
@@ -265,6 +450,28 @@ def _empty_exec_state() -> dict:
 
 
 _exec_state: dict = _empty_exec_state()
+_scheduler_lock = threading.RLock()
+_scheduler_stop = threading.Event()
+_scheduler_thread: Optional[threading.Thread] = None
+
+
+def _empty_scheduler_state() -> dict:
+    return {
+        "scheduler_active": False,
+        "running": False,
+        "last_run_at": 0.0,
+        "last_organize_at": 0.0,
+        "last_cleanup_at": 0.0,
+        "last_ok": True,
+        "last_message": "",
+        "last_organized": 0,
+        "last_held_for_review": 0,
+        "last_cleaned_batches": 0,
+        "last_freed_size": "0 B",
+    }
+
+
+_scheduler_state: dict = _empty_scheduler_state()
 
 
 def configure(config: OrganizeConfig) -> None:
@@ -282,7 +489,7 @@ def get_config() -> OrganizeConfig:
 
 def reset() -> None:
     """Clear in-memory plan state (used by tests and manual refreshes)."""
-    global _plan_entries, _plan_generated_at, _plan_dirty, _exec_state
+    global _plan_entries, _plan_generated_at, _plan_dirty, _exec_state, _scheduler_state
     with _plan_lock:
         _pending_sources.clear()
         _plan_entries = []
@@ -290,6 +497,10 @@ def reset() -> None:
         _plan_dirty = True
     with _exec_lock:
         _exec_state = _empty_exec_state()
+    with _scheduler_lock:
+        was_active = _scheduler_state.get("scheduler_active", False)
+        _scheduler_state = _empty_scheduler_state()
+        _scheduler_state["scheduler_active"] = was_active
 
 
 def enqueue_downloaded_file(
@@ -322,12 +533,21 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _sc_fold(text: str) -> str:
+    """Normalize text and fold common Traditional Chinese characters to Simplified."""
+    return _normalize(text).translate(_TRAD_TO_SIMP_TABLE).casefold()
+
+
 def _strip_source_markers(value: str, markers: List[str]) -> str:
     value = _normalize(value)
     for marker in markers or []:
         if marker:
             value = re.sub(re.escape(marker), " ", value, flags=re.I)
-    value = re.sub(r"tg@\S+", " ", value, flags=re.I)
+    # Only strip the Telegram handle itself (e.g. TG@ASMRLNGC-pitiful -> pitiful),
+    # never consume the author name following a hyphen or underscore.
+    value = re.sub(r"(?:^|[\s\-–—_·.|])tg@[A-Za-z0-9_]+(?:[\-_·.|]+)?", " ", value, flags=re.I)
+    value = re.sub(r"\bkongque\.org\b", " ", value, flags=re.I)
+    value = re.sub(r"(?:^|[\s_])#(?:RPLAY|FC2|中文音[声聲]|口腔音|asmr)\b", " ", value, flags=re.I)
     return re.sub(r"\s+", " ", value).strip(" -_·.|")
 
 
@@ -335,7 +555,7 @@ def clean_author(value: str, markers: List[str]) -> str:
     """Remove source markers and normalize an author candidate."""
     value = _strip_source_markers(value, markers)
     value = re.sub(r"[\[\]【】()（）]", " ", value)
-    return re.sub(r"\s+", " ", value).strip(" -_·.|")
+    return re.sub(r"\s+", " ", value).strip(" -_·.|#")
 
 
 def _safe_path_component(value: str) -> str:
@@ -355,17 +575,95 @@ def _is_valid_author(value: str) -> bool:
     if not value:
         return False
     lowered = _normalize(value).casefold()
-    if lowered in _INVALID_AUTHORS or lowered in _NOISE_TAGS:
+    folded = _sc_fold(value)
+    if (
+        lowered in _INVALID_AUTHORS
+        or lowered in _NOISE_TAGS
+        or folded in _NOISE_TAGS
+    ):
         return False
     if (
         _NUMBER_RE.match(value)
         or _DATE_RE.match(value)
+        or _MONTH_DAY_RE.match(value)
         or _QUALITY_RE.match(value)
     ):
         return False
-    if _URL_RE.match(value) or _EPISODE_RE.match(value) or _RECORD_RE.match(value):
+    if (
+        _URL_RE.match(value)
+        or _EPISODE_RE.match(value)
+        or _RECORD_RE.match(value)
+        or _HEX_HASH_STEM_RE.match(value)
+        or _UUID_STEM_RE.match(value)
+        or _VIDEO_TIMESTAMP_RE.match(value)
+    ):
+        return False
+    if _DOMAIN_DIR_RE.search(value) or re.match(r"^tg@", value, re.I):
         return False
     return len(value) <= 80
+
+
+def _is_excluded_author_dir(name: str, config: OrganizeConfig) -> bool:
+    """Return True if a library subdirectory is a system/temp/watermark folder, not an author."""
+    raw = (name or "").strip()
+    if not raw or raw.startswith(".") or raw.startswith("_"):
+        return True
+    lowered = _normalize(raw).casefold()
+    if lowered in _EXCLUDED_DIR_NAMES:
+        return True
+    if config.pending_dir and lowered == _normalize(config.pending_dir).casefold():
+        return True
+    if re.match(r"^tg@", raw, re.I) or _DOMAIN_DIR_RE.search(raw):
+        return True
+    if "(待确认" in raw or "（待确认" in raw or "(待確認" in raw or "（待確認" in raw:
+        return True
+    return False
+
+
+def _derive_compound_aliases(canonical_name: str) -> List[str]:
+    """Extract unambiguous script/parenthetical sub-aliases from compound folder names.
+
+    Examples::
+        ``阿软Aruan`` -> ``['阿软', 'Aruan']``
+        ``真妲(灰妲)`` -> ``['真妲', '灰妲']``
+        ``露姆ルム`` -> ``['露姆', 'ルム']``
+    """
+    norm = _normalize(canonical_name)
+    if not norm:
+        return []
+    raw_parts: List[str] = []
+    # 1) Parenthetical aliases: 真妲(灰妲) -> 真妲, 灰妲
+    paren_match = re.match(r"^(.+?)\s*[(（]([^)）]{2,30})[)）]\s*$", norm)
+    if paren_match:
+        raw_parts.extend([paren_match.group(1).strip(), paren_match.group(2).strip()])
+
+    # 2) Script boundary split: CJK Han / Kana / Hangul / Latin-alphanumeric
+    segments = re.findall(
+        r"[\u4e00-\u9fff]+|[\u3040-\u30ff]+|[\uac00-\ud7af]+|[A-Za-z][A-Za-z0-9]*",
+        norm,
+    )
+    if len(segments) >= 2:
+        raw_parts.extend(segments)
+
+    derived: List[str] = []
+    seen = {norm.casefold()}
+    for part in raw_parts:
+        clean = part.strip(" -_·.|")
+        if not clean:
+            continue
+        key = clean.casefold()
+        if key in seen or key in _GENERIC_COMPOUND_STOPWORDS or _sc_fold(clean) in _GENERIC_COMPOUND_STOPWORDS:
+            continue
+        is_latin = bool(re.fullmatch(r"[A-Za-z0-9]+", clean))
+        if is_latin and len(clean) < 3:
+            continue
+        if not is_latin and len(clean) < 2:
+            continue
+        if not _is_valid_author(clean):
+            continue
+        seen.add(key)
+        derived.append(clean)
+    return derived
 
 
 def _strip_leading_noise(stem: str, markers: List[str]) -> str:
@@ -384,7 +682,7 @@ def _strip_leading_noise(stem: str, markers: List[str]) -> str:
         if bracket:
             inner = clean_author(bracket.group(1), markers)
             rest = current[bracket.end() :].strip(" -_·.|")
-            if rest and not _is_valid_author(inner):
+            if rest and (not _is_valid_author(inner) or _BRACKET_NOISE_HINT_RE.search(inner)):
                 current = rest
                 continue
         break
@@ -397,12 +695,17 @@ def _resolve_canonical(
     default_confidence: float,
     default_reason: str,
 ) -> Tuple[str, float, str]:
-    """Map an extracted candidate to canonical/alias if known."""
+    """Map an extracted candidate to canonical/alias if known (including Trad/Simp fold)."""
     key = _normalize(candidate).casefold()
     if key in index.canonical:
         return index.canonical[key], 1.0, "匹配已有作者目录"
     if key in index.aliases:
         return index.aliases[key], 0.95, "命中作者别名"
+    sc_key = _sc_fold(candidate)
+    if sc_key in index.sc_canonical:
+        return index.sc_canonical[sc_key], 0.98, "繁简归一化匹配已有作者目录"
+    if sc_key in index.sc_aliases:
+        return index.sc_aliases[sc_key], 0.95, "繁简归一化命中作者别名"
     return candidate, default_confidence, default_reason
 
 
@@ -542,7 +845,11 @@ def _rules_file_path(config: OrganizeConfig) -> str:
 
 def _load_rules(config: OrganizeConfig) -> Dict[str, Dict[str, str]]:
     path = _rules_file_path(config)
-    rules: Dict[str, Dict[str, str]] = {"author_aliases": {}, "channel_authors": {}}
+    rules: Dict[str, Dict[str, str]] = {
+        "author_aliases": {},
+        "channel_authors": {},
+        "pattern_rules": {},
+    }
     if not os.path.isfile(path):
         return rules
     try:
@@ -553,7 +860,7 @@ def _load_rules(config: OrganizeConfig) -> Dict[str, Dict[str, str]]:
         return rules
     if not isinstance(raw, dict):
         return rules
-    for section in ("author_aliases", "channel_authors"):
+    for section in ("author_aliases", "channel_authors", "pattern_rules"):
         mapping = raw.get(section)
         if isinstance(mapping, dict):
             rules[section] = {
@@ -582,10 +889,27 @@ def _build_author_index(config: OrganizeConfig) -> _AuthorIndex:
         if not os.path.isdir(root):
             continue
         for name in sorted(os.listdir(root)):
-            if name.startswith("."):
+            if _is_excluded_author_dir(name, config):
                 continue
             if os.path.isdir(os.path.join(root, name)):
-                index.canonical.setdefault(_normalize(name).casefold(), name)
+                norm_key = _normalize(name).casefold()
+                index.canonical.setdefault(norm_key, name)
+                index.sc_canonical.setdefault(_sc_fold(name), name)
+
+    # Derive unambiguous sub-aliases from compound directory names (e.g. 阿软Aruan -> 阿软, Aruan).
+    compound_counts: Dict[str, List[str]] = {}
+    for canonical in index.canonical.values():
+        for sub in _derive_compound_aliases(canonical):
+            sub_key = _normalize(sub).casefold()
+            if sub_key in index.canonical:
+                continue
+            targets = compound_counts.setdefault(sub_key, [])
+            if canonical not in targets:
+                targets.append(canonical)
+    for sub_key, targets in compound_counts.items():
+        if len(targets) == 1:
+            index.aliases.setdefault(sub_key, targets[0])
+            index.sc_aliases.setdefault(_sc_fold(sub_key), targets[0])
 
     saved_rules = _load_rules(config)
     merged_aliases = dict(config.author_aliases or {})
@@ -595,6 +919,7 @@ def _build_author_index(config: OrganizeConfig) -> _AuthorIndex:
         canonical_name = _normalize(canonical)
         if alias_key and canonical_name:
             index.aliases[alias_key] = canonical_name
+            index.sc_aliases[_sc_fold(alias)] = canonical_name
 
     merged_channels = dict(config.channel_authors or {})
     merged_channels.update(saved_rules.get("channel_authors", {}))
@@ -603,6 +928,18 @@ def _build_author_index(config: OrganizeConfig) -> _AuthorIndex:
         canonical_name = _normalize(canonical)
         if channel_key and canonical_name:
             index.channel_authors[channel_key] = canonical_name
+
+    merged_patterns = dict(config.pattern_rules or {})
+    merged_patterns.update(saved_rules.get("pattern_rules", {}))
+    for raw_pattern, canonical in merged_patterns.items():
+        canonical_name = _normalize(canonical)
+        if not raw_pattern or not canonical_name:
+            continue
+        try:
+            compiled = re.compile(raw_pattern, re.I)
+            index.pattern_rules.append((compiled, raw_pattern, canonical_name))
+        except re.error as exc:
+            logger.warning("Invalid organize pattern_rule %r: %s", raw_pattern, exc)
 
     if config.auto_learn_aliases and not config.remote_mount_mode and MutagenFile is not None:
         _learn_aliases_from_directories(config, index)
@@ -618,15 +955,19 @@ def _known_authors(config: OrganizeConfig, entries: List[dict]) -> List[str]:
             if not os.path.isdir(root):
                 continue
             for name in sorted(os.listdir(root)):
-                if not name.startswith(".") and os.path.isdir(os.path.join(root, name)):
+                if not _is_excluded_author_dir(name, config) and os.path.isdir(
+                    os.path.join(root, name)
+                ):
                     known.setdefault(_normalize(name).casefold(), name)
 
     saved_rules = _load_rules(config)
     for mapping in (
         config.author_aliases or {},
         config.channel_authors or {},
+        config.pattern_rules or {},
         saved_rules.get("author_aliases", {}),
         saved_rules.get("channel_authors", {}),
+        saved_rules.get("pattern_rules", {}),
     ):
         for canonical in mapping.values():
             name = _normalize(canonical)
@@ -678,11 +1019,9 @@ def _resolve_audio_author(
 ) -> Tuple[str, float, str]:
     candidates = _audio_author_candidates(tags, markers)
     for candidate in candidates:
-        key = candidate.casefold()
-        if key in index.canonical:
-            return index.canonical[key], 1.0, "匹配已有作者目录"
-        if key in index.aliases:
-            return index.aliases[key], 0.95, "命中作者别名"
+        resolved, conf, reason = _resolve_canonical(candidate, index, 0.8, "使用标签作者")
+        if conf >= 0.95:
+            return resolved, conf, reason
     if candidates:
         return candidates[0], 0.8, "使用标签作者"
     return "", 0.0, "标签中没有可用作者"
@@ -691,53 +1030,127 @@ def _resolve_audio_author(
 def _match_existing_author(
     stem: str, index: _AuthorIndex
 ) -> Optional[Tuple[str, float, str]]:
-    normalized_stem = _normalize(stem)
+    normalized_stem = _normalize(stem).lstrip("#")
     if not normalized_stem:
         return None
+    folded_stem = _sc_fold(normalized_stem)
 
-    lookup: List[Tuple[str, str, float, str]] = []
+    lookup: List[Tuple[str, str, str, float, str]] = []
     for canonical in index.canonical.values():
-        lookup.append((_normalize(canonical), canonical, 1.0, "匹配已有作者目录"))
+        norm_c = _normalize(canonical)
+        lookup.append((norm_c, _sc_fold(canonical), canonical, 1.0, "匹配已有作者目录"))
     for alias_key, canonical in index.aliases.items():
         if alias_key not in index.canonical:
-            lookup.append((alias_key, canonical, 0.95, "文件名命中作者别名"))
+            lookup.append((alias_key, _sc_fold(alias_key), canonical, 0.95, "文件名命中作者别名"))
 
     # Match longer names first so short names do not shadow longer ones.
-    lookup.sort(key=lambda item: (len(item[0]), item[2]), reverse=True)
-    for pattern_text, canonical, confidence, reason in lookup:
+    lookup.sort(key=lambda item: (len(item[0]), item[3]), reverse=True)
+    for pattern_text, folded_pat, canonical, confidence, reason in lookup:
         if not pattern_text:
             continue
-        name = re.escape(pattern_text)
-        if re.match(name + r"(?:$|[\s\-–—_·.|\[【(（])", normalized_stem, re.I):
-            return canonical, confidence, reason
-        if re.search(r"[\[【(（]\s*" + name + r"\s*[\]】)）]", normalized_stem, re.I):
-            return canonical, confidence, reason
-        if re.search(r"[\s\-–—_·.|]" + name + r"$", normalized_stem, re.I):
-            return canonical, confidence, reason
+        is_latin_only = bool(re.fullmatch(r"[A-Za-z0-9]+", pattern_text))
+        for target_stem, pat in ((normalized_stem, pattern_text), (folded_stem, folded_pat)):
+            if not pat:
+                continue
+            name = re.escape(pat)
+            # 1) Start of stem (also supports Author25_9_25 date suffix)
+            if re.match(
+                name + r"(?:$|[\s\-–—_·.|\[【(（]|\d{2,4}[_\-.]\d{1,2})",
+                target_stem,
+                re.I,
+            ):
+                return canonical, confidence, reason
+            # 2) Inside brackets (exact or prefix like 【黑銀夜烏_Karasu_Ch_】)
+            if re.search(
+                r"[\[【(（]\s*" + name + r"(?:[\s_／/|]|[\]】)）])",
+                target_stem,
+                re.I,
+            ):
+                return canonical, confidence, reason
+            # 3) Trailing author after separator (e.g. 兔女郎——轩子, ... 露姆ルム)
+            if re.search(r"[\s\-–—_·.|]" + name + r"$", target_stem, re.I):
+                return canonical, confidence, reason
+            # 4) Mid-string bounded token (require >=2 CJK or >=3 Latin to avoid false positives)
+            if (is_latin_only and len(pat) >= 3) or (not is_latin_only and len(pat) >= 2):
+                if re.search(
+                    r"(?:^|[\s\-–—_·.|#\[【(（])" + name + r"(?:$|[\s\-–—_·.|\]】)）])",
+                    target_stem,
+                    re.I,
+                ):
+                    return canonical, confidence, reason
     return None
 
 
 def _resolve_filename_author(
     path: str, index: _AuthorIndex, markers: List[str]
 ) -> Tuple[str, float, str]:
+    filename = os.path.basename(path)
+    raw_stem = os.path.splitext(filename)[0]
+
+    # 0) Explicit user-defined regex pattern rules (highest priority for style templates).
+    for compiled, _, canonical in index.pattern_rules:
+        if compiled.search(filename) or compiled.search(raw_stem):
+            return _resolve_canonical(canonical, index, 0.95, "命中命名模板规则")
+
     # Keep brackets while parsing: they carry the author marker structure.
-    stem = _strip_source_markers(os.path.splitext(os.path.basename(path))[0], markers)
+    stem = _strip_source_markers(raw_stem, markers)
     cleaned_stem = _strip_leading_noise(stem, markers)
 
+    # 1) R_E_STUDIO template: "ASMR <Author> R_E_STUDIO <Title>" or "Record <Author> R_E_STUDIO ..."
+    for probe in (stem, cleaned_stem):
+        re_studio = _RE_STUDIO_RE.match(probe)
+        if re_studio:
+            raw_cand = re.sub(r"(?:^|[\s\-_]+)record(?:$|[\s\-_]+)", " ", re_studio.group(1), flags=re.I)
+            candidate = clean_author(raw_cand, markers)
+            if _is_valid_author(candidate):
+                return _resolve_canonical(candidate, index, 0.9, "命中 R_E_STUDIO 模板")
+
+    # 2) Existing canonical authors / aliases anywhere in filename.
     for probe in (stem, cleaned_stem):
         matched = _match_existing_author(probe, index)
         if matched:
             return matched
 
-    # Scan all bracketed blocks and skip noise tags like [1080P] / 【中字】.
+    # 3) Trailing "——Author" (e.g. "兔女郎&耳边禁区——轩子")
+    trailing_dash = _TRAILING_DASH_AUTHOR_RE.search(stem)
+    if trailing_dash:
+        candidate = clean_author(trailing_dash.group(1), markers)
+        if _is_valid_author(candidate):
+            return _resolve_canonical(candidate, index, 0.8, "文件名末尾破折号作者")
+
+    # 4) Trailing bracket "【Author】" or "【Author／Group】" (when not a noise tag)
+    trailing_br = _TRAILING_BRACKET_RE.search(stem)
+    if trailing_br and trailing_br.start() > 0:
+        inner_raw = trailing_br.group(1)
+        if not _BRACKET_NOISE_HINT_RE.search(inner_raw):
+            first_part = re.split(r"[／/|]", inner_raw)[0]
+            candidate = clean_author(first_part, markers)
+            if _is_valid_author(candidate):
+                return _resolve_canonical(candidate, index, 0.8, "文件名末尾括号作者")
+
+    # 5) Scan remaining bracketed blocks and skip noise/cosplay-tag brackets.
     for match in _ANY_BRACKET_RE.finditer(stem):
         remainder = (stem[: match.start()] + " " + stem[match.end() :]).strip(" -_·.|")
         if not remainder:
             continue
-        candidate = clean_author(match.group(1), markers)
+        inner_raw = match.group(1)
+        if _BRACKET_NOISE_HINT_RE.search(inner_raw):
+            continue
+        # Skip cosplay/costume tag brackets in "【白贞德】嗷呜+甜耳+足音" multi-plus templates.
+        if match.start() == 0 and remainder.count("+") >= 2:
+            continue
+        candidate = clean_author(inner_raw, markers)
         if _is_valid_author(candidate):
             return _resolve_canonical(candidate, index, 0.8, "文件名作者标记")
 
+    # 6) Leading "#Author ..." hashtag prefix (e.g. "#酥酥学姐 充电专属 ...")
+    hash_prefix = re.match(r"^#([^\s\-–—_·.|/\\\[\]【】()（）]{2,24})[\s\-–—_]+", cleaned_stem)
+    if hash_prefix:
+        candidate = clean_author(hash_prefix.group(1), markers)
+        if _is_valid_author(candidate):
+            return _resolve_canonical(candidate, index, 0.75, "文件名标签作者前缀")
+
+    # 7) Standard "Author - Title" prefix
     dashed = re.match(r"^(.{1,60}?)\s*[-–—]\s+\S", cleaned_stem)
     if dashed:
         candidate = clean_author(dashed.group(1), markers)
@@ -745,6 +1158,36 @@ def _resolve_filename_author(
             return _resolve_canonical(candidate, index, 0.7, "文件名作者前缀")
 
     return "", 0.0, "文件名中无法确认作者"
+
+
+def _classify_style_group(filename: str, markers: List[str]) -> Tuple[str, str]:
+    """Return ``(style_group_label, suggested_regex_pattern)`` for grouping unresolved media."""
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    cleaned = _strip_leading_noise(_strip_source_markers(stem, markers), markers)
+
+    if re.search(r"^音频[_\s\-]+(?:ASMR|KU100).*Hi_?Res", stem, re.I) or "Hi_Res无损音质" in stem:
+        return "模板: 音频_ASMR｜Hi_Res无损", r"^音频[_\s\-]+(?:ASMR|KU100).*Hi_?Res"
+    if re.match(r"^ASMR(?:剧情|自用)", stem, re.I):
+        return "模板: ASMR剧情/自用【Hires】", r"^ASMR(?:剧情|自用)"
+    if re.match(r"^第[一二三四五六七八九十\d]+弹[_\s]*上舰视频", stem):
+        return "模板: 第N弹_上舰视频", r"^第[一二三四五六七八九十\d]+弹[_\s]*上舰视频"
+    if re.match(r"^【[^】]+】.+\+.+", stem):
+        return "模板: 【角色/穿搭】+触发合集", r"^【[^】]+】.+\+.+"
+    series_match = _SERIES_CHAPTER_RE.match(cleaned)
+    if series_match:
+        prefix = series_match.group(1).strip(" -_")
+        return f"系列: {prefix}", rf"^{re.escape(prefix)}[_\s\-]+(?:ch|ep|part)"
+    if (
+        _HEX_HASH_STEM_RE.match(cleaned)
+        or _UUID_STEM_RE.match(cleaned)
+        or _VIDEO_TIMESTAMP_RE.match(cleaned)
+        or _NUMBER_RE.match(cleaned)
+        or _MONTH_DAY_RE.match(cleaned)
+    ):
+        return "无序哈希/日期录屏", ""
+    if re.match(r"^(?:抓挠|🖤|🩵|🩶)", stem):
+        return "纯触发词短标题", ""
+    return "", ""
 
 
 def _resolve_video_author(
@@ -1083,6 +1526,9 @@ def _build_entry(
                 reason = "命中频道默认作者"
                 break
 
+    style_group, suggested_pattern = _classify_style_group(
+        filename, config.source_markers
+    )
     entry = {
         "id": "",
         "source": source,
@@ -1099,6 +1545,8 @@ def _build_entry(
         "tag_changes": {},
         "chat_title": meta.get("chat_title", ""),
         "channel_folder": channel_folder,
+        "style_group": style_group,
+        "suggested_pattern": suggested_pattern,
         "backup": "",
         "message": "",
     }
@@ -1309,6 +1757,7 @@ def get_plan(config: Optional[OrganizeConfig] = None, rebuild: bool = True) -> d
             "fallback_move_on_tag_error": config.fallback_move_on_tag_error,
             "remote_mount_mode": config.remote_mount_mode,
             "verify_target_mode": _effective_verify_mode(config),
+            "ffmpeg_available": bool(shutil.which("ffmpeg")),
         },
         "known_authors": _known_authors(config, entries),
         "entries": entries,
@@ -1725,6 +2174,8 @@ def execute_plan(
     executed = sum(1 for entry in results if entry["status"] == "done")
     failed = sum(1 for entry in results if entry["status"] == "failed")
     skipped = sum(1 for entry in results if entry["status"] == "skipped")
+    if executed > 0:
+        media_server.trigger_refresh_async()
     return {
         "ok": failed == 0,
         "message": f"执行完成：成功 {executed}，失败 {failed}，跳过 {skipped}",
@@ -1875,6 +2326,9 @@ def start_execute_plan(
                     )
                 final_msg = _exec_state["message"]
                 final_ok = _exec_state["ok"]
+                final_done = _exec_state["done"]
+            if final_done > 0:
+                media_server.trigger_refresh_async()
             notifier.send_notification_async(
                 "媒体整理完成" if final_ok else "媒体整理完成（存在失败）",
                 final_msg,
@@ -2005,6 +2459,120 @@ def update_entry_author(
     }
 
 
+def bulk_update_entries_author(
+    entry_ids: List[str],
+    author: str,
+    *,
+    save_pattern: str = "",
+    save_channel_rule: bool = False,
+    config: Optional[OrganizeConfig] = None,
+) -> dict:
+    """Batch-assign an author to multiple planned entries and optionally save a pattern rule."""
+    config = config or _config
+    if not config.enable or not config.sync_root:
+        return {
+            "ok": False,
+            "message": "整理功能未启用或未配置 sync_root",
+            "updated": 0,
+            "propagated": 0,
+            "plan": get_plan(config, rebuild=False),
+        }
+
+    id_set = {str(eid).strip() for eid in (entry_ids or []) if str(eid).strip()}
+    if not id_set:
+        return {
+            "ok": False,
+            "message": "请至少选择一个待整理条目",
+            "updated": 0,
+            "propagated": 0,
+            "plan": get_plan(config, rebuild=False),
+        }
+
+    new_author = _normalize(author)
+    pattern_clean = (save_pattern or "").strip()
+    compiled_pat = None
+    if pattern_clean:
+        try:
+            compiled_pat = re.compile(pattern_clean, re.I)
+        except re.error as exc:
+            return {
+                "ok": False,
+                "message": f"命名模板正则无效: {exc}",
+                "updated": 0,
+                "propagated": 0,
+                "plan": get_plan(config, rebuild=False),
+            }
+
+    updated = 0
+    propagated = 0
+    touched_channels = set()
+    saved_notes: List[str] = []
+
+    with _plan_lock:
+        for item in _plan_entries:
+            if item["id"] in id_set and item["status"] == "planned":
+                if new_author:
+                    _apply_author(config, item, new_author, 1.0, "批量手动指定作者")
+                else:
+                    _apply_author(config, item, "", 0.0, "已重置为未整理")
+                updated += 1
+                if item.get("channel_folder"):
+                    touched_channels.add(item["channel_folder"])
+
+        if updated == 0:
+            return {
+                "ok": False,
+                "message": "未找到可修改的待执行条目",
+                "updated": 0,
+                "propagated": 0,
+                "plan": get_plan(config, rebuild=False),
+            }
+
+        rules_changed = False
+        if new_author and (pattern_clean or (save_channel_rule and len(touched_channels) == 1)):
+            rules = _load_rules(config)
+            if pattern_clean:
+                rules["pattern_rules"][pattern_clean] = new_author
+                rules_changed = True
+                saved_notes.append(f"命名模板 {pattern_clean} → {new_author}")
+            if save_channel_rule and len(touched_channels) == 1:
+                ch_folder = next(iter(touched_channels))
+                rules["channel_authors"][ch_folder] = new_author
+                rules_changed = True
+                saved_notes.append(f"频道「{ch_folder}」默认作者")
+            if rules_changed:
+                _save_rules(config, rules)
+
+        if compiled_pat is not None and new_author:
+            for other in _plan_entries:
+                if other["status"] != "planned" or other["author"]:
+                    continue
+                fname = other.get("filename", "")
+                stem = os.path.splitext(fname)[0]
+                if compiled_pat.search(fname) or compiled_pat.search(stem):
+                    _apply_author(config, other, new_author, 0.95, "命中命名模板规则")
+                    propagated += 1
+
+    _persist_plan(config)
+    msg = (
+        f"已将 {updated} 项归类到「{new_author}」"
+        if new_author
+        else f"已将 {updated} 项重置为未整理"
+    )
+    if saved_notes:
+        msg += f"（已保存：{'、'.join(saved_notes)}）"
+    if propagated:
+        msg += f"，并自动同步命中其余 {propagated} 项"
+
+    return {
+        "ok": True,
+        "message": msg,
+        "updated": updated,
+        "propagated": propagated,
+        "plan": get_plan(config, rebuild=False),
+    }
+
+
 def get_entry_source_path(entry_id: str) -> Optional[Tuple[str, str]]:
     """Return ``(file_path, kind)`` for an existing plan entry for safe preview streaming."""
     with _plan_lock:
@@ -2018,6 +2586,188 @@ def get_entry_source_path(entry_id: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+def _thumb_cache_dir(config: OrganizeConfig) -> str:
+    return os.path.join(os.path.dirname(_plan_file_path(config)), "thumb_cache")
+
+
+def _extract_audio_cover(path: str) -> Optional[Tuple[bytes, str]]:
+    """Extract embedded cover image from MP3/FLAC/M4A files via mutagen."""
+    if MutagenFile is None:
+        return None
+    try:
+        audio = MutagenFile(path)
+    except Exception:
+        return None
+    if audio is None:
+        return None
+
+    # 1) FLAC pictures
+    pictures = getattr(audio, "pictures", None)
+    if pictures:
+        pic = pictures[0]
+        if getattr(pic, "data", None):
+            return bytes(pic.data), (getattr(pic, "mime", "") or "image/jpeg")
+
+    tags = getattr(audio, "tags", None)
+    if tags is None:
+        return None
+
+    # 2) ID3 APIC frames (MP3 / AIFF)
+    for key in list(tags.keys()):
+        if str(key).startswith("APIC"):
+            frame = tags.get(key)
+            if frame is not None and getattr(frame, "data", None):
+                return bytes(frame.data), (getattr(frame, "mime", "") or "image/jpeg")
+
+    # 3) MP4/M4A covr atom
+    covr = tags.get("covr")
+    if covr:
+        first = covr[0]
+        raw = bytes(first)
+        if raw:
+            mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+            return raw, mime
+
+    return None
+
+
+def _probe_video_duration(path: str) -> Optional[float]:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        val = float((proc.stdout or "").strip())
+        return val if val > 0 else None
+    except Exception:
+        return None
+
+
+def _extract_video_keyframe(path: str, slot: int = 0) -> Optional[bytes]:
+    """Extract a 320px-wide JPEG keyframe from a video using ffmpeg fast-seek."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+
+    slot = max(0, min(int(slot), 2))
+    duration = _probe_video_duration(path)
+    if duration and duration > 4:
+        ratios = (0.04, 0.22, 0.55)
+        seek_sec = max(0.5, min(duration - 1.0, duration * ratios[slot]))
+    else:
+        fallbacks = (1.5, 25.0, 90.0)
+        seek_sec = fallbacks[slot]
+
+    def _run_ffmpeg(ts: float) -> Optional[bytes]:
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{ts:.2f}",
+                    "-i",
+                    path,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=320:-2",
+                    "-q:v",
+                    "6",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=12,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 200:
+                return proc.stdout
+        except Exception:
+            return None
+        return None
+
+    data = _run_ffmpeg(seek_sec)
+    if data is None and seek_sec > 0:
+        data = _run_ffmpeg(0.0)
+    return data
+
+
+def get_entry_thumbnail(
+    entry_id: str,
+    slot: int = 0,
+    config: Optional[OrganizeConfig] = None,
+) -> Optional[Tuple[bytes, str]]:
+    """Return cached or freshly extracted ``(image_bytes, mime_type)`` for a plan entry."""
+    config = config or _config
+    found = get_entry_source_path(entry_id)
+    if not found:
+        return None
+    file_path, kind = found
+    slot = max(0, min(int(slot), 2)) if kind == "video" else 0
+
+    try:
+        st = os.stat(file_path)
+        sig = f"{os.path.abspath(file_path)}|{st.st_size}|{int(st.st_mtime)}|{slot}"
+    except OSError:
+        return None
+
+    cache_dir = _thumb_cache_dir(config)
+    cache_key = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:20]
+    cache_jpg = os.path.join(cache_dir, f"{cache_key}.jpg")
+    cache_png = os.path.join(cache_dir, f"{cache_key}.png")
+    for cached_path, mime in ((cache_jpg, "image/jpeg"), (cache_png, "image/png")):
+        if os.path.isfile(cached_path) and os.path.getsize(cached_path) > 0:
+            try:
+                with open(cached_path, "rb") as fh:
+                    return fh.read(), mime
+            except OSError:
+                pass
+
+    extracted: Optional[Tuple[bytes, str]] = None
+    if kind == "audio":
+        extracted = _extract_audio_cover(file_path)
+    else:
+        raw_jpg = _extract_video_keyframe(file_path, slot=slot)
+        if raw_jpg:
+            extracted = (raw_jpg, "image/jpeg")
+
+    if not extracted:
+        return None
+
+    img_bytes, mime = extracted
+    target_cache = cache_png if "png" in mime.lower() else cache_jpg
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp_path = target_cache + ".tmp"
+        with open(tmp_path, "wb") as fh:
+            fh.write(img_bytes)
+        os.replace(tmp_path, target_cache)
+    except OSError:
+        pass
+    return img_bytes, mime
+
+
 def get_rules(config: Optional[OrganizeConfig] = None) -> dict:
     """Return saved user rules alongside config.yaml defaults."""
     config = config or _config
@@ -2025,8 +2775,10 @@ def get_rules(config: Optional[OrganizeConfig] = None) -> dict:
     return {
         "author_aliases": saved.get("author_aliases", {}),
         "channel_authors": saved.get("channel_authors", {}),
+        "pattern_rules": saved.get("pattern_rules", {}),
         "config_author_aliases": dict(config.author_aliases or {}),
         "config_channel_authors": dict(config.channel_authors or {}),
+        "config_pattern_rules": dict(config.pattern_rules or {}),
         "source_markers": list(config.source_markers or []),
     }
 
@@ -2037,16 +2789,18 @@ def upsert_rule(
     value: str,
     config: Optional[OrganizeConfig] = None,
 ) -> dict:
-    """Add or update an author alias or channel default author rule."""
+    """Add or update an author alias, channel default author, or filename regex rule."""
     config = config or _config
     section_map = {
         "author_alias": "author_aliases",
         "author_aliases": "author_aliases",
         "channel_author": "channel_authors",
         "channel_authors": "channel_authors",
+        "pattern_rule": "pattern_rules",
+        "pattern_rules": "pattern_rules",
     }
     section = section_map.get((rule_type or "").strip())
-    clean_key = _normalize(key)
+    clean_key = (key or "").strip() if section == "pattern_rules" else _normalize(key)
     clean_value = _normalize(value)
     if not section:
         return {"ok": False, "message": "无效的规则类型", "rules": get_rules(config)}
@@ -2054,6 +2808,15 @@ def upsert_rule(
         return {"ok": False, "message": "规则键和目标作者不能为空", "rules": get_rules(config)}
     if section == "author_aliases" and clean_key.casefold() == clean_value.casefold():
         return {"ok": False, "message": "别名与正式作者不能相同", "rules": get_rules(config)}
+    if section == "pattern_rules":
+        try:
+            re.compile(clean_key, re.I)
+        except re.error as exc:
+            return {
+                "ok": False,
+                "message": f"正则表达式语法错误: {exc}",
+                "rules": get_rules(config),
+            }
 
     rules = _load_rules(config)
     rules[section][clean_key] = clean_value
@@ -2073,13 +2836,15 @@ def delete_rule(
     key: str,
     config: Optional[OrganizeConfig] = None,
 ) -> dict:
-    """Delete a persisted author alias or channel default author rule."""
+    """Delete a persisted author alias, channel default author, or regex pattern rule."""
     config = config or _config
     section_map = {
         "author_alias": "author_aliases",
         "author_aliases": "author_aliases",
         "channel_author": "channel_authors",
         "channel_authors": "channel_authors",
+        "pattern_rule": "pattern_rules",
+        "pattern_rules": "pattern_rules",
     }
     section = section_map.get((rule_type or "").strip())
     if not section or not key:
@@ -2337,3 +3102,277 @@ def cleanup_backups(
         "freed_size": freed_size,
         "backups": list_backups(config),
     }
+
+
+def _trusted_canonical_authors(config: OrganizeConfig) -> set:
+    """Return lowercased canonical authors that already exist in library dirs or explicit rules."""
+    trusted = set()
+    if config.sync_root:
+        for sub_dir in (config.audio_dir, config.video_dir):
+            root = os.path.join(config.sync_root, sub_dir)
+            if not os.path.isdir(root):
+                continue
+            for name in os.listdir(root):
+                if not _is_excluded_author_dir(name, config) and os.path.isdir(
+                    os.path.join(root, name)
+                ):
+                    norm = _normalize(name).casefold()
+                    if norm:
+                        trusted.add(norm)
+
+    saved_rules = _load_rules(config)
+    for mapping in (
+        config.author_aliases or {},
+        config.channel_authors or {},
+        config.pattern_rules or {},
+        saved_rules.get("author_aliases", {}),
+        saved_rules.get("channel_authors", {}),
+        saved_rules.get("pattern_rules", {}),
+    ):
+        for canonical in mapping.values():
+            norm = _normalize(canonical).casefold()
+            if norm:
+                trusted.add(norm)
+    return trusted
+
+
+def select_auto_organize_entry_ids(
+    plan: dict,
+    config: Optional[OrganizeConfig] = None,
+) -> List[str]:
+    """Select only high-confidence, conflict-free planned entries safe for auto-organizing.
+
+    By default (``auto_organize_existing_only=True``), entries whose author does
+    not match an existing library directory or explicit saved rule are held back
+    for manual review to avoid creating spurious folders for untagged media.
+    """
+    config = config or _config
+    min_conf = float(getattr(config, "auto_organize_min_confidence", 0.95))
+    existing_only = bool(getattr(config, "auto_organize_existing_only", True))
+    trusted = _trusted_canonical_authors(config) if existing_only else set()
+
+    selected: List[str] = []
+    for entry in plan.get("entries") or []:
+        if entry.get("status") != "planned":
+            continue
+        if entry.get("action") != "move":
+            continue
+        if entry.get("conflict"):
+            continue
+        author = _normalize(entry.get("author", ""))
+        if not author:
+            continue
+        if float(entry.get("confidence") or 0.0) < min_conf:
+            continue
+        if existing_only and author.casefold() not in trusted:
+            continue
+        selected.append(entry["id"])
+    return selected
+
+
+def get_scheduler_status() -> dict:
+    """Return a snapshot of the auto-organize / backup-cleanup scheduler."""
+    with _scheduler_lock:
+        return dict(_scheduler_state)
+
+
+def run_scheduled_maintenance(
+    *,
+    config: Optional[OrganizeConfig] = None,
+    force_organize: bool = False,
+    force_cleanup: bool = False,
+) -> dict:
+    """Execute one cycle of conservative auto-organizing and/or expired backup cleanup."""
+    config = config or _config
+    now = time.time()
+
+    with _exec_lock:
+        if _exec_state["running"]:
+            return {
+                "ok": False,
+                "message": "已有手动整理任务正在执行，本次自动维护已跳过",
+                "organized": 0,
+                "held_for_review": 0,
+                "cleaned_batches": 0,
+                "freed_size": "0 B",
+                "status": get_scheduler_status(),
+            }
+
+    if not _scheduler_lock.acquire(blocking=False):
+        return {
+            "ok": False,
+            "message": "自动维护任务正在执行中，请稍候",
+            "organized": 0,
+            "held_for_review": 0,
+            "cleaned_batches": 0,
+            "freed_size": "0 B",
+            "status": get_scheduler_status(),
+        }
+
+    organized_count = 0
+    held_for_review = 0
+    cleaned_batches = 0
+    freed_size = "0 B"
+    notes: List[str] = []
+    overall_ok = True
+
+    try:
+        _scheduler_state["running"] = True
+        do_organize = force_organize or bool(config.auto_organize_enable)
+        do_cleanup = force_cleanup or bool(config.auto_backup_cleanup_enable)
+
+        if do_organize:
+            if not config.enable or not config.sync_root:
+                overall_ok = False
+                notes.append("整理功能未启用或未配置 sync_root")
+            else:
+                mount_health = check_mount_health(config)
+                if not mount_health["ok"]:
+                    overall_ok = False
+                    notes.append(f"挂载异常已阻断：{mount_health['error']}")
+                    notifier.send_notification_async(
+                        "CD2 挂载异常阻断自动整理",
+                        mount_health["error"],
+                        event="mount_blocked",
+                        level="error",
+                        cooldown_key=f"mount_blocked:{config.sync_root}",
+                    )
+                else:
+                    plan = build_plan(config)
+                    planned_moves = [
+                        e
+                        for e in plan.get("entries") or []
+                        if e.get("status") == "planned" and e.get("action") == "move"
+                    ]
+                    eligible_ids = select_auto_organize_entry_ids(plan, config)
+                    held_for_review = max(0, len(planned_moves) - len(eligible_ids))
+                    if eligible_ids:
+                        exec_res = execute_plan(config, entry_ids=eligible_ids)
+                        organized_count = sum(
+                            1
+                            for item in exec_res.get("results") or []
+                            if item.get("status") == "done"
+                        )
+                        failed_count = sum(
+                            1
+                            for item in exec_res.get("results") or []
+                            if item.get("status") == "failed"
+                        )
+                        if failed_count > 0:
+                            overall_ok = False
+                        note = f"自动归档 {organized_count} 项高置信媒体"
+                        if failed_count:
+                            note += f"（失败 {failed_count} 项）"
+                        if held_for_review:
+                            note += f"，保留 {held_for_review} 项待人工确认"
+                        notes.append(note)
+                        if organized_count > 0 or failed_count > 0:
+                            notifier.send_notification_async(
+                                "高置信自动整理完成" if failed_count == 0 else "自动整理完成（存在失败）",
+                                note,
+                                event="organize_complete",
+                                level="info" if failed_count == 0 else "warning",
+                            )
+                    else:
+                        notes.append(
+                            f"无满足高置信条件的可归档项（保留 {held_for_review} 项待人工确认）"
+                            if held_for_review
+                            else "无待整理媒体"
+                        )
+            _scheduler_state["last_organize_at"] = now
+
+        if do_cleanup:
+            if config.sync_root or os.path.isabs(config.backup_dir):
+                clean_res = cleanup_backups(
+                    older_than_days=config.auto_backup_retention_days,
+                    config=config,
+                )
+                cleaned_batches = int(clean_res.get("removed_batches") or 0)
+                freed_size = str(clean_res.get("freed_size") or "0 B")
+                if cleaned_batches > 0:
+                    notes.append(f"清理 {cleaned_batches} 个过期备份（释放 {freed_size}）")
+                elif force_cleanup:
+                    notes.append(
+                        f"无超过 {config.auto_backup_retention_days} 天的过期备份"
+                    )
+            _scheduler_state["last_cleanup_at"] = now
+
+        summary_msg = "；".join(notes) if notes else "未启用自动整理或自动清理"
+        _scheduler_state.update(
+            {
+                "last_run_at": now,
+                "last_ok": overall_ok,
+                "last_message": summary_msg,
+                "last_organized": organized_count,
+                "last_held_for_review": held_for_review,
+                "last_cleaned_batches": cleaned_batches,
+                "last_freed_size": freed_size,
+            }
+        )
+        return {
+            "ok": overall_ok,
+            "message": summary_msg,
+            "organized": organized_count,
+            "held_for_review": held_for_review,
+            "cleaned_batches": cleaned_batches,
+            "freed_size": freed_size,
+            "status": dict(_scheduler_state),
+            "plan": get_plan(config, rebuild=False),
+        }
+    finally:
+        _scheduler_state["running"] = False
+        _scheduler_lock.release()
+
+
+def start_scheduler(poll_seconds: float = 60.0) -> None:
+    """Start the background daemon scheduler for auto-organize & backup cleanup."""
+    global _scheduler_thread
+    with _scheduler_lock:
+        if _scheduler_thread is not None and _scheduler_thread.is_alive():
+            return
+        _scheduler_stop.clear()
+        _scheduler_state["scheduler_active"] = True
+
+    def _loop() -> None:
+        interval = max(5.0, float(poll_seconds))
+        while not _scheduler_stop.wait(interval):
+            try:
+                cfg = get_config()
+                now = time.time()
+                with _scheduler_lock:
+                    last_org = _scheduler_state["last_organize_at"]
+                    last_clean = _scheduler_state["last_cleanup_at"]
+
+                org_due = (
+                    bool(cfg.enable)
+                    and bool(cfg.sync_root)
+                    and bool(cfg.auto_organize_enable)
+                    and (now - last_org >= max(5, int(cfg.auto_organize_interval_minutes)) * 60)
+                )
+                cleanup_due = (
+                    bool(cfg.auto_backup_cleanup_enable)
+                    and (bool(cfg.sync_root) or os.path.isabs(cfg.backup_dir))
+                    and (now - last_clean >= 6 * 3600)
+                )
+                if org_due or cleanup_due:
+                    run_scheduled_maintenance(
+                        config=cfg,
+                        force_organize=org_due,
+                        force_cleanup=cleanup_due,
+                    )
+            except Exception as exc:
+                logger.warning("Auto-organize scheduler tick error: %s", exc)
+
+    _scheduler_thread = threading.Thread(
+        target=_loop, name="organize_scheduler", daemon=True
+    )
+    _scheduler_thread.start()
+
+
+def stop_scheduler() -> None:
+    """Stop the background auto-organize scheduler."""
+    global _scheduler_thread
+    _scheduler_stop.set()
+    with _scheduler_lock:
+        _scheduler_state["scheduler_active"] = False
+        _scheduler_thread = None

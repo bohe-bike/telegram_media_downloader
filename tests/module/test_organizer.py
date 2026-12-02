@@ -620,3 +620,149 @@ class OrganizerTestCase(unittest.TestCase):
             os.path.exists(os.path.join(self.sync_root, "mp4", "Alice", "Alice - renamed_copy.mp4"))
         )
         self.assertIn("跨文件名内容完全重复", res2["results"][0]["message"])
+
+    def test_conservative_auto_organize_only_moves_existing_high_conf(self):
+        # Pre-create existing canonical author directory "Alice".
+        os.makedirs(os.path.join(self.sync_root, "mp4", "Alice"), exist_ok=True)
+        # 1) High-conf existing author -> SHOULD be auto-moved.
+        known_vid = self._touch(
+            os.path.join(self.downloads, "Alice - midnight.mp4"), b"known-alice"
+        )
+        # 2) Unknown new author (no existing dir / rule) -> MUST stay for manual review.
+        new_author_vid = self._touch(
+            os.path.join(self.downloads, "NewCreator - trigger.mp4"), b"new-creator"
+        )
+        # 3) Untagged ASMR video with no author -> MUST stay for manual review.
+        untagged_vid = self._touch(
+            os.path.join(self.downloads, "耳语助眠测试视频.mp4"), b"untagged-asmr"
+        )
+        organizer.enqueue_downloaded_file(known_vid)
+        organizer.enqueue_downloaded_file(new_author_vid)
+        organizer.enqueue_downloaded_file(untagged_vid)
+
+        self.config.auto_organize_enable = True
+        self.config.auto_organize_min_confidence = 0.95
+        self.config.auto_organize_existing_only = True
+
+        with mock.patch.object(
+            organizer.media_server, "trigger_refresh_async"
+        ) as refresh_mock:
+            res = organizer.run_scheduled_maintenance(force_organize=True)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(1, res["organized"])
+        self.assertEqual(2, res["held_for_review"])
+        self.assertTrue(
+            os.path.isfile(os.path.join(self.sync_root, "mp4", "Alice", "Alice - midnight.mp4"))
+        )
+        # Untrusted / untagged files were NOT moved!
+        self.assertTrue(os.path.isfile(new_author_vid))
+        self.assertTrue(os.path.isfile(untagged_vid))
+        self.assertEqual(1, refresh_mock.call_count)
+
+    def test_scheduled_maintenance_cleans_expired_backups(self):
+        old_batch = os.path.join(self.sync_root, self.config.backup_dir, "20200101_000000")
+        os.makedirs(old_batch, exist_ok=True)
+        self._touch(os.path.join(old_batch, "old.mp4"), b"old-backup")
+        with open(os.path.join(old_batch, "manifest.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"created_at": 1000.0, "items": []}')
+
+        self.config.auto_backup_cleanup_enable = True
+        self.config.auto_backup_retention_days = 7
+
+        res = organizer.run_scheduled_maintenance(force_organize=False, force_cleanup=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(1, res["cleaned_batches"])
+        self.assertFalse(os.path.exists(old_batch))
+
+    def test_asmr_real_world_patterns_and_compound_aliases(self):
+        # Canonical dirs + excluded non-author dirs seen in real NAS libraries.
+        for rel in (
+            os.path.join("mp3", "露姆ルム"),
+            os.path.join("mp3", "黑銀夜烏"),
+            os.path.join("mp3", "九十九真渊"),
+            os.path.join("mp3", "真妲(灰妲)"),
+            os.path.join("mp3", "tag-backup-organizer"),
+            os.path.join("mp4", "pitiful"),
+            os.path.join("mp4", "轩子"),
+            os.path.join("mp4", "婉儿别闹"),
+            os.path.join("mp4", "音無来未"),
+            os.path.join("mp4", "_重复待删"),
+            os.path.join("mp4", "TG@ASMRLNGC"),
+            os.path.join("mp4", "kongque.org"),
+            os.path.join("mp4", "被耳边温柔哄睡(待确认作者)"),
+        ):
+            os.makedirs(os.path.join(self.sync_root, rel), exist_ok=True)
+
+        samples = [
+            ("TG@ASMRLNGC-pitiful 像哄宝宝一样.mp4", "pitiful"),
+            ("ASMR  婉儿别闹     R_E_STUDIO   帮小妈洗澡.mp4", "婉儿别闹"),
+            ("ASMR_Yayo_夜世_R_E_STUDIO_発情期兔女郎.mp4", "Yayo_夜世"),
+            ("兔女郎&耳边禁区——轩子.mp4", "轩子"),
+            ("【情境式語音】🎧與上司女友的甜蜜早晨【黑銀夜烏_Karasu_Ch_】#中文音聲.mp3", "黑銀夜烏"),
+            ("22_和小狗的雨夜初尝_相依为命后续_露姆ルム_ASMR_–.mp3", "露姆ルム"),
+            ("九十九真淵_你讓我感覺到你需要我.mp3", "九十九真渊"),
+            ("灰妲_夜间耳语.mp3", "真妲(灰妲)"),
+            ("4880 - 音無来未25_9_25【+限定動画】.mp4", "音無来未"),
+            ("【白贞德】嗷呜+超爽甜耳+黑白巧足音.mp4", ""),
+            ("音频_ASMR｜嗷呜裹住你的耳朵✦Hi_Res无损音质_2.flac", ""),
+        ]
+        for fname, _ in samples:
+            p = self._touch(os.path.join(self.downloads, fname), b"asmr-sample")
+            organizer.enqueue_downloaded_file(p)
+
+        with mock.patch.object(organizer, "_read_audio_tags", return_value={}):
+            plan = organizer.build_plan()
+
+        # Excluded folders must never pollute known_authors.
+        for bad in ("tag-backup-organizer", "_重复待删", "TG@ASMRLNGC", "kongque.org"):
+            self.assertNotIn(bad, plan["known_authors"])
+
+        by_name = {e["filename"]: e for e in plan["entries"]}
+        for fname, expected_author in samples:
+            self.assertEqual(
+                expected_author,
+                by_name[fname]["author"],
+                f"Mismatch for {fname}: got {by_name[fname]['author']} ({by_name[fname]['reason']})",
+            )
+
+        self.assertEqual(
+            "模板: 【角色/穿搭】+触发合集",
+            by_name["【白贞德】嗷呜+超爽甜耳+黑白巧足音.mp4"]["style_group"],
+        )
+        self.assertEqual(
+            "模板: 音频_ASMR｜Hi_Res无损",
+            by_name["音频_ASMR｜嗷呜裹住你的耳朵✦Hi_Res无损音质_2.flac"]["style_group"],
+        )
+
+    def test_bulk_assign_with_pattern_rule_and_thumbnail_cache(self):
+        v1 = self._touch(os.path.join(self.downloads, "ASMR剧情_高跟鞋妈咪【Hires无损4K】.mp4"), b"vid1")
+        v2 = self._touch(os.path.join(self.downloads, "ASMR剧情_奈芙尔の深夜【Hires无损4K】.mp4"), b"vid2")
+        organizer.enqueue_downloaded_file(v1)
+        organizer.enqueue_downloaded_file(v2)
+        plan = organizer.build_plan()
+        e1 = next(e for e in plan["entries"] if "高跟鞋" in e["filename"])
+        e2 = next(e for e in plan["entries"] if "奈芙尔" in e["filename"])
+        self.assertEqual("", e1["author"])
+
+        res = organizer.bulk_update_entries_author(
+            [e1["id"]],
+            "高跟妈咪社",
+            save_pattern=r"^ASMR剧情",
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(1, res["updated"])
+        self.assertEqual(1, res["propagated"])
+        self.assertEqual("高跟妈咪社", organizer.get_rules()["pattern_rules"][r"^ASMR剧情"])
+
+        # Thumbnail caching: second fetch hits disk cache without re-running ffmpeg.
+        fake_jpeg = b"\xff\xd8\xff\xe0" + b"0" * 256
+        updated_e1 = next(e for e in res["plan"]["entries"] if "高跟鞋" in e["filename"])
+        with mock.patch.object(
+            organizer, "_extract_video_keyframe", return_value=fake_jpeg
+        ) as ext_mock:
+            first = organizer.get_entry_thumbnail(updated_e1["id"], slot=0)
+            second = organizer.get_entry_thumbnail(updated_e1["id"], slot=0)
+        self.assertEqual((fake_jpeg, "image/jpeg"), first)
+        self.assertEqual((fake_jpeg, "image/jpeg"), second)
+        self.assertEqual(1, ext_mock.call_count)
