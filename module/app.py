@@ -16,6 +16,7 @@ from ruamel import yaml
 from module.cloud_drive import CloudDrive, CloudDriveConfig
 from module.filter import Filter
 from module.language import Language, set_language
+from module.media_server import MediaServerConfig, assign_media_server_config
 from module.notifier import NotifyConfig, assign_notify_config
 from module.organizer import OrganizeConfig, assign_organize_config
 from utils.format import replace_date_time, validate_title
@@ -408,6 +409,7 @@ class Application:
         self.cloud_drive_config = CloudDriveConfig()
         self.organize_config = OrganizeConfig()
         self.notify_config = NotifyConfig()
+        self.media_server_config = MediaServerConfig()
         self.hide_file_name = False
         self.caption_name_dict: dict = {}
         self.caption_entities_dict: dict = {}
@@ -515,6 +517,9 @@ class Application:
 
         assign_organize_config(self.organize_config, _config.get("organize") or {})
         assign_notify_config(self.notify_config, _config.get("notify") or {})
+        assign_media_server_config(
+            self.media_server_config, _config.get("media_server") or {}
+        )
 
         self.file_name_prefix_split = _config.get(
             "file_name_prefix_split", self.file_name_prefix_split
@@ -885,10 +890,14 @@ class Application:
             If update config immediate,default True
         """
         # TODO: fix this not exist chat
+        if not isinstance(self.config.get("chat"), list):
+            self.config["chat"] = []
         if not self.app_data.get("chat") and self.config.get("chat"):
             self.app_data["chat"] = [
                 {"chat_id": i} for i in range(0, len(self.config["chat"]))
             ]
+        if not isinstance(self.app_data.get("chat"), list):
+            self.app_data["chat"] = []
         idx = 0
         # pylint: disable = R1733
         for key, value in self.chat_download_config.items():
@@ -913,7 +922,7 @@ class Application:
             if idx >= len(self.app_data["chat"]):
                 self.app_data["chat"].append({})
 
-            if value.finish_task:
+            if value.finish_task and idx < len(self.config["chat"]):
                 self.config["chat"][idx]["last_read_message_id"] = (
                     value.last_read_message_id + 1
                 )
@@ -966,6 +975,15 @@ class Application:
             yaml_file.flush()
             os.fsync(yaml_file.fileno())
         os.replace(temp_path, file_path)
+
+    def persist_config(self) -> bool:
+        """Persist ``self.config`` atomically to ``self.config_file`` if it exists."""
+        if not getattr(self, "config_file", "") or not os.path.isfile(self.config_file):
+            return False
+        self._dump_config_file(self.config_file, self.config)
+        self.config_dirty = False
+        self._last_config_flush = time.time()
+        return True
 
     def mark_config_dirty(self):
         """Flag that config/app data changed and should be flushed soon."""
