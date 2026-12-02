@@ -39,12 +39,12 @@ Served by the built-in Flask backend at `http://<host>:5000` (automatically redi
 
 | # | Page | Capabilities |
 | --- | --- | --- |
-| `01` | **Active Dashboard** | Live download speed & per-task progress, global pause/resume, single-task cancellation, channel filtering, **Web-side New Download Task dialog** (paste Telegram message links or specify channel ID + message ID range + filter expression), and **SQLite-backed analytics** (lifetime totals, dedup savings, 7-day trend chart, Top channels) |
+| `01` | **Active Dashboard** | Live download speed & per-task progress, global pause/resume, single-task cancellation, channel filtering, **Web-side New Download Task dialog** (Telegram message links, channel range scan, or **MeTube / YouTube** URL dispatch), and **SQLite-backed analytics** (lifetime totals, dedup savings, 7-day trend chart, Top channels) |
 | `02` | **Results & Archive** | 4 views: current-session completed items (with single/batch retry), SQLite persistent download history (filter by status, channel, keyword with pagination), SQLite organize audit log, and global deduplication fingerprint manager (search & remove fingerprints to allow re-download) |
-| `03` | **Organize Plan** | 3 views: **Plan Review & Execution** (channel filter, confidence badges, inline author editing, built-in **HTTP Range audio/video preview dock**, conflict policy selector, async background execution progress bar), **Rules Manager** (`author_aliases` & `channel_authors`), and **Backups Manager** (batch inspection, disk usage, one-click rollback, manual/age-based cleanup) |
+| `03` | **Organize Plan** | 3 views: **Plan Review & Execution** (table & **video/cover thumbnail review wall** via `ffmpeg`, multi-select bulk author assignment, built-in **HTTP Range audio/video preview dock**, conflict policy selector, async background execution progress bar), **Rules Manager** (`author_aliases`, `channel_authors`, and regex `pattern_rules`), and **Backups Manager** (batch inspection, disk usage, one-click rollback, manual/age-based cleanup) |
 | `04` | **Channel Subscriptions** | Visual CRUD for `config.yaml` channel entries (`chat_id` / `@username` / `t.me` link / `me`, `last_read_message_id` cursor, `download_filter`, `upload_telegram_chat_id`) plus **one-click immediate incremental sync** per channel |
-| `05` | **Live Logs Terminal** | Real-time Server-Sent Events (`/stream_logs`) console backed by a 1000-entry ring buffer, with level filters (`ALL` / `INFO` / `SUCCESS` / `WARNING` / `ERROR`), keyword search, pause/resume, and clear |
-| `06` | **System Settings** | Online editor that persists directly to `config.yaml` and takes effect immediately: download concurrency/timeout/retry, global dedup toggle, proxy & cloud-drive status, organizer & CD2 remote-mount settings (with live mount health status), scheduled auto-organize & backup cleanup (with "Run Now"), multi-channel notifications (with test button), and media server refresh (with test button) |
+| `05` | **Live Logs Terminal** | Real-time Server-Sent Events (`/stream_logs`) console backed by a 1000-entry ring buffer with cursor-aware auto-reconnect, level filters (`ALL` / `INFO` / `SUCCESS` / `WARNING` / `ERROR`), keyword search, pause/resume, and clear |
+| `06` | **System Settings** | Online editor that persists directly to `config.yaml`: download concurrency/timeout/retry, global dedup toggle, proxy & cloud-drive status, organizer / extra scan dirs & CD2 remote-mount settings (with live mount health status), scheduled auto-organize & backup cleanup (with "Run Now"), **MeTube bridge** (with connection test), multi-channel notifications (with test button), and media server refresh (with test button) |
 
 ### 2. High-Concurrency Downloading, Filtering & Resilience
 
@@ -76,8 +76,10 @@ When `organize.enable` and `organize.sync_root` are configured, audio (`mp3`, `m
 - **Plan First, Never Guess**: Scans download folders and unclassified library roots into a reviewable plan (`log/organize_plan.json`). Files whose author cannot be confirmed go to `pending_dir` (`未整理`) rather than being guessed.
 - **Multi-Level Author Recognition**:
   - Reads audio `Artist` / `AlbumArtist` / `Album` tags after stripping configurable `source_markers`;
-  - Parses video & untagged filenames (brackets, prefixes, shared prefixes per channel folder) and saved Telegram message captions (`CV:`, `Author:`, `#tag`);
-  - Supports automatic alias learning from existing author folders (`auto_learn_aliases`) plus persistent `author_aliases` and `channel_authors` rules (`log/organize_rules.json`).
+  - Parses video & untagged filenames (brackets, prefixes, shared prefixes per channel folder), saved Telegram message captions (`CV:`, `Author:`, `#tag`), and **yt-dlp sidecar `.info.json` files** (optionally auto-cleaned via `cleanup_sidecar_info_json`);
+  - Supports automatic alias learning from existing author folders (`auto_learn_aliases`) plus persistent `author_aliases`, `channel_authors`, and regex `pattern_rules` (`log/organize_rules.json`).
+- **Thumbnail Review Wall & Bulk Assignment**: Switch the Organize Plan page into a visual thumbnail review wall (extracting 3 video keyframes via bundled `ffmpeg` with concurrency throttling & cache eviction, plus embedded audio covers), bulk-assign authors, and save reusable regex pattern rules in one click.
+- **Multi-Source Scanning**: Configure `extra_scan_dirs` to automatically ingest external download folders such as MeTube alongside Telegram downloads.
 - **Audio Tag Unification**: Unifies `Artist` / `AlbumArtist` / `Album` tags via `mutagen` for `mp3`, `m4a`, `flac`, and `mp4a` (`aac`, `wav`, `ogg`, `opus` are moved cleanly without tag edits), with optional fallback-move on tag errors (`fallback_move_on_tag_error`).
 - **Conflict Policies**: `skip` (default, never overwrite), `rename` (append numeric suffix), or `dedupe` (remove duplicate source when contents match).
 - **Backup, Verification & Rollback**: Every move backs up the source into a timestamped batch manifest, verifies integrity (`sha256` or `size`), and automatically restores the source on any failure. Completed batches can be rolled back or pruned from the Web Console.
@@ -91,13 +93,11 @@ Built for NAS setups mounting cloud storage via CloudDrive2 / FUSE / SMB:
 - **Mount-Drop Protection (`mount_sentinel`)**: Verifies `sync_root` and an optional sentinel file/directory before any write; if a mount drop is detected, writes are blocked immediately to avoid filling local NAS storage and a `mount_blocked` alert is dispatched.
 - **Local Backup Warning**: Warns if `backup_dir` resides inside `sync_root` so backups stay on local storage (e.g., `/app/downloads/.organize_backup`) instead of triggering double cloud uploads.
 
-### 6. Media Server Auto-Refresh
+### 6. Media Server Auto-Refresh & YouTube / MeTube Bridge
 
-Automatically triggers library scans in the background after organize execution completes (or on demand from Web Settings):
-
-- **Emby** (`POST /Library/Refresh`)
-- **Jellyfin** (`POST /Library/Refresh`)
-- **Navidrome / Subsonic** (`GET /rest/startScan` with salted MD5 token authentication)
+- **Media Server Auto-Refresh**: Automatically triggers library scans in the background after organize execution completes (or on demand from Web Settings) for **Emby**, **Jellyfin** (`POST /Library/Refresh`), and **Navidrome / Subsonic** (`GET /rest/startScan` with salted MD5 token auth).
+- **YouTube / MeTube (`yt-dlp`) Bridge**: Dispatch YouTube and external video/audio URLs straight to a self-hosted MeTube instance from the Web Console's New Task dialog (with quality, format, and folder options). Pair with `organize.extra_scan_dirs` and `.info.json` metadata parsing to unify external downloads into the same organizer pipeline.
+- **LAN Proxy Bypass**: Requests to loopback, private LAN IPs, `.local` hosts, and single-label Docker service hostnames (e.g., `http://emby:8096`, `http://metube:8081`) automatically bypass container-level `http_proxy` / `https_proxy`.
 
 ### 7. Multi-Channel Notifications & Alerts
 
@@ -116,7 +116,7 @@ Configurable per event: `on_download_complete`, `on_download_failed`, `on_organi
 
 ### Option 1: Docker Compose (Recommended)
 
-The repository includes a 3-stage [Dockerfile](./Dockerfile) (Node 22 for React Web UI build + Python 3.11 Alpine runtime + bundled `rclone`) and a NAS/CD2-ready [docker-compose.yaml](./docker-compose.yaml).
+The repository includes a 3-stage [Dockerfile](./Dockerfile) (Node 22 for React Web UI build + Python 3.11 Alpine runtime + bundled `rclone` & `ffmpeg`) and a NAS/CD2-ready [docker-compose.yaml](./docker-compose.yaml).
 
 1. **Clone the repository and prepare persistence directories**
 
@@ -257,6 +257,8 @@ organize:
   enable: false
   sync_root: "/CloudNAS/115/ASMR"         # Media library root
   download_root: ""                       # Defaults to save_path when empty
+  extra_scan_dirs: []                     # Additional folders to scan (e.g., MeTube downloads)
+  cleanup_sidecar_info_json: true         # Auto-remove yt-dlp .info.json after moving media
   audio_dir: mp3
   video_dir: mp4
   pending_dir: 未整理
@@ -275,6 +277,8 @@ organize:
   #   AliasName: CanonicalAuthor
   # channel_authors:
   #   ChannelFolderName: CanonicalAuthor
+  # pattern_rules:
+  #   "^ASMR": CanonicalAuthor
 
   # --- NAS / CD2 Remote Mount Options ---
   remote_mount_mode: false
@@ -300,6 +304,14 @@ media_server:
   navidrome_url: ""
   navidrome_username: ""
   navidrome_password: ""
+
+# === YouTube / MeTube (yt-dlp) Bridge ===
+metube:
+  enable: false
+  url: ""                                 # e.g. http://metube:8081
+  default_quality: best                   # best / 2160 / 1440 / 1080 / 720 / 480 / audio
+  default_format: any                     # any / mp4 / mp3 / m4a / opus / wav / flac
+  default_folder: ""                      # Optional relative folder inside MeTube
 
 # === Multi-Channel Notifications ===
 notify:
@@ -391,6 +403,7 @@ telegram_media_downloader/
 │   ├── filter.py                # PLY expression filter parser
 │   ├── history_store.py         # SQLite history, analytics & global dedup fingerprints
 │   ├── media_server.py          # Emby / Jellyfin / Navidrome refresh dispatcher
+│   ├── metube.py                # MeTube (yt-dlp) external download bridge
 │   ├── notifier.py              # Webhook / Bark / Feishu / Telegram notification dispatcher
 │   ├── organizer.py             # Media organizer, rules, backups/rollback & scheduler
 │   ├── web.py                   # Flask REST / SSE API & React SPA hosting

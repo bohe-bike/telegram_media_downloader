@@ -39,12 +39,12 @@
 
 | 模块 | 页面 | 主要能力 |
 | --- | --- | --- |
-| `01` | **进行中（Dashboard）** | 实时下载速率与进度监控、全局暂停/继续、单任务取消、按频道筛选；支持 **Web 端直接新建下载任务**（粘贴消息链接或指定频道 ID + 消息区间 + 过滤表达式）；内置基于 SQLite 的 **累计下载量 / 去重节省空间 / 近 7 天趋势图 / Top 频道统计** |
+| `01` | **进行中（Dashboard）** | 实时下载速率与进度监控、全局暂停/继续、单任务取消、按频道筛选；支持 **Web 端直接新建下载任务**（粘贴 Telegram 消息链接、频道区间扫描，或直连 **MeTube / YouTube** 推送外部链接）；内置基于 SQLite 的 **累计下载量 / 去重节省空间 / 近 7 天趋势图 / Top 频道统计** |
 | `02` | **任务结果（Results）** | 4 个子视图：本次会话结果（支持单个/批量一键重试）、SQLite 持久下载历史（按状态/频道/关键词分页检索）、SQLite 整理流水审计、全局去重指纹库（检索或删除指纹以允许重新下载） |
-| `03` | **整理计划（Organize）** | 3 个子视图：**计划审阅与执行**（频道筛选、置信度标注、行内修改作者、内置 **音视频 Range 流式试听预览 Dock**、冲突策略与后台异步进度条）、**规则库管理**（作者别名与频道默认作者增删改）、**备份管理**（查看批次与磁盘占用、一键回滚、按批次或保留天数清理） |
+| `03` | **整理计划（Organize）** | 3 个子视图：**计划审阅与执行**（列表/缩略图审核墙双视图、基于 `ffmpeg` 抽帧与封面预览、多选批量指定作者、内置 **音视频 Range 流式试听预览 Dock**、冲突策略与后台异步进度条）、**规则库管理**（作者别名、频道默认作者与正则命名模板 `pattern_rules` 增删改）、**备份管理**（查看批次与磁盘占用、一键回滚、按批次或保留天数清理） |
 | `04` | **频道订阅（Channels）** | 可视化管理 `config.yaml` 中的频道订阅列表（添加、编辑、删除频道 ID / `@用户名` / `t.me` 链接 / `me`、游标 `last_read_message_id`、过滤表达式、转发目标），支持单频道**一键立即增量扫描** |
-| `05` | **实时日志（Logs）** | 基于 SSE（`/stream_logs`）的实时日志终端，1000 条环形缓冲，支持按级别（`ALL` / `INFO` / `SUCCESS` / `WARNING` / `ERROR`）与关键词过滤、暂停滚动与清屏 |
-| `06` | **系统设置（Settings）** | 在线可视化修改并持久化到 `config.yaml`（即时生效）：下载并发/超时/重试、全局去重开关、代理与云盘状态概览、整理与 CD2 远程挂载参数（含实时挂载健康状态）、定时自动整理与备份清理（含立即触发）、多渠道通知（含一键测试）、媒体服务器刷新（含一键测试） |
+| `05` | **实时日志（Logs）** | 基于 SSE（`/stream_logs`）的实时日志终端，1000 条环形缓冲，支持断线自动游标续传、按级别（`ALL` / `INFO` / `SUCCESS` / `WARNING` / `ERROR`）与关键词过滤、暂停滚动与清屏 |
+| `06` | **系统设置（Settings）** | 在线可视化修改并持久化到 `config.yaml`：下载并发/超时/重试、全局去重开关、代理与云盘状态概览、整理/额外扫描目录与 CD2 远程挂载参数（含实时挂载健康状态）、定时自动整理与备份清理（含立即触发）、**MeTube 联动**（含连通性测试）、多渠道通知（含一键测试）、媒体服务器刷新（含一键测试） |
 
 ### 2. 高并发下载、过滤与容错
 
@@ -76,8 +76,10 @@
 - **先规划、后执行，绝不猜测**：扫描下载目录及同步库未归档根目录生成可审阅的整理计划（持久化至 `log/organize_plan.json`），作者无法确认时统一归入 `未整理`，绝不胡乱合并或猜测。
 - **多维度作者识别**：
   - 音频优先读取 `Artist` / `AlbumArtist` / `Album` 标签并清理 `source_markers`（如 `TG@Jingluoasmr`、`ASMR圖書館` 等来源标记）；
-  - 视频及无标签音频结合文件名方括号/前缀、同频道多文件共享前缀、Telegram 消息正文（如 `CV:`、`作者:`、`#标签`）进行识别；
-  - 支持从已有作者目录自动学习别名（`auto_learn_aliases`），以及手动维护 `author_aliases`（别名映射）与 `channel_authors`（频道默认作者，持久化在 `log/organize_rules.json`）。
+  - 视频及无标签音频结合文件名方括号/前缀、同频道多文件共享前缀、Telegram 消息正文（如 `CV:`、`作者:`、`#标签`）以及 **yt-dlp 伴随 `.info.json`**（支持整理完成后自动清理 `cleanup_sidecar_info_json`）进行识别；
+  - 支持从已有作者目录自动学习别名（`auto_learn_aliases`），以及手动维护 `author_aliases`（别名映射）、`channel_authors`（频道默认作者）与 `pattern_rules`（正则命名模板，持久化在 `log/organize_rules.json`）。
+- **缩略图审核墙与批量归类**：整理计划页支持切换网格缩略图审核墙（内置 `ffmpeg` 抽帧 3 组关键帧与音频封面，含并发限流与缓存自动淘汰），支持多选批量指定作者并一键沉淀为正则规则。
+- **跨来源统一入库**：通过 `extra_scan_dirs` 可将 MeTube 等外部下载目录一并纳入整理扫描。
 - **音频标签统一写入**：对 `mp3` / `m4a` / `flac` / `mp4a` 通过 `mutagen` 自动统一写入正式作者标签；`aac` / `wav` / `ogg` / `opus` 安全移动不修改标签；可选在标签写入异常时自动降级为仅移动（`fallback_move_on_tag_error`）。
 - **三种冲突策略**：`skip`（跳过不覆盖，默认）、`rename`（自动追加序号重命名保存）、`dedupe`（校验完全一致时删除重复源文件）。
 - **安全备份与一键回滚**：移动前自动备份源文件并生成批次清单，移动后执行完整性校验（`sha256` 或 `size`），任一步骤失败自动恢复源文件；已完成的批次随时可在 Web 控制台一键回滚或按保留天数清理。
@@ -91,13 +93,11 @@
 - **掉挂载写穿保护（`mount_sentinel`）**：整理执行前自动检查 `sync_root` 与哨兵文件是否存在；若检测到 CD2 掉挂载，立即阻断写入防止写穿 NAS 本地系统盘，并触发 `mount_blocked` 告警通知。
 - **本地备份目录提醒**：当远程挂载模式下 `backup_dir` 位于 `sync_root` 内部时自动发出警告，建议将 `backup_dir` 指向 NAS 本地路径（如 `/app/downloads/.organize_backup`）以避免双倍上传流量。
 
-### 6. 媒体服务器联动刷新
+### 6. 媒体服务器联动刷新 & YouTube / MeTube 桥接
 
-整理任务成功移动文件后，自动在后台异步触发媒体服务器扫库（也可在 Web「系统设置」中手动一键刷新/测试）：
-
-- **Emby**（`POST /Library/Refresh`）
-- **Jellyfin**（`POST /Library/Refresh`）
-- **Navidrome / Subsonic**（`GET /rest/startScan`，支持加盐 MD5 Token 鉴权）
+- **媒体服务器自动扫库**：整理任务成功移动文件后，自动在后台异步触发媒体服务器扫库（支持 **Emby**、**Jellyfin** `POST /Library/Refresh` 与 **Navidrome / Subsonic** `GET /rest/startScan`，也可手动一键测试）。
+- **YouTube / MeTube（yt-dlp）联动**：配置自建 MeTube 地址后，可在 Web 控制台「新建下载任务」直接推送 YouTube / 外部视频与音频链接（自定义清晰度、格式与子目录）；配合 `organize.extra_scan_dirs` 与 `.info.json` 伴随解析，下载完成后自动纳入同一套整理入库流程。
+- **内网免代理优化**：访问局域网私有 IP、`localhost`、`.local` 或 Docker 内部服务名（如 `http://emby:8096`、`http://metube:8081`）时自动绕过容器级 `http_proxy` / `https_proxy`。
 
 ### 7. 多渠道通知与告警推送
 
@@ -116,7 +116,7 @@
 
 ### 方式一：Docker Compose 部署（推荐）
 
-项目提供三阶段多架构友好的 [Dockerfile](./Dockerfile)（Node 22 自动构建 React 前端 + Python 3.11 Alpine 运行时 + 内置 `rclone`）以及针对 NAS / CD2 优化的 [docker-compose.yaml](./docker-compose.yaml)。
+项目提供三阶段多架构友好的 [Dockerfile](./Dockerfile)（Node 22 自动构建 React 前端 + Python 3.11 Alpine 运行时 + 内置 `rclone` 与 `ffmpeg`）以及针对 NAS / CD2 优化的 [docker-compose.yaml](./docker-compose.yaml)。
 
 1. **克隆仓库并准备配置文件**
 
@@ -260,6 +260,8 @@ organize:
   enable: false
   sync_root: "/CloudNAS/115/ASMR"         # 媒体库根目录
   download_root: ""                       # 待整理下载目录，留空默认使用 save_path
+  extra_scan_dirs: []                     # 额外扫描目录列表（例如 MeTube 下载目录）
+  cleanup_sidecar_info_json: true         # 移动完成后自动清理 yt-dlp 同名 .info.json
   audio_dir: mp3                          # 音频子目录
   video_dir: mp4                          # 视频子目录
   pending_dir: 未整理                     # 作者无法确认时的暂存目录
@@ -278,6 +280,8 @@ organize:
   #   别名: 正式作者
   # channel_authors:                      # 频道默认作者（也可在 Web 规则库管理）
   #   频道文件夹名: 正式作者
+  # pattern_rules:                        # 正则命名模板（也可在 Web 规则库管理）
+  #   "^ASMR剧情": 正式作者
 
   # --- NAS / CD2 远程挂载盘适配 ---
   remote_mount_mode: false                # 开启后优化远程 IO 并启用掉挂载检查
@@ -303,6 +307,14 @@ media_server:
   navidrome_url: ""                       # 例如 http://192.168.1.10:4533
   navidrome_username: ""
   navidrome_password: ""
+
+# === YouTube / MeTube (yt-dlp) 联动 ===
+metube:
+  enable: false
+  url: ""                                 # 例如 http://metube:8081
+  default_quality: best                   # best / 2160 / 1440 / 1080 / 720 / 480 / audio
+  default_format: any                     # any / mp4 / mp3 / m4a / opus / wav / flac
+  default_folder: ""                      # 可选：MeTube 相对子目录
 
 # === 多渠道通知与告警推送 ===
 notify:
@@ -398,6 +410,7 @@ telegram_media_downloader/
 │   ├── filter.py                # PLY 表达式过滤引擎
 │   ├── history_store.py         # SQLite 历史记录、统计分析与全局去重指纹库
 │   ├── media_server.py          # Emby / Jellyfin / Navidrome 刷新分发器
+│   ├── metube.py                # MeTube (yt-dlp) 外部视频/音频下载桥接器
 │   ├── notifier.py              # Webhook / Bark / 飞书 / Telegram 通知分发器
 │   ├── organizer.py             # 媒体整理引擎、规则库、备份回滚与定时维护
 │   ├── web.py                   # Flask REST / SSE API 与 React SPA 托管
