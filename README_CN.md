@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/bohe-bike/telegram_media_downloader/actions/workflows/unittest.yml"><img alt="Unittest" src="https://github.com/bohe-bike/telegram_media_downloader/actions/workflows/unittest.yml/badge.svg"></a>
+  <a href="https://github.com/bohe-bike/telegram_media_downloader/actions/workflows/dockerhub-publish.yml"><img alt="Docker Hub Publish" src="https://github.com/bohe-bike/telegram_media_downloader/actions/workflows/dockerhub-publish.yml/badge.svg"></a>
   <a href="https://github.com/bohe-bike/telegram_media_downloader/blob/master/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg"></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white">
   <img alt="Web UI" src="https://img.shields.io/badge/Web%20UI-React%20%2B%20Vite%20%2B%20TS-61DAFB?logo=react&logoColor=black">

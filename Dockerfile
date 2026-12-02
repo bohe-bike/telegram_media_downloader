@@ -1,5 +1,5 @@
 # ---- Stage 1: Build React + Vite Web Console ----
-FROM node:22-alpine AS webui-build
+FROM --platform=$BUILDPLATFORM node:22-alpine AS webui-build
 
 WORKDIR /webui
 COPY webui/package.json webui/package-lock.json ./
