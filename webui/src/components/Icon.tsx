@@ -5,7 +5,7 @@ type IconName =
   | 'send' | 'activity' | 'check-circle' | 'folder-plus' | 'settings'
   | 'moon' | 'sun' | 'pause' | 'refresh' | 'chevron-down' | 'eye' | 'eye-off'
   | 'clock' | 'retry' | 'arrow-right' | 'inbox' | 'log-out' | 'edit'
-  | 'play' | 'terminal' | 'trash' | 'rotate-ccw' | 'x' | 'plus'
+  | 'play' | 'terminal' | 'trash' | 'rotate-ccw' | 'x' | 'plus' | 'radio' | 'server' | 'grid' | 'list'
 
 const paths: Record<IconName, ReactElement> = {
   send: <><path d="m22 2-7 20-4-9-9-4Z" /><path d="M22 2 11 13" /></>,
@@ -32,6 +32,10 @@ const paths: Record<IconName, ReactElement> = {
   'rotate-ccw': <><polyline points="1 4 1 10 7 10" /><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" /></>,
   x: <><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></>,
   plus: <><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></>,
+  radio: <><circle cx="12" cy="12" r="2" /><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14" /></>,
+  server: <><rect x="2" y="2" width="20" height="8" rx="2" /><rect x="2" y="14" width="20" height="8" rx="2" /><line x1="6" y1="6" x2="6.01" y2="6" /><line x1="6" y1="18" x2="6.01" y2="18" /></>,
+  grid: <><rect x="3" y="3" width="7" height="7" /><rect x="14" y="3" width="7" height="7" /><rect x="14" y="14" width="7" height="7" /><rect x="3" y="14" width="7" height="7" /></>,
+  list: <><line x1="8" y1="6" x2="21" y2="6" /><line x1="8" y1="12" x2="21" y2="12" /><line x1="8" y1="18" x2="21" y2="18" /><line x1="3" y1="6" x2="3.01" y2="6" /><line x1="3" y1="12" x2="3.01" y2="12" /><line x1="3" y1="18" x2="3.01" y2="18" /></>,
 }
 
 export function Icon({ name, size = 18, style }: { name: IconName; size?: number; style?: CSSProperties }) {

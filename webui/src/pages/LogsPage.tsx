@@ -85,7 +85,7 @@ export function LogsPage({ onAuthRequired }: Props) {
     <>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">SYS // 04 · LIVE CONSOLE</span>
+          <span className="hud-kicker">SYS // 05 · LIVE CONSOLE</span>
           <h1>实时日志终端</h1>
           <p>SSE STREAMING RUNTIME LOGS · RING BUFFER 1000</p>
         </div>

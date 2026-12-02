@@ -3,7 +3,12 @@ import type {
   AnalyticsResponse,
   AppSettings,
   AuthStatus,
+  AutoOrganizeRunResult,
   BackupActionResult,
+  BulkUpdateOrganizeEntriesPayload,
+  BulkUpdateOrganizeEntriesResult,
+  ChannelMutationResult,
+  ChannelsResponse,
   CreateDownloadTaskPayload,
   CreateDownloadTaskResult,
   DownloadHistoryResponse,
@@ -14,12 +19,14 @@ import type {
   ExecuteStatusResponse,
   FingerprintsResponse,
   LogsResponse,
+  MediaServerTestResult,
   NotifyTestResult,
   OrganizeBackupsResponse,
   OrganizeHistoryResponse,
   OrganizePlan,
   OrganizeRuleMutationResult,
   OrganizeRules,
+  OrganizeRuleType,
   SaveSettingsResult,
   StartExecutePayload,
   StartExecuteResult,
@@ -116,19 +123,28 @@ export const api = {
       body: JSON.stringify(payload),
     })
   },
+  bulkUpdateOrganizeEntries(payload: BulkUpdateOrganizeEntriesPayload): Promise<BulkUpdateOrganizeEntriesResult> {
+    return request<BulkUpdateOrganizeEntriesResult>('/bulk_update_organize_entries', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
   previewOrganizeUrl(entryId: string): string {
     return `/preview_organize_entry/${encodeURIComponent(entryId)}`
+  },
+  organizeThumbUrl(entryId: string, slot = 0): string {
+    return `/thumbnail_organize_entry/${encodeURIComponent(entryId)}?slot=${slot}`
   },
   getOrganizeRules(): Promise<OrganizeRules> {
     return request<OrganizeRules>('/get_organize_rules')
   },
-  saveOrganizeRule(rule_type: 'author_alias' | 'channel_author', key: string, value: string): Promise<OrganizeRuleMutationResult> {
+  saveOrganizeRule(rule_type: OrganizeRuleType, key: string, value: string): Promise<OrganizeRuleMutationResult> {
     return request<OrganizeRuleMutationResult>('/save_organize_rule', {
       method: 'POST',
       body: JSON.stringify({ rule_type, key, value }),
     })
   },
-  deleteOrganizeRule(rule_type: 'author_alias' | 'channel_author', key: string): Promise<OrganizeRuleMutationResult> {
+  deleteOrganizeRule(rule_type: OrganizeRuleType, key: string): Promise<OrganizeRuleMutationResult> {
     return request<OrganizeRuleMutationResult>('/delete_organize_rule', {
       method: 'POST',
       body: JSON.stringify({ rule_type, key }),
@@ -245,6 +261,75 @@ export const api = {
     const contentType = res.headers.get('content-type') || ''
     if (contentType.includes('text/html')) throw new AuthRequiredError()
     return (await res.json()) as NotifyTestResult
+  },
+  async testMediaServer(media_server?: Partial<AppSettings['media_server']>): Promise<MediaServerTestResult> {
+    const res = await fetch('/test_media_server', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(media_server ? { media_server } : {}),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as MediaServerTestResult
+  },
+  async runAutoOrganizeNow(include_cleanup = false): Promise<AutoOrganizeRunResult> {
+    const res = await fetch('/run_auto_organize_now', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ include_cleanup }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as AutoOrganizeRunResult
+  },
+  getChannels(): Promise<ChannelsResponse> {
+    return request<ChannelsResponse>('/get_channels')
+  },
+  async saveChannel(payload: {
+    chat_id: string
+    original_chat_id?: string
+    last_read_message_id: number
+    download_filter?: string
+    upload_telegram_chat_id?: string
+  }): Promise<ChannelMutationResult> {
+    const res = await fetch('/save_channel', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as ChannelMutationResult
+  },
+  async deleteChannel(chat_id: string | number): Promise<ChannelMutationResult> {
+    const res = await fetch('/delete_channel', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as ChannelMutationResult
+  },
+  async syncChannel(payload: {
+    chat_id: string | number
+    start_id?: number
+    end_id?: number
+    download_filter?: string
+  }): Promise<CreateDownloadTaskResult> {
+    const res = await fetch('/sync_channel', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as CreateDownloadTaskResult
   },
 }
 

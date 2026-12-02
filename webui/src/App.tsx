@@ -4,6 +4,7 @@ import { AppShell } from './components/AppShell'
 import { DashboardPage } from './pages/DashboardPage'
 import { ResultsPage } from './pages/ResultsPage'
 import { OrganizePage } from './pages/OrganizePage'
+import { ChannelsPage } from './pages/ChannelsPage'
 import { LogsPage } from './pages/LogsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { LoginPage } from './pages/LoginPage'
@@ -24,6 +25,7 @@ function AppInner() {
   const [downloadState, setDownloadState] = useState<'pause' | 'continue'>('pause')
   const [organizeCount, setOrganizeCount] = useState(0)
   const [resultsCount, setResultsCount] = useState(0)
+  const [channelsCount, setChannelsCount] = useState(0)
 
   const onAuthRequired = useCallback(() => setAuth('login_required'), [])
 
@@ -60,14 +62,18 @@ function AppInner() {
     let alive = true
     const tick = async () => {
       try {
-        const [list, plan] = await Promise.all([
+        const [list, plan, chResp] = await Promise.all([
           api.getDownloadList(true),
           api.getOrganizePlan().catch(() => null),
+          api.getChannels().catch(() => null),
         ])
         if (!alive) return
         setResultsCount(list.length)
         if (plan) {
           setOrganizeCount(plan.summary.move + plan.summary.conflict + plan.summary.pending)
+        }
+        if (chResp) {
+          setChannelsCount(chResp.total)
         }
       } catch (e) {
         if (alive && e instanceof AuthRequiredError) onAuthRequired()
@@ -122,6 +128,7 @@ function AppInner() {
     active: summary.downloading + summary.queued + summary.retrying,
     results: resultsCount,
     organize: organizeCount,
+    channels: channelsCount,
   }
   const systemStatus = {
     paused: downloadState === 'continue',
@@ -151,6 +158,7 @@ function AppInner() {
         } />
         <Route path="/results" element={<ResultsPage onAuthRequired={onAuthRequired} />} />
         <Route path="/organize" element={<OrganizePage onAuthRequired={onAuthRequired} onCount={setOrganizeCount} />} />
+        <Route path="/channels" element={<ChannelsPage onAuthRequired={onAuthRequired} onCount={setChannelsCount} />} />
         <Route path="/logs" element={<LogsPage onAuthRequired={onAuthRequired} />} />
         <Route path="/settings" element={<SettingsPage onAuthRequired={onAuthRequired} />} />
         <Route path="*" element={<Navigate to="/" replace />} />

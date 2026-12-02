@@ -68,6 +68,8 @@ export interface OrganizeEntry {
   tag_changes: Record<string, string>
   chat_title: string
   channel_folder: string
+  style_group?: string
+  suggested_pattern?: string
   backup: string
   message: string
 }
@@ -93,6 +95,7 @@ export interface OrganizePlan {
     fallback_move_on_tag_error: boolean
     remote_mount_mode?: boolean
     verify_target_mode?: VerifyTargetMode
+    ffmpeg_available?: boolean
   }
   known_authors?: string[]
   entries: OrganizeEntry[]
@@ -153,11 +156,30 @@ export interface UpdateOrganizeEntryResult {
   plan: OrganizePlan
 }
 
+export interface BulkUpdateOrganizeEntriesPayload {
+  entry_ids: string[]
+  author: string
+  save_pattern?: string
+  save_channel_rule?: boolean
+}
+
+export interface BulkUpdateOrganizeEntriesResult {
+  ok: boolean
+  message: string
+  updated: number
+  propagated: number
+  plan: OrganizePlan
+}
+
+export type OrganizeRuleType = 'author_alias' | 'channel_author' | 'pattern_rule'
+
 export interface OrganizeRules {
   author_aliases: Record<string, string>
   channel_authors: Record<string, string>
+  pattern_rules: Record<string, string>
   config_author_aliases: Record<string, string>
   config_channel_authors: Record<string, string>
+  config_pattern_rules?: Record<string, string>
   source_markers: string[]
 }
 
@@ -220,6 +242,20 @@ export interface TaskActionResult {
   cancelled?: boolean
 }
 
+export interface SchedulerStatus {
+  scheduler_active: boolean
+  running: boolean
+  last_run_at: number
+  last_organize_at: number
+  last_cleanup_at: number
+  last_ok: boolean
+  last_message: string
+  last_organized: number
+  last_held_for_review: number
+  last_cleaned_batches: number
+  last_freed_size: string
+}
+
 export interface AppSettings {
   version: string
   can_save: boolean
@@ -256,6 +292,13 @@ export interface AppSettings {
     scan_library_roots: boolean
     scan_download_root: boolean
     source_markers: string[]
+    auto_organize_enable: boolean
+    auto_organize_interval_minutes: number
+    auto_organize_min_confidence: number
+    auto_organize_existing_only: boolean
+    auto_backup_cleanup_enable: boolean
+    auto_backup_retention_days: number
+    scheduler_status?: SchedulerStatus
   }
   cloud_drive: {
     enable_upload_file: boolean
@@ -275,6 +318,61 @@ export interface AppSettings {
     on_download_complete: boolean
     on_download_failed: boolean
   }
+  media_server: {
+    enable: boolean
+    refresh_after_organize: boolean
+    emby_url: string
+    has_emby_api_key: boolean
+    emby_api_key?: string
+    jellyfin_url: string
+    has_jellyfin_api_key: boolean
+    jellyfin_api_key?: string
+    navidrome_url: string
+    navidrome_username: string
+    has_navidrome_password: boolean
+    navidrome_password?: string
+  }
+}
+
+export interface MediaServerTestResult {
+  ok: boolean
+  triggered: number
+  targets: string[]
+  errors: string[]
+  message: string
+}
+
+export interface AutoOrganizeRunResult {
+  ok: boolean
+  message: string
+  organized: number
+  held_for_review: number
+  cleaned_batches: number
+  freed_size: string
+  status: SchedulerStatus
+}
+
+export interface ChannelSubscription {
+  chat_id: number | string
+  chat_id_str: string
+  last_read_message_id: number
+  download_filter: string
+  upload_telegram_chat_id: string
+  ids_to_retry_count: number
+  finish_task: number
+  total_task: number
+}
+
+export interface ChannelsResponse {
+  channels: ChannelSubscription[]
+  total: number
+  can_sync: boolean
+}
+
+export interface ChannelMutationResult extends ChannelsResponse {
+  ok: boolean
+  persisted?: boolean
+  message: string
 }
 
 export interface CreateDownloadTaskPayload {

@@ -11,8 +11,13 @@ export function SettingsPage({ onAuthRequired }: Props) {
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [markersText, setMarkersText] = useState('')
   const [tgBotTokenInput, setTgBotTokenInput] = useState('')
+  const [embyKeyInput, setEmbyKeyInput] = useState('')
+  const [jellyfinKeyInput, setJellyfinKeyInput] = useState('')
+  const [navidromePassInput, setNavidromePassInput] = useState('')
   const [saving, setSaving] = useState(false)
   const [testingNotify, setTestingNotify] = useState(false)
+  const [testingMedia, setTestingMedia] = useState(false)
+  const [runningAuto, setRunningAuto] = useState(false)
   const [toast, setToast] = useState('')
 
   useEffect(() => {
@@ -36,6 +41,56 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
   function patchNotify<K extends keyof AppSettings['notify']>(key: K, val: AppSettings['notify'][K]) {
     setSettings((prev) => (prev ? { ...prev, notify: { ...prev.notify, [key]: val } } : prev))
+  }
+
+  function patchMediaServer<K extends keyof AppSettings['media_server']>(key: K, val: AppSettings['media_server'][K]) {
+    setSettings((prev) => (prev ? { ...prev, media_server: { ...prev.media_server, [key]: val } } : prev))
+  }
+
+  async function handleTestMediaServer() {
+    if (!settings) return
+    setTestingMedia(true)
+    setToast('')
+    try {
+      const res = await api.testMediaServer({
+        ...settings.media_server,
+        ...(embyKeyInput.trim() ? { emby_api_key: embyKeyInput.trim() } : {}),
+        ...(jellyfinKeyInput.trim() ? { jellyfin_api_key: jellyfinKeyInput.trim() } : {}),
+        ...(navidromePassInput.trim() ? { navidrome_password: navidromePassInput.trim() } : {}),
+      })
+      setToast(res.message)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('媒体服务器刷新请求失败')
+    } finally {
+      setTestingMedia(false)
+    }
+  }
+
+  async function handleRunAutoOrganizeNow() {
+    if (!settings) return
+    setRunningAuto(true)
+    setToast('')
+    try {
+      const res = await api.runAutoOrganizeNow(settings.organize.auto_backup_cleanup_enable)
+      setToast(res.message)
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              organize: {
+                ...prev.organize,
+                scheduler_status: res.status,
+              },
+            }
+          : prev,
+      )
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('执行高置信自动整理失败')
+    } finally {
+      setRunningAuto(false)
+    }
   }
 
   async function handleTestNotify() {
@@ -73,10 +128,19 @@ export function SettingsPage({ onAuthRequired }: Props) {
           ...settings.notify,
           ...(tgBotTokenInput.trim() ? { telegram_bot_token: tgBotTokenInput.trim() } : {}),
         },
+        media_server: {
+          ...settings.media_server,
+          ...(embyKeyInput.trim() ? { emby_api_key: embyKeyInput.trim() } : {}),
+          ...(jellyfinKeyInput.trim() ? { jellyfin_api_key: jellyfinKeyInput.trim() } : {}),
+          ...(navidromePassInput.trim() ? { navidrome_password: navidromePassInput.trim() } : {}),
+        },
       })
       setSettings(res.settings)
       setMarkersText((res.settings.organize.source_markers || []).join('\n'))
       setTgBotTokenInput('')
+      setEmbyKeyInput('')
+      setJellyfinKeyInput('')
+      setNavidromePassInput('')
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -90,9 +154,9 @@ export function SettingsPage({ onAuthRequired }: Props) {
     <form onSubmit={handleSave}>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">SYS // 05 · NODE CONFIG</span>
+          <span className="hud-kicker">SYS // 06 · NODE CONFIG</span>
           <h1>系统设置</h1>
-          <p>LIVE PARAMETERS · ORGANIZE ENGINE · DOWNLOAD RETRY</p>
+          <p>LIVE PARAMETERS · AUTO ORGANIZER · MEDIA SERVER · NOTIFIER</p>
         </div>
         <div className="topbar__spacer" />
         {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
@@ -256,6 +320,96 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   placeholder="例如 .cd2_ready 或 mp3（位于 sync_root 下）"
                 />
               </div>
+            </div>
+
+            {/* 保守自动整理 + 过期备份自动清理 */}
+            <div style={{ padding: '14px 16px', marginBottom: 16, background: 'var(--bg-elevated)', border: '1px solid var(--line)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 10, flexWrap: 'wrap' }}>
+                <label className="check-line" style={{ fontWeight: 600, color: 'var(--accent)' }}>
+                  <input
+                    type="checkbox"
+                    className="rowcheck"
+                    checked={settings.organize.auto_organize_enable}
+                    onChange={(e) => patchOrg('auto_organize_enable', e.target.checked)}
+                  />
+                  高置信自动整理调度（低置信条目保留人工确认）
+                </label>
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  disabled={runningAuto || !settings.organize.enable}
+                  onClick={handleRunAutoOrganizeNow}
+                >
+                  <Icon name="play" size={12} /> {runningAuto ? 'RUNNING…' : '立即执行一次'}
+                </button>
+              </div>
+
+              <div className="form-two">
+                <div className="form-row">
+                  <label>INTERVAL // 轮询间隔（分钟）</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    className="field mono"
+                    value={settings.organize.auto_organize_interval_minutes}
+                    onChange={(e) => patchOrg('auto_organize_interval_minutes', Math.max(5, Number(e.target.value) || 60))}
+                  />
+                </div>
+                <div className="form-row">
+                  <label>MIN_CONFIDENCE // 最低置信度阈值</label>
+                  <select
+                    className="field mono"
+                    value={String(settings.organize.auto_organize_min_confidence)}
+                    onChange={(e) => patchOrg('auto_organize_min_confidence', Number(e.target.value) || 0.95)}
+                  >
+                    <option value="1">1.00（仅精确命中或手动指定）</option>
+                    <option value="0.95">0.95（推荐：已有作者/别名精确命中）</option>
+                    <option value="0.9">0.90（含频道默认作者与明确标签）</option>
+                    <option value="0.85">0.85（较积极，含音频文件名提取）</option>
+                  </select>
+                </div>
+              </div>
+
+              <label className="check-line" style={{ marginBottom: 12 }}>
+                <input
+                  type="checkbox"
+                  className="rowcheck"
+                  checked={settings.organize.auto_organize_existing_only}
+                  onChange={(e) => patchOrg('auto_organize_existing_only', e.target.checked)}
+                />
+                保守模式：仅归档到已有作者目录或已保存规则（防止未标注 ASMR 视频误建新目录）
+              </label>
+
+              <div className="form-two" style={{ alignItems: 'center' }}>
+                <label className="check-line">
+                  <input
+                    type="checkbox"
+                    className="rowcheck"
+                    checked={settings.organize.auto_backup_cleanup_enable}
+                    onChange={(e) => patchOrg('auto_backup_cleanup_enable', e.target.checked)}
+                  />
+                  自动清理过期整理备份
+                </label>
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>RETENTION_DAYS // 备份保留天数</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    className="field mono"
+                    value={settings.organize.auto_backup_retention_days}
+                    onChange={(e) => patchOrg('auto_backup_retention_days', Math.max(1, Number(e.target.value) || 7))}
+                  />
+                </div>
+              </div>
+
+              {settings.organize.scheduler_status && settings.organize.scheduler_status.last_run_at > 0 && (
+                <div className="mono muted" style={{ fontSize: 11, marginTop: 10 }}>
+                  [LAST_RUN] {new Date(settings.organize.scheduler_status.last_run_at * 1000).toLocaleString()} ·{' '}
+                  {settings.organize.scheduler_status.last_message}
+                </div>
+              )}
             </div>
 
             <div className="form-row" style={{ marginBottom: 0 }}>
@@ -458,6 +612,117 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   <input type="checkbox" className="rowcheck" checked={settings.notify.on_download_complete} onChange={(e) => patchNotify('on_download_complete', e.target.checked)} />
                   下载任务通知
                 </label>
+              </div>
+            </div>
+
+            {/* Emby / Jellyfin / Navidrome 媒体库自动刷新 */}
+            <div className="card" style={{ padding: '20px 22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>MEDIA.SERVER // 媒体库刷新</h3>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                  <label className="check-line" style={{ fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      className="rowcheck"
+                      checked={settings.media_server.enable}
+                      onChange={(e) => patchMediaServer('enable', e.target.checked)}
+                    />
+                    启用刷新
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={testingMedia}
+                    onClick={handleTestMediaServer}
+                  >
+                    <Icon name="server" size={13} /> {testingMedia ? 'SCANNING…' : '测试并刷新'}
+                  </button>
+                </div>
+              </div>
+
+              <label className="check-line" style={{ marginBottom: 14, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  className="rowcheck"
+                  checked={settings.media_server.refresh_after_organize}
+                  onChange={(e) => patchMediaServer('refresh_after_organize', e.target.checked)}
+                />
+                媒体整理完成后自动通知 Emby / Jellyfin / Navidrome 扫描入库
+              </label>
+
+              <div className="form-two">
+                <div className="form-row">
+                  <label>EMBY_URL // Emby 服务地址</label>
+                  <input
+                    className="field mono"
+                    value={settings.media_server.emby_url}
+                    onChange={(e) => patchMediaServer('emby_url', e.target.value)}
+                    placeholder="http://192.168.1.10:8096"
+                  />
+                </div>
+                <div className="form-row">
+                  <label>EMBY_API_KEY {settings.media_server.has_emby_api_key ? '（已配置）' : ''}</label>
+                  <input
+                    type="password"
+                    className="field mono"
+                    value={embyKeyInput}
+                    onChange={(e) => setEmbyKeyInput(e.target.value)}
+                    placeholder={settings.media_server.has_emby_api_key ? '••••••••（留空保持不变）' : 'Emby API Key'}
+                  />
+                </div>
+              </div>
+
+              <div className="form-two">
+                <div className="form-row">
+                  <label>JELLYFIN_URL // Jellyfin 服务地址</label>
+                  <input
+                    className="field mono"
+                    value={settings.media_server.jellyfin_url}
+                    onChange={(e) => patchMediaServer('jellyfin_url', e.target.value)}
+                    placeholder="http://192.168.1.10:8096"
+                  />
+                </div>
+                <div className="form-row">
+                  <label>JELLYFIN_API_KEY {settings.media_server.has_jellyfin_api_key ? '（已配置）' : ''}</label>
+                  <input
+                    type="password"
+                    className="field mono"
+                    value={jellyfinKeyInput}
+                    onChange={(e) => setJellyfinKeyInput(e.target.value)}
+                    placeholder={settings.media_server.has_jellyfin_api_key ? '••••••••（留空保持不变）' : 'Jellyfin API Key'}
+                  />
+                </div>
+              </div>
+
+              <div className="form-row">
+                <label>NAVIDROME_URL // Navidrome / Subsonic 地址</label>
+                <input
+                  className="field mono"
+                  value={settings.media_server.navidrome_url}
+                  onChange={(e) => patchMediaServer('navidrome_url', e.target.value)}
+                  placeholder="http://192.168.1.10:4533"
+                />
+              </div>
+              <div className="form-two">
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>NAVIDROME_USER // 用户名</label>
+                  <input
+                    className="field mono"
+                    value={settings.media_server.navidrome_username}
+                    onChange={(e) => patchMediaServer('navidrome_username', e.target.value)}
+                    placeholder="admin"
+                  />
+                </div>
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>NAVIDROME_PASS {settings.media_server.has_navidrome_password ? '（已配置）' : ''}</label>
+                  <input
+                    type="password"
+                    className="field mono"
+                    value={navidromePassInput}
+                    onChange={(e) => setNavidromePassInput(e.target.value)}
+                    placeholder={settings.media_server.has_navidrome_password ? '••••••••（留空保持不变）' : '密码（Subsonic MD5+Salt 鉴权）'}
+                  />
+                </div>
               </div>
             </div>
           </div>

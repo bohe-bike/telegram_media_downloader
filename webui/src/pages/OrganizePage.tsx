@@ -7,6 +7,7 @@ import type {
   OrganizeExecuteJob,
   OrganizePlan,
   OrganizeRules,
+  OrganizeRuleType,
 } from '../api/types'
 import { Icon } from '../components/Icon'
 import { OrganizeBadge } from '../components/Badges'
@@ -37,8 +38,10 @@ function formatTs(ts: number): string {
 
 export function OrganizePage({ onAuthRequired, onCount }: Props) {
   const [view, setView] = useState<SubView>('plan')
+  const [planLayout, setPlanLayout] = useState<'list' | 'grid'>('list')
   const [plan, setPlan] = useState<OrganizePlan | null>(null)
   const [folder, setFolder] = useState('all')
+  const [styleFilter, setStyleFilter] = useState('all')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -47,6 +50,9 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   const [editAuthor, setEditAuthor] = useState('')
   const [saveAlias, setSaveAlias] = useState(false)
   const [saveChannelRule, setSaveChannelRule] = useState(false)
+  const [bulkAuthor, setBulkAuthor] = useState('')
+  const [bulkSavePattern, setBulkSavePattern] = useState(false)
+  const [bulkPatternText, setBulkPatternText] = useState('')
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('skip')
   const [fallbackTagError, setFallbackTagError] = useState(false)
   const [job, setJob] = useState<OrganizeExecuteJob | null>(null)
@@ -57,7 +63,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
 
   // 规则库状态
   const [rules, setRules] = useState<OrganizeRules | null>(null)
-  const [newRuleType, setNewRuleType] = useState<'author_alias' | 'channel_author'>('author_alias')
+  const [newRuleType, setNewRuleType] = useState<OrganizeRuleType>('author_alias')
   const [newRuleKey, setNewRuleKey] = useState('')
   const [newRuleVal, setNewRuleVal] = useState('')
 
@@ -154,12 +160,28 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
 
   const knownAuthors = useMemo(() => plan?.known_authors ?? [], [plan])
 
+  const styleGroups = useMemo(() => {
+    if (!plan) return []
+    const counts = new Map<string, number>()
+    for (const e of plan.entries) {
+      if (e.style_group) {
+        counts.set(e.style_group, (counts.get(e.style_group) ?? 0) + 1)
+      }
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1])
+  }, [plan])
+
   const filtered = useMemo(() => {
     if (!plan) return []
-    return folder === 'all'
-      ? plan.entries
-      : plan.entries.filter((e) => (e.channel_folder || '下载根目录') === folder)
-  }, [plan, folder])
+    return plan.entries.filter((e) => {
+      if (folder !== 'all' && (e.channel_folder || '下载根目录') !== folder) return false
+      if (styleFilter === 'unconfirmed') return !e.author && e.status === 'planned'
+      if (styleFilter === 'video') return e.kind === 'video'
+      if (styleFilter === 'audio') return e.kind === 'audio'
+      if (styleFilter.startsWith('style:')) return e.style_group === styleFilter.slice(6)
+      return true
+    })
+  }, [plan, folder, styleFilter])
 
   const selectable = useMemo(
     () => filtered.filter((e) => canSelectEntry(e, conflictPolicy)),
@@ -169,6 +191,23 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     () => selectable.filter((e) => selected.has(e.id)).map((e) => e.id),
     [selectable, selected],
   )
+  const selectedSuggestedPattern = useMemo(() => {
+    const pats = new Set(
+      selectable
+        .filter((e) => selected.has(e.id) && e.suggested_pattern)
+        .map((e) => e.suggested_pattern as string),
+    )
+    return pats.size === 1 ? Array.from(pats)[0] : ''
+  }, [selectable, selected])
+
+  useEffect(() => {
+    if (selectedSuggestedPattern) {
+      setBulkPatternText(selectedSuggestedPattern)
+    } else if (visibleSelectedIds.length === 0) {
+      setBulkPatternText('')
+      setBulkSavePattern(false)
+    }
+  }, [selectedSuggestedPattern, visibleSelectedIds.length])
   const allSelected = selectable.length > 0 && visibleSelectedIds.length === selectable.length
 
   function toggleOne(id: string) {
@@ -258,6 +297,38 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     if (ok) cancelEdit()
   }
 
+  async function submitBulkAssign(e: React.FormEvent) {
+    e.preventDefault()
+    if (visibleSelectedIds.length === 0) return
+    setBusy(true)
+    setToast('')
+    try {
+      const res = await api.bulkUpdateOrganizeEntries({
+        entry_ids: visibleSelectedIds,
+        author: bulkAuthor.trim(),
+        save_pattern: bulkSavePattern ? bulkPatternText.trim() : '',
+      })
+      setToast(res.message)
+      setPlan(res.plan)
+      onCount(res.plan.summary.move + res.plan.summary.conflict + res.plan.summary.pending)
+      const validIds = new Set(
+        res.plan.entries
+          .filter((item) => canSelectEntry(item, conflictPolicy))
+          .map((item) => item.id),
+      )
+      setSelected((prev) => new Set(Array.from(prev).filter((id) => validIds.has(id))))
+      if (res.ok) {
+        setBulkAuthor('')
+        setBulkSavePattern(false)
+      }
+    } catch (err) {
+      if (err instanceof AuthRequiredError) onAuthRequired()
+      else setToast('批量指定作者失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function execute(ids?: string[]) {
     setBusy(true)
     setToast('')
@@ -313,7 +384,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     }
   }
 
-  async function handleDeleteRule(ruleType: 'author_alias' | 'channel_author', key: string) {
+  async function handleDeleteRule(ruleType: OrganizeRuleType, key: string) {
     setBusy(true)
     setToast('')
     try {
@@ -365,6 +436,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   const summary = plan?.summary
   const aliasEntries = Object.entries(rules?.author_aliases ?? {})
   const channelEntries = Object.entries(rules?.channel_authors ?? {})
+  const patternEntries = Object.entries(rules?.pattern_rules ?? {})
+  const ffmpegAvailable = Boolean(plan?.options?.ffmpeg_available)
 
   return (
     <div style={{ paddingBottom: previewEntry ? 140 : 0 }}>
@@ -465,6 +538,40 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                 </select>
                 <select
                   className="field filter-select"
+                  value={styleFilter}
+                  onChange={(e) => setStyleFilter(e.target.value)}
+                  title="按媒体类型、待确认状态或命名风格聚类筛选"
+                >
+                  <option value="all">全部条目 ({plan.entries.length})</option>
+                  <option value="unconfirmed">仅待确认作者 ({summary?.pending ?? 0})</option>
+                  <option value="video">仅视频 (MP4/MOV)</option>
+                  <option value="audio">仅音频 (MP3/FLAC)</option>
+                  {styleGroups.map(([grp, cnt]) => (
+                    <option key={grp} value={`style:${grp}`}>{grp} ({cnt})</option>
+                  ))}
+                </select>
+                <div style={{ display: 'inline-flex', border: '1px solid var(--line)' }}>
+                  <button
+                    type="button"
+                    className={`btn btn--sm ${planLayout === 'list' ? 'btn--primary' : 'btn--ghost'}`}
+                    style={{ border: 'none', height: 32 }}
+                    onClick={() => setPlanLayout('list')}
+                    title="表格列表视图"
+                  >
+                    <Icon name="list" size={13} /> 列表
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn--sm ${planLayout === 'grid' ? 'btn--primary' : 'btn--ghost'}`}
+                    style={{ border: 'none', height: 32 }}
+                    onClick={() => setPlanLayout('grid')}
+                    title="视频多帧缩略图 + 音频封面审阅墙"
+                  >
+                    <Icon name="grid" size={13} /> 缩略图墙
+                  </button>
+                </div>
+                <select
+                  className="field filter-select"
                   value={conflictPolicy}
                   disabled={busy}
                   onChange={(e) => setConflictPolicy(e.target.value as ConflictPolicy)}
@@ -498,9 +605,52 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   disabled={busy || selectable.length === 0 || plan?.mount_health?.ok === false}
                   onClick={() => execute(selectable.map((e) => e.id))}
                 >
-                  {busy ? 'EXECUTING…' : folder === 'all' ? '执行全部' : '执行当前筛选'}
+                  {busy ? 'EXECUTING…' : folder === 'all' && styleFilter === 'all' ? '执行全部' : '执行当前筛选'}
                 </button>
               </div>
+
+              {visibleSelectedIds.length > 0 && (
+                <form className="card bulk-bar" onSubmit={submitBulkAssign}>
+                  <span className="hud-kicker">BULK.ASSIGN // 已选 {visibleSelectedIds.length} 项</span>
+                  <input
+                    className="field mono"
+                    list="organize-known-authors"
+                    style={{ width: 200, height: 32, fontSize: 12 }}
+                    placeholder="输入或选择目标作者（留空重置）"
+                    value={bulkAuthor}
+                    onChange={(e) => setBulkAuthor(e.target.value)}
+                  />
+                  <label className="check-line" style={{ fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      className="rowcheck"
+                      checked={bulkSavePattern}
+                      onChange={(e) => setBulkSavePattern(e.target.checked)}
+                    />
+                    同时保存命名模板正则
+                  </label>
+                  {bulkSavePattern && (
+                    <input
+                      className="field mono"
+                      style={{ width: 240, height: 32, fontSize: 12 }}
+                      placeholder="例如 ^ASMR剧情.*【Hires"
+                      value={bulkPatternText}
+                      onChange={(e) => setBulkPatternText(e.target.value)}
+                    />
+                  )}
+                  <button type="submit" className="btn btn--primary btn--sm" style={{ height: 32 }} disabled={busy}>
+                    <Icon name="check-circle" size={13} /> 批量指派作者
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--sm"
+                    style={{ height: 32 }}
+                    onClick={() => setSelected(new Set())}
+                  >
+                    取消全选
+                  </button>
+                </form>
+              )}
 
               <datalist id="organize-known-authors">
                 {knownAuthors.map((name) => (
@@ -508,6 +658,121 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                 ))}
               </datalist>
 
+              {planLayout === 'grid' ? (
+                <>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12, flexWrap: 'wrap' }}>
+                    <label className="check-line" style={{ fontSize: 12 }}>
+                      <input type="checkbox" className="rowcheck" checked={allSelected} onChange={toggleAll} />
+                      全选当前筛选 ({selectable.length} 项)
+                    </label>
+                    <span className="mono muted" style={{ fontSize: 11 }}>
+                      {ffmpegAvailable
+                        ? 'THUMB // FFMPEG 3-FRAME KEYFRAME CACHE READY'
+                        : 'THUMB // BROWSER METADATA PREVIEW MODE (安装 ffmpeg 可启用三帧快览缓存)'}
+                    </span>
+                  </div>
+                  {loading ? (
+                    <div className="card empty">[ SCANNING // 正在生成计划… ]</div>
+                  ) : filtered.length === 0 ? (
+                    <div className="card empty">[ CLEAN // 当前筛选没有待整理条目 ]</div>
+                  ) : (
+                    <div className="thumb-grid">
+                      {filtered.map((entry: OrganizeEntry) => {
+                        const canSelect = canSelectEntry(entry, conflictPolicy)
+                        const isChecked = selected.has(entry.id)
+                        return (
+                          <div key={entry.id} className={`card thumb-card ${isChecked ? 'is-selected' : ''}`}>
+                            <div className="thumb-card__head">
+                              <input
+                                type="checkbox"
+                                className="rowcheck"
+                                disabled={!canSelect}
+                                checked={isChecked}
+                                onChange={() => toggleOne(entry.id)}
+                                style={{ opacity: canSelect ? 1 : 0.28 }}
+                              />
+                              <span className={`fname__ic ${fileKind(entry.filename)}`}>{fileTag(entry.filename)}</span>
+                              {entry.style_group && (
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontSize: 10,
+                                    color: 'var(--accent)',
+                                    border: '1px solid var(--line)',
+                                    padding: '1px 6px',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    maxWidth: 165,
+                                  }}
+                                  title={entry.style_group}
+                                >
+                                  {entry.style_group}
+                                </span>
+                              )}
+                              <span style={{ flex: 1 }} />
+                              <OrganizeBadge
+                                status={entry.status}
+                                conflict={entry.conflict}
+                                duplicate={entry.duplicate}
+                                action={entry.action}
+                                author={entry.author}
+                              />
+                            </div>
+
+                            <div onClick={() => canSelect && toggleOne(entry.id)} style={{ cursor: canSelect ? 'pointer' : 'default' }}>
+                              <MediaThumbStrip entry={entry} ffmpegAvailable={ffmpegAvailable} />
+                            </div>
+
+                            <div className="thumb-card__title mono" title={entry.filename}>
+                              {entry.filename}
+                            </div>
+
+                            <div className="thumb-card__foot">
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden' }} title={entry.reason}>
+                                {entry.author ? (
+                                  <>
+                                    <i style={{ width: 6, height: 6, flexShrink: 0, transform: 'rotate(45deg)', background: channelColor(entry.author) }} />
+                                    <span style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.author}</span>
+                                    <span style={confStyle(entry.confidence)}>
+                                      {entry.confidence.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="faint mono" style={{ fontSize: 11 }}>UNCONFIRMED</span>
+                                )}
+                              </span>
+                              <div style={{ display: 'inline-flex', gap: 4, flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  className="btn btn--ghost btn--sm"
+                                  style={{ height: 24, padding: '0 8px' }}
+                                  onClick={() => openPreview(entry)}
+                                >
+                                  <Icon name="play" size={11} /> 预览
+                                </button>
+                                {entry.status === 'planned' && (
+                                  <button
+                                    type="button"
+                                    className="btn btn--sm"
+                                    style={{ height: 24, padding: '0 8px' }}
+                                    onClick={() => {
+                                      openPreview(entry)
+                                      setQuickAuthor(entry.author || '')
+                                    }}
+                                  >
+                                    <Icon name="edit" size={11} /> 作者
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </>
+              ) : (
               <div className="tablecard">
                 <table className="tbl">
                   <thead>
@@ -681,6 +946,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   </tbody>
                 </table>
               </div>
+              )}
             </>
           )}
         </>
@@ -696,15 +962,22 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                 className="field"
                 style={{ width: 170, height: 34, fontSize: 12 }}
                 value={newRuleType}
-                onChange={(e) => setNewRuleType(e.target.value as 'author_alias' | 'channel_author')}
+                onChange={(e) => setNewRuleType(e.target.value as OrganizeRuleType)}
               >
                 <option value="author_alias">作者别名映射</option>
                 <option value="channel_author">频道默认作者</option>
+                <option value="pattern_rule">命名模板正则</option>
               </select>
               <input
-                className="field"
-                style={{ width: 210, height: 34, fontSize: 12 }}
-                placeholder={newRuleType === 'author_alias' ? '别名（如 小A）' : '频道文件夹名'}
+                className="field mono"
+                style={{ width: 240, height: 34, fontSize: 12 }}
+                placeholder={
+                  newRuleType === 'author_alias'
+                    ? '别名（如 RealDada / btc）'
+                    : newRuleType === 'channel_author'
+                      ? '频道文件夹名'
+                      : '正则（如 ^音频_ASMR.*Hi_Res）'
+                }
                 value={newRuleKey}
                 onChange={(e) => setNewRuleKey(e.target.value)}
               />
@@ -791,6 +1064,40 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                 </tbody>
               </table>
             </div>
+          </div>
+
+          <div className="tablecard">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>PATTERN REGEX // 命名模板正则（命中任意文件名片段）</th>
+                  <th>TARGET AUTHOR // 正式作者</th>
+                  <th style={{ width: 70 }}>OP</th>
+                </tr>
+              </thead>
+              <tbody>
+                {patternEntries.length === 0 && (
+                  <tr><td colSpan={3} className="empty">[ EMPTY // 暂无命名模板正则规则（可在计划页批量指派时自动生成） ]</td></tr>
+                )}
+                {patternEntries.map(([pat, canonical]) => (
+                  <tr key={pat}>
+                    <td className="mono" style={{ fontSize: 12 }}>{pat}</td>
+                    <td style={{ color: 'var(--accent)' }}>{canonical}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        style={{ height: 26, padding: '0 8px', color: 'var(--danger)' }}
+                        disabled={busy}
+                        onClick={() => handleDeleteRule('pattern_rule', pat)}
+                      >
+                        <Icon name="trash" size={13} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}
@@ -957,6 +1264,74 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+function MediaThumbStrip({ entry, ffmpegAvailable }: { entry: OrganizeEntry; ffmpegAvailable: boolean }) {
+  const [failedSlots, setFailedSlots] = useState<Record<number, boolean>>({})
+
+  if (entry.kind === 'audio') {
+    const coverFailed = Boolean(failedSlots[0])
+    return (
+      <div className="thumb-strip thumb-strip--audio">
+        <div className="thumb-slot" style={{ aspectRatio: '1 / 1' }}>
+          {!coverFailed ? (
+            <img
+              src={api.organizeThumbUrl(entry.id, 0)}
+              alt=""
+              loading="lazy"
+              onError={() => setFailedSlots((p) => ({ ...p, 0: true }))}
+            />
+          ) : (
+            <span className="mono faint" style={{ fontSize: 10 }}>NO COVER</span>
+          )}
+        </div>
+        <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <span className="mono muted" style={{ fontSize: 10 }}>CHANNEL // {entry.channel_folder || '下载根目录'}</span>
+          <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            {entry.reason || '音频文件'}
+          </span>
+        </div>
+      </div>
+    )
+  }
+
+  // Video: 3-frame strip when ffmpeg is available; fallback to browser <video> metadata preview
+  if (!ffmpegAvailable || failedSlots[0]) {
+    return (
+      <div className="thumb-strip" style={{ gridTemplateColumns: '1fr' }}>
+        <div className="thumb-slot" style={{ aspectRatio: '16 / 9' }}>
+          <video
+            preload="metadata"
+            muted
+            playsInline
+            src={`${api.previewOrganizeUrl(entry.id)}#t=2`}
+          />
+          <span className="thumb-slot__tag">FRAME // 00:02</span>
+        </div>
+      </div>
+    )
+  }
+
+  const labels = ['01 片头', '02 22%', '03 55%']
+  return (
+    <div className="thumb-strip">
+      {[0, 1, 2].map((slot) => (
+        <div key={slot} className="thumb-slot">
+          {!failedSlots[slot] ? (
+            <img
+              src={api.organizeThumbUrl(entry.id, slot)}
+              alt=""
+              loading="lazy"
+              onError={() => setFailedSlots((p) => ({ ...p, [slot]: true }))}
+            />
+          ) : (
+            <span className="mono faint" style={{ fontSize: 9 }}>—</span>
+          )}
+          <span className="thumb-slot__tag">{labels[slot]}</span>
+        </div>
+      ))}
     </div>
   )
 }

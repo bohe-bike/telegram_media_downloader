@@ -6,7 +6,7 @@ import type { Theme } from '../lib/useTheme'
 interface ShellProps {
   theme: Theme
   setTheme: (t: Theme) => void
-  counts: { active: number; results: number; organize: number }
+  counts: { active: number; results: number; organize: number; channels: number }
   systemStatus: { paused: boolean; downloading: number; queued: number; completed: number }
   onLogout?: () => void
   children: ReactNode
@@ -49,13 +49,17 @@ export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, chil
             <span className="nav__idx">03</span>
             <Icon name="folder-plus" /> 整理计划 <span className="count">[{counts.organize}]</span>
           </NavLink>
+          <NavLink to="/channels" className={({ isActive }) => (isActive ? 'is-active' : '')}>
+            <span className="nav__idx">04</span>
+            <Icon name="radio" /> 频道订阅 <span className="count">[{counts.channels}]</span>
+          </NavLink>
           <span className="nav__label" style={{ marginTop: 14 }}>SYS // 系统</span>
           <NavLink to="/logs" className={({ isActive }) => (isActive ? 'is-active' : '')}>
-            <span className="nav__idx">04</span>
+            <span className="nav__idx">05</span>
             <Icon name="terminal" /> 实时日志
           </NavLink>
           <NavLink to="/settings" className={({ isActive }) => (isActive ? 'is-active' : '')}>
-            <span className="nav__idx">05</span>
+            <span className="nav__idx">06</span>
             <Icon name="settings" /> 系统设置
           </NavLink>
         </nav>
