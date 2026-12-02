@@ -20,6 +20,9 @@ import type {
   FingerprintsResponse,
   LogsResponse,
   MediaServerTestResult,
+  MeTubeAddPayload,
+  MeTubeAddResult,
+  MeTubeTestResult,
   NotifyTestResult,
   OrganizeBackupsResponse,
   OrganizeHistoryResponse,
@@ -272,6 +275,28 @@ export const api = {
     const contentType = res.headers.get('content-type') || ''
     if (contentType.includes('text/html')) throw new AuthRequiredError()
     return (await res.json()) as MediaServerTestResult
+  },
+  async testMeTube(metube?: Partial<AppSettings['metube']>): Promise<MeTubeTestResult> {
+    const res = await fetch('/test_metube', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(metube ? { metube } : {}),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as MeTubeTestResult
+  },
+  async addMeTubeDownload(payload: MeTubeAddPayload): Promise<MeTubeAddResult> {
+    const res = await fetch('/metube_add', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as MeTubeAddResult
   },
   async runAutoOrganizeNow(include_cleanup = false): Promise<AutoOrganizeRunResult> {
     const res = await fetch('/run_auto_organize_now', {

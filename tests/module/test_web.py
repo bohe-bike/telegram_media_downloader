@@ -500,3 +500,52 @@ class WebRoutesTestCase(unittest.TestCase):
             finally:
                 organizer.configure(orig_org)
                 organizer.reset()
+
+    def test_metube_settings_test_and_add_endpoints(self):
+        from module import metube
+
+        self.flask_app.config["LOGIN_DISABLED"] = True
+        orig_mt = metube.get_config()
+        orig_org = organizer.get_config()
+        try:
+            with self.flask_app.test_client() as client:
+                save_resp = client.post(
+                    "/save_settings",
+                    json={
+                        "organize": {
+                            "extra_scan_dirs": ["/app/downloads/metube"],
+                            "cleanup_sidecar_info_json": True,
+                        },
+                        "metube": {
+                            "enable": True,
+                            "url": "http://metube:8081",
+                            "default_format": "mp4",
+                            "default_quality": "1080",
+                        },
+                    },
+                )
+                self.assertEqual(200, save_resp.status_code)
+                st = save_resp.get_json()["settings"]
+                self.assertEqual(["/app/downloads/metube"], st["organize"]["extra_scan_dirs"])
+                self.assertTrue(st["metube"]["enable"])
+                self.assertEqual("http://metube:8081", st["metube"]["url"])
+
+                with mock.patch.object(
+                    metube, "check_connection", return_value={"ok": True, "message": "ok", "queue": 0}
+                ):
+                    t_resp = client.post("/test_metube", json={})
+                    self.assertEqual(200, t_resp.status_code)
+                    self.assertTrue(t_resp.get_json()["ok"])
+
+                with mock.patch.object(metube, "_post_add", return_value={"status": "ok"}) as post_mock:
+                    add_resp = client.post(
+                        "/metube_add",
+                        json={"urls": ["https://youtu.be/demo1"], "format": "mp3"},
+                    )
+                    self.assertEqual(200, add_resp.status_code)
+                    self.assertTrue(add_resp.get_json()["ok"])
+                    self.assertEqual(1, post_mock.call_count)
+        finally:
+            metube.configure(orig_mt)
+            organizer.configure(orig_org)
+            organizer.reset()

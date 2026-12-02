@@ -46,6 +46,8 @@ export default defineConfig({
       '/create_download_task': 'http://127.0.0.1:5000',
       '/test_notification': 'http://127.0.0.1:5000',
       '/test_media_server': 'http://127.0.0.1:5000',
+      '/test_metube': 'http://127.0.0.1:5000',
+      '/metube_add': 'http://127.0.0.1:5000',
       '/run_auto_organize_now': 'http://127.0.0.1:5000',
       '/get_channels': 'http://127.0.0.1:5000',
       '/save_channel': 'http://127.0.0.1:5000',

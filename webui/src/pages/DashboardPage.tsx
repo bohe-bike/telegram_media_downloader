@@ -26,13 +26,17 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
   const [toast, setToast] = useState('')
   const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null)
   const [showNewTask, setShowNewTask] = useState(false)
-  const [taskMode, setTaskMode] = useState<'links' | 'range'>('links')
+  const [taskMode, setTaskMode] = useState<'links' | 'range' | 'metube'>('links')
   const [taskLinks, setTaskLinks] = useState('')
   const [taskTarget, setTaskTarget] = useState('')
   const [taskStartId, setTaskStartId] = useState('')
   const [taskEndId, setTaskEndId] = useState('')
   const [taskLimit, setTaskLimit] = useState('')
   const [taskFilter, setTaskFilter] = useState('')
+  const [metubeUrls, setMetubeUrls] = useState('')
+  const [metubeFormat, setMetubeFormat] = useState('any')
+  const [metubeQuality, setMetubeQuality] = useState('best')
+  const [metubeFolder, setMetubeFolder] = useState('')
   const [submittingTask, setSubmittingTask] = useState(false)
   const [taskError, setTaskError] = useState('')
   const pendingRef = useRef(false)
@@ -125,6 +129,27 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
     setSubmittingTask(true)
     setTaskError('')
     try {
+      if (taskMode === 'metube') {
+        const urls = metubeUrls
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const res = await api.addMeTubeDownload({
+          urls,
+          format: metubeFormat,
+          quality: metubeQuality,
+          folder: metubeFolder.trim(),
+        })
+        if (!res.ok) {
+          setTaskError(res.message)
+        } else {
+          setToast(res.message)
+          setShowNewTask(false)
+          setMetubeUrls('')
+          setMetubeFolder('')
+        }
+        return
+      }
       const payload =
         taskMode === 'links'
           ? {
@@ -420,6 +445,13 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
               >
                 02 RANGE // 频道范围扫描
               </button>
+              <button
+                type="button"
+                className={`subnav__btn ${taskMode === 'metube' ? 'is-active' : ''}`}
+                onClick={() => setTaskMode('metube')}
+              >
+                03 YOUTUBE // MeTube
+              </button>
             </div>
 
             {taskMode === 'links' ? (
@@ -435,6 +467,51 @@ export function DashboardPage({ speed, uploadSpeed, onSummary, onStateChange, do
                   autoFocus
                 />
               </div>
+            ) : taskMode === 'metube' ? (
+              <>
+                <div className="form-row">
+                  <label>YOUTUBE / YT-DLP URLS // 支持 YouTube / B站 / X 等，每行一条</label>
+                  <textarea
+                    className="field mono"
+                    rows={4}
+                    style={{ height: 'auto', padding: '10px 12px', resize: 'vertical' }}
+                    placeholder={'https://www.youtube.com/watch?v=...\nhttps://youtu.be/...'}
+                    value={metubeUrls}
+                    onChange={(e) => setMetubeUrls(e.target.value)}
+                    autoFocus
+                  />
+                </div>
+                <div className="form-two">
+                  <div className="form-row">
+                    <label>FORMAT // 输出格式</label>
+                    <select className="field" value={metubeFormat} onChange={(e) => setMetubeFormat(e.target.value)}>
+                      <option value="any">原画视频 (any)</option>
+                      <option value="mp4">视频 (MP4)</option>
+                      <option value="mp3">仅音频 (MP3)</option>
+                      <option value="m4a">仅音频 (M4A)</option>
+                      <option value="flac">无损音频 (FLAC)</option>
+                    </select>
+                  </div>
+                  <div className="form-row">
+                    <label>QUALITY // 画质偏好</label>
+                    <select className="field" value={metubeQuality} onChange={(e) => setMetubeQuality(e.target.value)}>
+                      <option value="best">最高 (best)</option>
+                      <option value="2160">4K (2160p)</option>
+                      <option value="1080">1080p</option>
+                      <option value="720">720p</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="form-row">
+                  <label>SUBFOLDER // MeTube 子目录（可选，留空保存到根目录）</label>
+                  <input
+                    className="field mono"
+                    placeholder="留空即可（建议开启 writeinfojson 自动识别频道作者）"
+                    value={metubeFolder}
+                    onChange={(e) => setMetubeFolder(e.target.value)}
+                  />
+                </div>
+              </>
             ) : (
               <>
                 <div className="form-row">

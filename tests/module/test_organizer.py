@@ -766,3 +766,34 @@ class OrganizerTestCase(unittest.TestCase):
         self.assertEqual((fake_jpeg, "image/jpeg"), first)
         self.assertEqual((fake_jpeg, "image/jpeg"), second)
         self.assertEqual(1, ext_mock.call_count)
+
+    def test_extra_scan_dirs_and_ytdlp_info_json_sidecar(self):
+        # Existing author folder + alias for YouTube channel name
+        os.makedirs(os.path.join(self.sync_root, "mp4", "黑銀夜烏"), exist_ok=True)
+        self.config.author_aliases = {"黑銀夜烏 Ch.": "黑銀夜烏"}
+
+        metube_dir = os.path.join(self.root, "metube_downloads")
+        os.makedirs(metube_dir, exist_ok=True)
+        self.config.extra_scan_dirs = [metube_dir]
+        self.config.cleanup_sidecar_info_json = True
+
+        video = self._touch(os.path.join(metube_dir, "深夜耳语助眠.mp4"), b"yt-video-bytes")
+        sidecar = os.path.join(metube_dir, "深夜耳语助眠.info.json")
+        with open(sidecar, "w", encoding="utf-8") as fh:
+            fh.write('{"channel": "黑銀夜烏 Ch.", "uploader": "Karasu"}')
+
+        plan = organizer.build_plan()
+        self.assertEqual(1, len(plan["entries"]))
+        entry = plan["entries"][0]
+        self.assertEqual("黑銀夜烏", entry["author"])
+        self.assertGreaterEqual(entry["confidence"], 0.95)
+        self.assertIn("info.json", entry["reason"])
+        self.assertEqual("metube_downloads", entry["channel_folder"])
+
+        res = organizer.execute_plan()
+        self.assertTrue(res["ok"])
+        self.assertTrue(
+            os.path.isfile(os.path.join(self.sync_root, "mp4", "黑銀夜烏", "深夜耳语助眠.mp4"))
+        )
+        # Companion .info.json was cleaned up automatically after archiving.
+        self.assertFalse(os.path.exists(sidecar))

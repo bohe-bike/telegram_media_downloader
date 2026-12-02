@@ -277,6 +277,8 @@ export interface AppSettings {
     enable: boolean
     sync_root: string
     download_root: string
+    extra_scan_dirs: string[]
+    cleanup_sidecar_info_json: boolean
     audio_dir: string
     video_dir: string
     pending_dir: string
@@ -332,6 +334,33 @@ export interface AppSettings {
     has_navidrome_password: boolean
     navidrome_password?: string
   }
+  metube: {
+    enable: boolean
+    url: string
+    default_quality: string
+    default_format: string
+    default_folder: string
+  }
+}
+
+export interface MeTubeTestResult {
+  ok: boolean
+  message: string
+  queue?: number
+}
+
+export interface MeTubeAddPayload {
+  urls: string[]
+  quality?: string
+  format?: string
+  folder?: string
+}
+
+export interface MeTubeAddResult {
+  ok: boolean
+  queued: number
+  errors: string[]
+  message: string
 }
 
 export interface MediaServerTestResult {

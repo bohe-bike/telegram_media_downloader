@@ -290,6 +290,8 @@ class OrganizeConfig:
         self.rules_file = ""
         self.meta_file = ""
         self.download_root = ""
+        self.extra_scan_dirs: List[str] = []
+        self.cleanup_sidecar_info_json = True
         self.source_markers = list(DEFAULT_SOURCE_MARKERS)
         self.author_aliases: Dict[str, str] = {}
         self.channel_authors: Dict[str, str] = {}
@@ -335,6 +337,13 @@ def assign_organize_config(config: OrganizeConfig, raw: dict) -> OrganizeConfig:
         config.meta_file = str(raw["meta_file"])
     if raw.get("download_root") is not None:
         config.download_root = str(raw["download_root"])
+    if isinstance(raw.get("extra_scan_dirs"), list):
+        config.extra_scan_dirs = [
+            str(d).strip() for d in raw["extra_scan_dirs"] if str(d).strip()
+        ]
+    config.cleanup_sidecar_info_json = bool(
+        raw.get("cleanup_sidecar_info_json", config.cleanup_sidecar_info_json)
+    )
     if isinstance(raw.get("source_markers"), list):
         config.source_markers = [str(item) for item in raw["source_markers"] if item]
     if isinstance(raw.get("author_aliases"), dict):
@@ -1289,7 +1298,96 @@ def _channel_folder(config: OrganizeConfig, path: str, chat_title: str = "") -> 
             # downloads/<频道>/<日期>/... -> 频道
             if len(parts) > 1:
                 return parts[0]
+    for extra in config.extra_scan_dirs or []:
+        if not extra:
+            continue
+        abs_extra = os.path.abspath(extra)
+        try:
+            relative = os.path.relpath(path, abs_extra)
+        except ValueError:
+            relative = ""
+        if relative and not relative.startswith(".."):
+            parts = relative.split(os.sep)
+            if len(parts) > 1:
+                return parts[0]
+            return os.path.basename(abs_extra) or "MeTube"
     return chat_title or ""
+
+
+def _find_sidecar_info_json(media_path: str) -> Optional[str]:
+    """Locate a yt-dlp ``.info.json`` sidecar file next to ``media_path``."""
+    stem, _ = os.path.splitext(media_path)
+    for candidate in (f"{stem}.info.json", f"{media_path}.info.json"):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _read_sidecar_info_json(media_path: str) -> dict:
+    """Read yt-dlp metadata from a companion ``.info.json`` file (if present)."""
+    sidecar = _find_sidecar_info_json(media_path)
+    if not sidecar:
+        return {}
+    try:
+        if os.path.getsize(sidecar) > 5 * 1024 * 1024:
+            return {}
+        with open(sidecar, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _resolve_sidecar_author(
+    info: dict, index: _AuthorIndex, markers: List[str]
+) -> Tuple[str, float, str]:
+    """Resolve author from yt-dlp ``.info.json`` (artist / creator / channel / uploader)."""
+    if not info:
+        return "", 0.0, ""
+    fallback: Optional[Tuple[str, float, str]] = None
+    for field in ("artist", "creator", "channel", "uploader"):
+        raw_val = info.get(field)
+        if not raw_val or not isinstance(raw_val, str):
+            continue
+        raw_norm = _normalize(raw_val)
+        if not raw_norm:
+            continue
+        # 1) Exact / alias match on raw value first (preserves trailing dots like "Ch.")
+        resolved, conf, reason = _resolve_canonical(
+            raw_norm, index, 0.0, ""
+        )
+        if conf >= 0.95:
+            return resolved, conf, f"{reason} (yt-dlp info.json)"
+        # 2) Bounded existing-author match (e.g. "黑銀夜烏 Ch." -> existing "黑銀夜烏")
+        matched = _match_existing_author(raw_norm, index)
+        if matched:
+            return matched[0], matched[1], f"{matched[2]} (yt-dlp info.json)"
+        # 3) Cleaned candidates & fallback
+        cleaned = clean_author(raw_val, markers)
+        for candidate in (cleaned, *_split_authors(cleaned)):
+            candidate = clean_author(candidate, markers)
+            if not _is_valid_author(candidate):
+                continue
+            resolved, conf, reason = _resolve_canonical(
+                candidate, index, 0.9, f"命中 yt-dlp info.json ({field})"
+            )
+            if conf >= 0.95:
+                return resolved, conf, f"{reason} (yt-dlp info.json)"
+            if fallback is None:
+                fallback = (resolved, conf, reason)
+    return fallback or ("", 0.0, "")
+
+
+def _cleanup_sidecar_info_json(config: OrganizeConfig, source: str) -> None:
+    """Remove companion yt-dlp ``.info.json`` after the media file has been archived."""
+    if not getattr(config, "cleanup_sidecar_info_json", True):
+        return
+    sidecar = _find_sidecar_info_json(source)
+    if sidecar:
+        try:
+            os.remove(sidecar)
+        except OSError:
+            pass
 
 
 def _effective_verify_mode(config: OrganizeConfig) -> str:
@@ -1494,21 +1592,43 @@ def _build_entry(
 
     filename = os.path.basename(source)
     channel_folder = _channel_folder(config, source, meta.get("chat_title", ""))
-    if kind == "audio":
+    author, confidence, reason = "", 0.0, ""
+
+    # 1) Explicit user regex pattern rules always win first.
+    raw_stem = os.path.splitext(filename)[0]
+    for compiled, _, canonical in index.pattern_rules:
+        if compiled.search(filename) or compiled.search(raw_stem):
+            author, confidence, reason = _resolve_canonical(
+                canonical, index, 0.95, "命中命名模板规则"
+            )
+            break
+
+    # 2) Embedded audio tags (for audio)
+    if not author and kind == "audio":
         tags = _read_audio_tags(source)
         author, confidence, reason = _resolve_audio_author(
             tags, index, config.source_markers
         )
-        if not author:
-            fn_author, fn_conf, fn_reason = _resolve_filename_author(
-                source, index, config.source_markers
+
+    # 3) Authoritative yt-dlp / MeTube .info.json sidecar metadata
+    if not author:
+        sidecar_info = _read_sidecar_info_json(source)
+        if sidecar_info:
+            sc_author, sc_conf, sc_reason = _resolve_sidecar_author(
+                sidecar_info, index, config.source_markers
             )
-            if fn_author:
-                author, confidence, reason = fn_author, fn_conf, fn_reason
-    else:
-        author, confidence, reason = _resolve_video_author(
+            if sc_author:
+                author, confidence, reason = sc_author, sc_conf, sc_reason
+
+    # 4) Filename resolution
+    if not author:
+        fn_author, fn_conf, fn_reason = _resolve_filename_author(
             source, index, config.source_markers
         )
+        if fn_author:
+            author, confidence, reason = fn_author, fn_conf, fn_reason
+        elif not reason:
+            reason = fn_reason
 
     if not author and meta.get("caption"):
         cap_author, cap_conf, cap_reason = _resolve_caption_author(
@@ -1645,25 +1765,33 @@ def _iter_plan_sources(config: OrganizeConfig) -> List[Tuple[str, dict]]:
                     )
                     sources.setdefault(path, dict(default_meta))
 
+    scan_dirs: List[str] = []
     if config.scan_download_root and config.download_root:
-        download_root = os.path.abspath(config.download_root)
-        found = 0
-        if os.path.isdir(download_root):
-            for current, dirs, files in os.walk(download_root):
-                dirs[:] = sorted(name for name in dirs if not name.startswith("."))
-                for name in sorted(files):
-                    if found >= MAX_SCAN_FILES:
-                        break
-                    path = os.path.join(current, name)
-                    if not _file_kind(path):
-                        continue
-                    found += 1
-                    default_meta = stored_meta.get(
-                        os.path.abspath(path), {"chat_title": "", "caption": "", "added_at": 0}
-                    )
-                    sources.setdefault(path, dict(default_meta))
+        scan_dirs.append(config.download_root)
+    for extra in config.extra_scan_dirs or []:
+        if extra and extra not in scan_dirs:
+            scan_dirs.append(extra)
+
+    found = 0
+    for scan_dir in scan_dirs:
+        abs_scan = os.path.abspath(scan_dir)
+        if not os.path.isdir(abs_scan):
+            continue
+        for current, dirs, files in os.walk(abs_scan):
+            dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+            for name in sorted(files):
                 if found >= MAX_SCAN_FILES:
                     break
+                path = os.path.join(current, name)
+                if not _file_kind(path):
+                    continue
+                found += 1
+                default_meta = stored_meta.get(
+                    os.path.abspath(path), {"chat_title": "", "caption": "", "added_at": 0}
+                )
+                sources.setdefault(path, dict(default_meta))
+            if found >= MAX_SCAN_FILES:
+                break
     return list(sources.items())
 
 
@@ -2079,6 +2207,7 @@ def _execute_entry(
         entry["message"] = "移动后校验失败，已恢复备份"
         return entry
 
+    _cleanup_sidecar_info_json(config, source)
     entry["status"] = "done"
     entry["message"] = f"已移动到 {target}" + (f"（{note}）" if note else "")
     with _plan_lock:

@@ -34,3 +34,27 @@ services:
       - "./sessions:/app/sessions"
       - "./temp:/app/temp"
     restart: unless-stopped
+
+  # 可选联动服务：MeTube（YouTube / yt-dlp 下载器）
+  # 启动命令：docker compose --profile metube up -d
+  # 启动后在 Web「系统设置」开启 MeTube 联动（地址填 http://metube:8081），
+  # 并在整理引擎「额外扫描目录」添加 /app/downloads/metube，即可自动读取 .info.json 频道作者并归档。
+  metube:
+    image: ghcr.io/alexta69/metube:latest
+    container_name: metube
+    profiles: ["metube"]
+    ports:
+      - "8081:8081"
+    environment:
+      - TZ=Asia/Shanghai
+      - DOWNLOAD_DIR=/downloads
+      - TEMP_DIR=/temp
+      - OUTPUT_TEMPLATE=%(title)s.%(ext)s
+      - 'YTDL_OPTIONS={"writeinfojson": true}'
+      # 如需代理请取消注释并修改为实际地址
+      # - http_proxy=http://192.168.101.30:10811
+      # - https_proxy=http://192.168.101.30:10811
+    volumes:
+      - "./downloads/metube:/downloads"
+      - "./temp/metube:/temp"
+    restart: unless-stopped

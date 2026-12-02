@@ -22,6 +22,7 @@ from module.app import Application  # noqa: E402
 from module import (  # noqa: E402
     history_store,
     media_server,
+    metube,
     notifier,
     organizer,
     web as web_module,
@@ -41,6 +42,7 @@ def main():
     history_store.configure(os.path.join(app.log_file_path, "history.db"))
     notifier.configure(app.notify_config)
     media_server.configure(app.media_server_config)
+    metube.configure(app.metube_config)
     web_module.bind_app(app)
     web_log.install_log_sink()
     web_log.append_log(

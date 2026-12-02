@@ -10,6 +10,7 @@ interface Props {
 export function SettingsPage({ onAuthRequired }: Props) {
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [markersText, setMarkersText] = useState('')
+  const [extraDirsText, setExtraDirsText] = useState('')
   const [tgBotTokenInput, setTgBotTokenInput] = useState('')
   const [embyKeyInput, setEmbyKeyInput] = useState('')
   const [jellyfinKeyInput, setJellyfinKeyInput] = useState('')
@@ -17,6 +18,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
   const [saving, setSaving] = useState(false)
   const [testingNotify, setTestingNotify] = useState(false)
   const [testingMedia, setTestingMedia] = useState(false)
+  const [testingMeTube, setTestingMeTube] = useState(false)
   const [runningAuto, setRunningAuto] = useState(false)
   const [toast, setToast] = useState('')
 
@@ -25,6 +27,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
       .then((data) => {
         setSettings(data)
         setMarkersText((data.organize.source_markers || []).join('\n'))
+        setExtraDirsText((data.organize.extra_scan_dirs || []).join('\n'))
       })
       .catch((e) => {
         if (e instanceof AuthRequiredError) onAuthRequired()
@@ -45,6 +48,25 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
   function patchMediaServer<K extends keyof AppSettings['media_server']>(key: K, val: AppSettings['media_server'][K]) {
     setSettings((prev) => (prev ? { ...prev, media_server: { ...prev.media_server, [key]: val } } : prev))
+  }
+
+  function patchMeTube<K extends keyof AppSettings['metube']>(key: K, val: AppSettings['metube'][K]) {
+    setSettings((prev) => (prev ? { ...prev, metube: { ...prev.metube, [key]: val } } : prev))
+  }
+
+  async function handleTestMeTube() {
+    if (!settings) return
+    setTestingMeTube(true)
+    setToast('')
+    try {
+      const res = await api.testMeTube(settings.metube)
+      setToast(res.message)
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('MeTube 连接测试失败')
+    } finally {
+      setTestingMeTube(false)
+    }
   }
 
   async function handleTestMediaServer() {
@@ -121,9 +143,13 @@ export function SettingsPage({ onAuthRequired }: Props) {
         .split(/[\n,，]+/)
         .map((s) => s.trim())
         .filter(Boolean)
+      const extraDirs = extraDirsText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
       const res = await api.saveSettings({
         general: settings.general,
-        organize: { ...settings.organize, source_markers: markers },
+        organize: { ...settings.organize, source_markers: markers, extra_scan_dirs: extraDirs },
         notify: {
           ...settings.notify,
           ...(tgBotTokenInput.trim() ? { telegram_bot_token: tgBotTokenInput.trim() } : {}),
@@ -134,9 +160,11 @@ export function SettingsPage({ onAuthRequired }: Props) {
           ...(jellyfinKeyInput.trim() ? { jellyfin_api_key: jellyfinKeyInput.trim() } : {}),
           ...(navidromePassInput.trim() ? { navidrome_password: navidromePassInput.trim() } : {}),
         },
+        metube: settings.metube,
       })
       setSettings(res.settings)
       setMarkersText((res.settings.organize.source_markers || []).join('\n'))
+      setExtraDirsText((res.settings.organize.extra_scan_dirs || []).join('\n'))
       setTgBotTokenInput('')
       setEmbyKeyInput('')
       setJellyfinKeyInput('')
@@ -204,6 +232,18 @@ export function SettingsPage({ onAuthRequired }: Props) {
               />
             </div>
 
+            <div className="form-row">
+              <label>EXTRA_SCAN_DIRS // 额外扫描目录（如 MeTube 下载目录，每行一个）</label>
+              <textarea
+                className="field mono"
+                rows={2}
+                style={{ height: 'auto', padding: '8px 12px', resize: 'vertical' }}
+                value={extraDirsText}
+                onChange={(e) => setExtraDirsText(e.target.value)}
+                placeholder="例如 /app/downloads/metube"
+              />
+            </div>
+
             <div className="form-two">
               <div className="form-row">
                 <label>AUDIO_DIR // 音频目录</label>
@@ -250,6 +290,10 @@ export function SettingsPage({ onAuthRequired }: Props) {
               <label className="check-line">
                 <input type="checkbox" className="rowcheck" checked={settings.organize.scan_download_root} onChange={(e) => patchOrg('scan_download_root', e.target.checked)} />
                 启动时扫描下载目录待整理文件
+              </label>
+              <label className="check-line">
+                <input type="checkbox" className="rowcheck" checked={settings.organize.cleanup_sidecar_info_json} onChange={(e) => patchOrg('cleanup_sidecar_info_json', e.target.checked)} />
+                归档完成后自动清理 yt-dlp / MeTube 伴生 .info.json
               </label>
             </div>
 
@@ -722,6 +766,72 @@ export function SettingsPage({ onAuthRequired }: Props) {
                     onChange={(e) => setNavidromePassInput(e.target.value)}
                     placeholder={settings.media_server.has_navidrome_password ? '••••••••（留空保持不变）' : '密码（Subsonic MD5+Salt 鉴权）'}
                   />
+                </div>
+              </div>
+            </div>
+
+            {/* MeTube / YouTube (yt-dlp) 联动配置 */}
+            <div className="card" style={{ padding: '20px 22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>METUBE.BRIDGE // YouTube 联动</h3>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                  <label className="check-line" style={{ fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      className="rowcheck"
+                      checked={settings.metube.enable}
+                      onChange={(e) => patchMeTube('enable', e.target.checked)}
+                    />
+                    启用联动
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={testingMeTube}
+                    onClick={handleTestMeTube}
+                  >
+                    <Icon name="radio" size={13} /> {testingMeTube ? 'TESTING…' : '测试连接'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="form-row">
+                <label>METUBE_URL // MeTube 服务地址（Docker 同网填 http://metube:8081）</label>
+                <input
+                  className="field mono"
+                  value={settings.metube.url}
+                  onChange={(e) => patchMeTube('url', e.target.value)}
+                  placeholder="http://metube:8081"
+                />
+              </div>
+
+              <div className="form-two">
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>DEFAULT_FORMAT // 默认下载格式</label>
+                  <select
+                    className="field"
+                    value={settings.metube.default_format}
+                    onChange={(e) => patchMeTube('default_format', e.target.value)}
+                  >
+                    <option value="any">原画视频 (any)</option>
+                    <option value="mp4">视频 (MP4)</option>
+                    <option value="mp3">仅音频 (MP3)</option>
+                    <option value="m4a">仅音频 (M4A)</option>
+                    <option value="flac">无损音频 (FLAC)</option>
+                  </select>
+                </div>
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>DEFAULT_QUALITY // 默认画质</label>
+                  <select
+                    className="field"
+                    value={settings.metube.default_quality}
+                    onChange={(e) => patchMeTube('default_quality', e.target.value)}
+                  >
+                    <option value="best">最高画质 (best)</option>
+                    <option value="2160">4K (2160p)</option>
+                    <option value="1080">1080p</option>
+                    <option value="720">720p</option>
+                  </select>
                 </div>
               </div>
             </div>

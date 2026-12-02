@@ -17,6 +17,7 @@ from module.cloud_drive import CloudDrive, CloudDriveConfig
 from module.filter import Filter
 from module.language import Language, set_language
 from module.media_server import MediaServerConfig, assign_media_server_config
+from module.metube import MeTubeConfig, assign_metube_config
 from module.notifier import NotifyConfig, assign_notify_config
 from module.organizer import OrganizeConfig, assign_organize_config
 from utils.format import replace_date_time, validate_title
@@ -410,6 +411,7 @@ class Application:
         self.organize_config = OrganizeConfig()
         self.notify_config = NotifyConfig()
         self.media_server_config = MediaServerConfig()
+        self.metube_config = MeTubeConfig()
         self.hide_file_name = False
         self.caption_name_dict: dict = {}
         self.caption_entities_dict: dict = {}
@@ -520,6 +522,7 @@ class Application:
         assign_media_server_config(
             self.media_server_config, _config.get("media_server") or {}
         )
+        assign_metube_config(self.metube_config, _config.get("metube") or {})
 
         self.file_name_prefix_split = _config.get(
             "file_name_prefix_split", self.file_name_prefix_split

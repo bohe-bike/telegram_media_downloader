@@ -28,7 +28,7 @@ from flask_login import (
 from werkzeug.utils import safe_join
 
 import utils
-from module import history_store, media_server, notifier, organizer, web_log
+from module import history_store, media_server, metube, notifier, organizer, web_log
 from module.app import Application, ChatDownloadConfig
 from module.download_stat import (
     DownloadState,
@@ -139,6 +139,7 @@ def init_web(app: Application):
     history_store.configure(os.path.join(app.log_file_path, "history.db"))
     notifier.configure(app.notify_config)
     media_server.configure(app.media_server_config)
+    metube.configure(app.metube_config)
     if not app.organize_config.download_root:
         app.organize_config.download_root = app.save_path
     organizer.configure(app.organize_config)
@@ -775,6 +776,8 @@ def _serialize_settings() -> dict:
             "enable": bool(org.enable),
             "sync_root": org.sync_root or "",
             "download_root": org.download_root or "",
+            "extra_scan_dirs": list(org.extra_scan_dirs or []),
+            "cleanup_sidecar_info_json": bool(org.cleanup_sidecar_info_json),
             "audio_dir": org.audio_dir or "mp3",
             "video_dir": org.video_dir or "mp4",
             "pending_dir": org.pending_dir or "未整理",
@@ -830,6 +833,13 @@ def _serialize_settings() -> dict:
                 media_server.get_config().navidrome_password
             ),
         },
+        "metube": {
+            "enable": bool(metube.get_config().enable),
+            "url": metube.get_config().url or "",
+            "default_quality": metube.get_config().default_quality or "best",
+            "default_format": metube.get_config().default_format or "any",
+            "default_folder": metube.get_config().default_folder or "",
+        },
     }
 
 
@@ -856,6 +866,12 @@ def save_settings():
             org.sync_root = str(org_in["sync_root"] or "").strip()
         if "download_root" in org_in:
             org.download_root = str(org_in["download_root"] or "").strip()
+        if isinstance(org_in.get("extra_scan_dirs"), list):
+            org.extra_scan_dirs = [
+                str(d).strip() for d in org_in["extra_scan_dirs"] if str(d).strip()
+            ]
+        if "cleanup_sidecar_info_json" in org_in:
+            org.cleanup_sidecar_info_json = bool(org_in["cleanup_sidecar_info_json"])
         if org_in.get("audio_dir"):
             org.audio_dir = str(org_in["audio_dir"]).strip()
         if org_in.get("video_dir"):
@@ -999,6 +1015,14 @@ def save_settings():
         if app is not None:
             app.media_server_config = mscfg
 
+    mt_in = payload.get("metube")
+    mtcfg = metube.get_config()
+    if isinstance(mt_in, dict):
+        metube.assign_metube_config(mtcfg, mt_in)
+        metube.configure(mtcfg)
+        if app is not None:
+            app.metube_config = mtcfg
+
     persisted = False
     if app is not None:
         if isinstance(app.config, dict):
@@ -1014,6 +1038,8 @@ def save_settings():
             org_cfg["enable"] = org.enable
             org_cfg["sync_root"] = org.sync_root
             org_cfg["download_root"] = org.download_root
+            org_cfg["extra_scan_dirs"] = list(org.extra_scan_dirs)
+            org_cfg["cleanup_sidecar_info_json"] = org.cleanup_sidecar_info_json
             org_cfg["audio_dir"] = org.audio_dir
             org_cfg["video_dir"] = org.video_dir
             org_cfg["pending_dir"] = org.pending_dir
@@ -1056,6 +1082,13 @@ def save_settings():
                 "navidrome_url": mscfg.navidrome_url,
                 "navidrome_username": mscfg.navidrome_username,
                 "navidrome_password": mscfg.navidrome_password,
+            }
+            app.config["metube"] = {
+                "enable": mtcfg.enable,
+                "url": mtcfg.url,
+                "default_quality": mtcfg.default_quality,
+                "default_format": mtcfg.default_format,
+                "default_folder": mtcfg.default_folder,
             }
         if getattr(app, "config_file", "") and os.path.isfile(app.config_file):
             try:
@@ -1244,6 +1277,45 @@ def test_media_server():
         cfg = temp
 
     result = media_server.trigger_refresh(force=True, config=cfg)
+    return jsonify(result), (200 if result["ok"] else 400)
+
+
+@_flask_app.route("/test_metube", methods=["POST"])
+@login_required
+def test_metube():
+    """Verify connectivity to the configured (or unsaved) MeTube server."""
+    payload = request.get_json(silent=True) or {}
+    cfg = metube.get_config()
+    if isinstance(payload.get("metube"), dict):
+        temp = metube.MeTubeConfig()
+        temp.url = cfg.url
+        metube.assign_metube_config(temp, payload["metube"])
+        cfg = temp
+    result = metube.check_connection(config=cfg)
+    return jsonify(result), (200 if result["ok"] else 400)
+
+
+@_flask_app.route("/metube_add", methods=["POST"])
+@login_required
+def metube_add():
+    """Dispatch one or more YouTube/external URLs to MeTube for yt-dlp downloading."""
+    payload = request.get_json(silent=True) or {}
+    raw_urls = payload.get("urls")
+    if isinstance(raw_urls, str):
+        urls = [line.strip() for line in raw_urls.splitlines() if line.strip()]
+    elif isinstance(raw_urls, list):
+        urls = [str(u).strip() for u in raw_urls if str(u).strip()]
+    elif payload.get("url"):
+        urls = [str(payload["url"]).strip()]
+    else:
+        urls = []
+
+    result = metube.add_downloads(
+        urls,
+        quality=str(payload.get("quality") or ""),
+        fmt=str(payload.get("format") or ""),
+        folder=payload.get("folder") if "folder" in payload else None,
+    )
     return jsonify(result), (200 if result["ok"] else 400)
 
 
