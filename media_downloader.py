@@ -10,12 +10,14 @@ import pyrogram
 from loguru import logger
 from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 
-from module import history_store, notifier, organizer
+from module import archive, disk_guard, history_store, notifier, organizer
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
 from module.download_stat import (
+    DownloadState,
     clear_download_cancelled,
     finish_download_status,
+    get_download_state,
     is_download_cancelled,
     mark_download_retrying,
     set_download_task_status,
@@ -37,8 +39,10 @@ from module.pyrogram_extension import (
 )
 from module.web import (
     init_web,
+    register_auto_sync_status_provider,
     register_create_task_handler,
     register_retry_handler,
+    register_sync_all_handler,
 )
 from utils.format import truncate_filename, validate_title
 from utils.log import LogFilter
@@ -950,17 +954,32 @@ async def finalize_download_task(
     if (
         download_status is DownloadStatus.SuccessDownload
         and file_name
-        and app.organize_config.enable
         and os.path.isfile(file_name)
     ):
         message_caption = (
             getattr(message, "caption", None) or getattr(message, "text", None) or ""
         )
-        organizer.enqueue_downloaded_file(
-            file_name,
-            _get_chat_display_name(node.chat_id, message),
-            caption=str(message_caption),
-        )
+        if app.archive_config.enable and archive.is_archive_file(file_name):
+            try:
+                await app.loop.run_in_executor(
+                    app.executor,
+                    lambda: archive.extract_archive(
+                        file_name,
+                        chat_title=chat_display_name,
+                        caption=str(message_caption),
+                        config=app.archive_config,
+                    ),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Message[{}]: archive extraction failed: {}", message.id, exc
+                )
+        elif app.organize_config.enable:
+            organizer.enqueue_downloaded_file(
+                file_name,
+                chat_display_name,
+                caption=str(message_caption),
+            )
 
     await report_bot_download_status(
         node.bot,
@@ -1591,6 +1610,129 @@ async def download_chat_task(
         node.is_collecting_tasks = False
 
 
+_auto_sync_state: dict = {
+    "running": False,
+    "last_run_at": 0.0,
+    "last_queued": 0,
+    "last_channels": 0,
+    "last_message": "",
+}
+_auto_sync_lock = asyncio.Lock()
+
+
+def get_auto_sync_status() -> dict:
+    """Return a snapshot of the periodic channel auto-sync scheduler."""
+    last_run = float(_auto_sync_state.get("last_run_at") or 0.0)
+    interval_sec = max(5, int(getattr(app, "auto_sync_interval_minutes", 60) or 60)) * 60
+    next_run = (last_run + interval_sec) if (app.auto_sync_enable and last_run > 0) else 0.0
+    return {
+        **dict(_auto_sync_state),
+        "enabled": bool(app.auto_sync_enable),
+        "interval_minutes": int(app.auto_sync_interval_minutes),
+        "next_run_at": next_run,
+    }
+
+
+register_auto_sync_status_provider(get_auto_sync_status)
+
+
+async def _sync_all_subscribed_channels(
+    client: pyrogram.Client, *, only_auto_sync_enabled: bool = True
+) -> Tuple[bool, str, dict]:
+    """Run one incremental sync cycle across subscribed channels."""
+    global _WEB_TASK_SEQ
+    if _auto_sync_lock.locked():
+        return False, "已有频道同步任务正在运行中，请稍候", get_auto_sync_status()
+
+    async with _auto_sync_lock:
+        _auto_sync_state["running"] = True
+        synced_channels = 0
+        queued_total = 0
+        errors: List[str] = []
+        try:
+            with app._config_lock:
+                items = list(app.chat_download_config.items())
+
+            for key, cfg in items:
+                if only_auto_sync_enabled and not getattr(cfg, "auto_sync", True):
+                    continue
+                if getattr(cfg.node, "is_collecting_tasks", False):
+                    continue
+                _WEB_TASK_SEQ += 1
+                node = TaskNode(
+                    chat_id=key,
+                    task_id=_WEB_TASK_SEQ,
+                    download_filter=cfg.download_filter,
+                )
+                scan_cfg = ChatDownloadConfig()
+                scan_cfg.last_read_message_id = max(0, int(cfg.last_read_message_id or 0))
+                scan_cfg.download_filter = cfg.download_filter
+                scan_cfg.upload_telegram_chat_id = cfg.upload_telegram_chat_id
+                try:
+                    await download_chat_task(client, scan_cfg, node)
+                    synced_channels += 1
+                    queued_total += node.total_task
+                except Exception as exc:
+                    errors.append(f"{key}: {exc}")
+                    logger.warning("Auto-sync channel {} error: {}", key, exc)
+
+            msg = f"同步 {synced_channels} 个频道完成，新增入队 {queued_total} 个任务"
+            if errors:
+                msg += f"（失败 {len(errors)} 个）"
+            _auto_sync_state.update(
+                {
+                    "last_run_at": time.time(),
+                    "last_queued": queued_total,
+                    "last_channels": synced_channels,
+                    "last_message": msg,
+                }
+            )
+            return len(errors) == 0, msg, get_auto_sync_status()
+        finally:
+            _auto_sync_state["running"] = False
+
+
+async def _channel_auto_sync_loop(client: pyrogram.Client):
+    """Background coroutine that periodically scans subscribed channels for new media."""
+    _auto_sync_state["last_run_at"] = time.time()
+    while app.is_running:
+        await asyncio.sleep(30)
+        if not app.is_running or not app.auto_sync_enable:
+            continue
+        if get_download_state() is DownloadState.StopDownload:
+            continue
+        interval_sec = max(5, int(app.auto_sync_interval_minutes or 60)) * 60
+        if time.time() - float(_auto_sync_state.get("last_run_at") or 0.0) < interval_sec:
+            continue
+        try:
+            ok, msg, _ = await _sync_all_subscribed_channels(
+                client, only_auto_sync_enabled=True
+            )
+            logger.info("Periodic channel auto-sync (ok={}): {}", ok, msg)
+        except Exception as exc:
+            logger.warning("Periodic channel auto-sync failed: {}", exc)
+
+
+def _handle_web_sync_all_channels() -> Tuple[bool, str, dict]:
+    if _ACTIVE_CLIENT is None or not app.is_running:
+        return (
+            False,
+            "当前未连接 Telegram 客户端，请运行 python media_downloader.py 后再同步",
+            get_auto_sync_status(),
+        )
+    if _auto_sync_lock.locked():
+        return False, "已有频道同步任务正在运行中，请稍候", get_auto_sync_status()
+
+    async def _kickoff():
+        await _sync_all_subscribed_channels(_ACTIVE_CLIENT, only_auto_sync_enabled=True)
+
+    app.loop.call_soon_threadsafe(app.loop.create_task, _kickoff())
+    return True, "已触发全部自动追更频道的增量扫描", get_auto_sync_status()
+
+
+register_sync_all_handler(_handle_web_sync_all_channels)
+
+
 async def download_all_chat(client: pyrogram.Client):
     """Download All chat"""
     with app._config_lock:
@@ -1603,6 +1745,7 @@ async def download_all_chat(client: pyrogram.Client):
             logger.warning(f"Download {key} error: {e}")
         finally:
             value.need_check = True
+    _auto_sync_state["last_run_at"] = time.time()
 
 
 async def run_until_all_task_finish():
@@ -1617,7 +1760,7 @@ async def run_until_all_task_finish():
             if not value.need_check or value.total_task != value.finish_task:
                 finish = False
 
-        if (not app.bot_token and finish) or app.restart_program:
+        if (not app.bot_token and not app.auto_sync_enable and finish) or app.restart_program:
             break
 
         if (
@@ -1681,6 +1824,7 @@ def main():
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
         download_all_task = app.loop.create_task(download_all_chat(client))
+        tasks.append(app.loop.create_task(_channel_auto_sync_loop(client)))
         for _ in range(app.max_download_task):
             task = app.loop.create_task(worker(client))
             tasks.append(task)

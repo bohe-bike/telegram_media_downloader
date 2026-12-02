@@ -14,7 +14,9 @@ from typing import Callable, List, Optional, Union
 from loguru import logger
 from ruamel import yaml
 
+from module.archive import ArchiveConfig, assign_archive_config
 from module.cloud_drive import CloudDrive, CloudDriveConfig
+from module.disk_guard import DiskGuardConfig, assign_disk_guard_config
 from module.filter import Filter
 from module.language import Language, set_language
 from module.media_server import MediaServerConfig, assign_media_server_config
@@ -321,6 +323,7 @@ class ChatDownloadConfig:
         self.total_task: int = 0
         self.finish_task: int = 0
         self.need_check: bool = False
+        self.auto_sync: bool = True
         self.upload_telegram_chat_id: Union[int, str] = None
         self.node: TaskNode = TaskNode(0)
 
@@ -414,6 +417,10 @@ class Application:
         self.notify_config = NotifyConfig()
         self.media_server_config = MediaServerConfig()
         self.metube_config = MeTubeConfig()
+        self.disk_guard_config = DiskGuardConfig()
+        self.archive_config = ArchiveConfig()
+        self.auto_sync_enable: bool = False
+        self.auto_sync_interval_minutes: int = 60
         self.hide_file_name = False
         self.caption_name_dict: dict = {}
         self.caption_entities_dict: dict = {}
@@ -525,6 +532,19 @@ class Application:
             self.media_server_config, _config.get("media_server") or {}
         )
         assign_metube_config(self.metube_config, _config.get("metube") or {})
+        assign_disk_guard_config(
+            self.disk_guard_config, _config.get("disk_guard") or {}
+        )
+        assign_archive_config(self.archive_config, _config.get("archive") or {})
+        if "auto_sync_enable" in _config:
+            self.auto_sync_enable = bool(_config["auto_sync_enable"])
+        if "auto_sync_interval_minutes" in _config:
+            try:
+                self.auto_sync_interval_minutes = max(
+                    5, min(int(_config["auto_sync_interval_minutes"]), 1440)
+                )
+            except (TypeError, ValueError):
+                pass
 
         self.file_name_prefix_split = _config.get(
             "file_name_prefix_split", self.file_name_prefix_split
@@ -657,6 +677,9 @@ class Application:
                         item["chat_id"]
                     ].upload_telegram_chat_id = item.get(
                         "upload_telegram_chat_id", None
+                    )
+                    self.chat_download_config[item["chat_id"]].auto_sync = bool(
+                        item.get("auto_sync", True)
                     )
         elif _config.get("chat_id"):
             # Compatible with lower versions

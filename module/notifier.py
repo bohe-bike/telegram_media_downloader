@@ -29,6 +29,7 @@ class NotifyConfig:
         self.on_mount_blocked: bool = True
         self.on_download_complete: bool = True
         self.on_download_failed: bool = False
+        self.on_disk_low: bool = True
 
 
 def assign_notify_config(config: NotifyConfig, raw: dict) -> NotifyConfig:
@@ -50,6 +51,7 @@ def assign_notify_config(config: NotifyConfig, raw: dict) -> NotifyConfig:
         "on_mount_blocked",
         "on_download_complete",
         "on_download_failed",
+        "on_disk_low",
     ):
         if flag in raw:
             setattr(config, flag, bool(raw[flag]))
@@ -138,6 +140,7 @@ def _event_enabled(cfg: NotifyConfig, event: str) -> bool:
         "mount_blocked": cfg.on_mount_blocked,
         "download_complete": cfg.on_download_complete,
         "download_failed": cfg.on_download_failed,
+        "disk_low": cfg.on_disk_low,
     }
     return mapping.get(event, True)
 
