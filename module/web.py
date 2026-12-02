@@ -5,7 +5,8 @@ import logging
 import os
 import secrets
 import threading
-from typing import Callable, Optional, Tuple
+import time
+from typing import Callable, Dict, List, Optional, Tuple
 
 from flask import (
     Flask,
@@ -47,10 +48,16 @@ log.setLevel(logging.ERROR)
 _flask_app = Flask(__name__)
 
 _flask_app.secret_key = os.environ.get("TDL_SECRET_KEY", secrets.token_hex(32))
+_flask_app.config["SESSION_COOKIE_HTTPONLY"] = True
+_flask_app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 _login_manager = LoginManager()
 _login_manager.login_view = "login"
 _login_manager.init_app(_flask_app)
 web_login_users: dict = {}
+_login_rate_lock = threading.Lock()
+_login_failures: Dict[str, List[float]] = {}
+_LOGIN_MAX_ATTEMPTS = 10
+_LOGIN_WINDOW_SECONDS = 300.0
 _bound_app: Optional[Application] = None
 _retry_handler: Optional[Callable[[str, int], Tuple[bool, str]]] = None
 _create_task_handler: Optional[Callable[[dict], Tuple[bool, str, dict]]] = None
@@ -156,6 +163,38 @@ def init_web(app: Application):
         ).start()
 
 
+def _reset_login_rate_limit() -> None:
+    """Clear login rate-limit buckets (used by tests)."""
+    with _login_rate_lock:
+        _login_failures.clear()
+
+
+def _is_login_rate_limited(remote_ip: str) -> bool:
+    now = time.time()
+    cutoff = now - _LOGIN_WINDOW_SECONDS
+    with _login_rate_lock:
+        timestamps = [ts for ts in _login_failures.get(remote_ip, []) if ts >= cutoff]
+        if timestamps:
+            _login_failures[remote_ip] = timestamps
+        else:
+            _login_failures.pop(remote_ip, None)
+        return len(timestamps) >= _LOGIN_MAX_ATTEMPTS
+
+
+def _record_login_failure(remote_ip: str) -> None:
+    now = time.time()
+    cutoff = now - _LOGIN_WINDOW_SECONDS
+    with _login_rate_lock:
+        timestamps = [ts for ts in _login_failures.get(remote_ip, []) if ts >= cutoff]
+        timestamps.append(now)
+        _login_failures[remote_ip] = timestamps
+
+
+def _clear_login_failures(remote_ip: str) -> None:
+    with _login_rate_lock:
+        _login_failures.pop(remote_ip, None)
+
+
 @_flask_app.route("/login", methods=["GET", "POST"])
 def login():
     """
@@ -172,22 +211,36 @@ def login():
     - If the request method is not "POST", it redirects to the React SPA at "/app/".
     """
     if request.method == "POST":
+        remote_ip = (request.remote_addr or "unknown").strip()
+        if _is_login_rate_limited(remote_ip):
+            return (
+                jsonify({"code": "0", "message": "登录尝试过于频繁，请稍后再试"}),
+                429,
+            )
+
         username = "root"
         web_login_form = {}
-        for key, value in request.form.items():
-            if value:
-                value = deAesCrypt.decrypt(value)
-            web_login_form[key] = value
+        try:
+            for key, value in request.form.items():
+                if value:
+                    value = deAesCrypt.decrypt(value)
+                web_login_form[key] = value
+        except Exception:
+            _record_login_failure(remote_ip)
+            return jsonify({"code": "0"})
 
         if not web_login_form.get("password"):
+            _record_login_failure(remote_ip)
             return jsonify({"code": "0"})
 
         password = web_login_form["password"]
         if username in web_login_users and web_login_users[username] == password:
+            _clear_login_failures(remote_ip)
             user = User()
             login_user(user)
             return jsonify({"code": "1"})
 
+        _record_login_failure(remote_ip)
         return jsonify({"code": "0"})
 
     return redirect("/app/")
@@ -290,6 +343,47 @@ def get_download_summary():
             summary[state if state in summary else default_state] += 1
 
     return jsonify(summary)
+
+
+@_flask_app.route("/get_nav_counts")
+@login_required
+def get_nav_counts():
+    """Return lightweight sidebar badge counters without serializing full lists."""
+    results_count = 0
+    for messages in get_download_result().values():
+        for value in messages.values():
+            is_finished = (
+                value.get("is_active", value["down_byte"] != value["total_size"])
+                is False
+            )
+            if is_finished:
+                results_count += 1
+
+    plan = organizer.get_plan(rebuild=False)
+    org_summary = plan.get("summary") or {}
+    organize_count = (
+        int(org_summary.get("move") or 0)
+        + int(org_summary.get("conflict") or 0)
+        + int(org_summary.get("pending") or 0)
+    )
+
+    channels_count = 0
+    app = _bound_app
+    if app is not None and isinstance(app.chat_download_config, dict):
+        lock = getattr(app, "_config_lock", None)
+        if lock is not None:
+            with lock:
+                channels_count = len(app.chat_download_config)
+        else:
+            channels_count = len(app.chat_download_config)
+
+    return jsonify(
+        {
+            "results": results_count,
+            "organize": organize_count,
+            "channels": channels_count,
+        }
+    )
 
 
 @_flask_app.route("/set_download_state", methods=["POST"])
@@ -1357,7 +1451,13 @@ def _serialize_channels() -> dict:
     app = _bound_app
     channels = []
     if app is not None and isinstance(app.chat_download_config, dict):
-        for chat_id, cfg in app.chat_download_config.items():
+        lock = getattr(app, "_config_lock", None)
+        if lock is not None:
+            with lock:
+                items = list(app.chat_download_config.items())
+        else:
+            items = list(app.chat_download_config.items())
+        for chat_id, cfg in items:
             channels.append(
                 {
                     "chat_id": chat_id,
@@ -1440,49 +1540,57 @@ def save_channel():
     upload_cid = _parse_chat_id(upload_raw) if str(upload_raw or "").strip() else None
 
     original_raw = payload.get("original_chat_id")
-    existing_key = (
-        _find_channel_key(app, _parse_chat_id(original_raw))
-        if original_raw not in (None, "")
-        else _find_channel_key(app, chat_id)
-    )
-
-    if existing_key is not None and existing_key != chat_id:
-        conflict_key = _find_channel_key(app, chat_id)
-        if conflict_key is not None:
-            return jsonify({"ok": False, "message": f"频道 {chat_id} 已存在于订阅列表"}), 400
-        cfg = app.chat_download_config.pop(existing_key)
-        app.chat_download_config[chat_id] = cfg
-    elif existing_key is not None:
-        cfg = app.chat_download_config[existing_key]
-        chat_id = existing_key
-    else:
-        cfg = ChatDownloadConfig()
-        app.chat_download_config[chat_id] = cfg
-
-    cfg.last_read_message_id = last_read
-    cfg.download_filter = dl_filter
-    cfg.upload_telegram_chat_id = upload_cid
-
-    _sync_app_chat_list(app)
-    persisted = False
+    lock = getattr(app, "_config_lock", None)
+    if lock is not None:
+        lock.acquire()
     try:
-        persisted = app.persist_config()
-    except Exception as exc:
-        web_log.append_log(
-            "ERROR",
-            f"Failed to persist channel {chat_id} to config.yaml: {exc}",
-            "module.web:save_channel",
+        existing_key = (
+            _find_channel_key(app, _parse_chat_id(original_raw))
+            if original_raw not in (None, "")
+            else _find_channel_key(app, chat_id)
         )
-        return (
-            jsonify(
-                {
-                    "ok": False,
-                    "message": f"内存已更新，但写入 config.yaml 失败: {exc}",
-                    **_serialize_channels(),
-                }
-            ),
-            500,
-        )
+
+        if existing_key is not None and existing_key != chat_id:
+            conflict_key = _find_channel_key(app, chat_id)
+            if conflict_key is not None:
+                return jsonify({"ok": False, "message": f"频道 {chat_id} 已存在于订阅列表"}), 400
+            cfg = app.chat_download_config.pop(existing_key)
+            app.chat_download_config[chat_id] = cfg
+        elif existing_key is not None:
+            cfg = app.chat_download_config[existing_key]
+            chat_id = existing_key
+        else:
+            cfg = ChatDownloadConfig()
+            cfg.need_check = True
+            app.chat_download_config[chat_id] = cfg
+
+        cfg.last_read_message_id = last_read
+        cfg.download_filter = dl_filter
+        cfg.upload_telegram_chat_id = upload_cid
+
+        _sync_app_chat_list(app)
+        persisted = False
+        try:
+            persisted = app.persist_config()
+        except Exception as exc:
+            web_log.append_log(
+                "ERROR",
+                f"Failed to persist channel {chat_id} to config.yaml: {exc}",
+                "module.web:save_channel",
+            )
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "message": f"内存已更新，但写入 config.yaml 失败: {exc}",
+                        **_serialize_channels(),
+                    }
+                ),
+                500,
+            )
+    finally:
+        if lock is not None:
+            lock.release()
 
     action = "已更新" if existing_key is not None else "已添加"
     web_log.append_log(
@@ -1514,26 +1622,33 @@ def delete_channel():
     if chat_id is None:
         return jsonify({"ok": False, "message": "缺少频道 ID"}), 400
 
-    existing_key = _find_channel_key(app, chat_id)
-    if existing_key is None:
-        return jsonify({"ok": False, "message": f"未找到频道订阅 {chat_id}"}), 404
-
-    app.chat_download_config.pop(existing_key, None)
-    _sync_app_chat_list(app)
-    persisted = False
+    lock = getattr(app, "_config_lock", None)
+    if lock is not None:
+        lock.acquire()
     try:
-        persisted = app.persist_config()
-    except Exception as exc:
-        return (
-            jsonify(
-                {
-                    "ok": False,
-                    "message": f"内存已移除，但写入 config.yaml 失败: {exc}",
-                    **_serialize_channels(),
-                }
-            ),
-            500,
-        )
+        existing_key = _find_channel_key(app, chat_id)
+        if existing_key is None:
+            return jsonify({"ok": False, "message": f"未找到频道订阅 {chat_id}"}), 404
+
+        app.chat_download_config.pop(existing_key, None)
+        _sync_app_chat_list(app)
+        persisted = False
+        try:
+            persisted = app.persist_config()
+        except Exception as exc:
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "message": f"内存已移除，但写入 config.yaml 失败: {exc}",
+                        **_serialize_channels(),
+                    }
+                ),
+                500,
+            )
+    finally:
+        if lock is not None:
+            lock.release()
 
     web_log.append_log(
         "INFO",
@@ -1591,6 +1706,7 @@ def sync_channel():
     ok, msg, meta = _create_task_handler(
         {
             "mode": "range",
+            "target": str(chat_id),
             "chat_id": str(chat_id),
             "start_id": start_id,
             "end_id": end_id,

@@ -16,11 +16,13 @@ class WebRoutesTestCase(unittest.TestCase):
         self.original_login_disabled = self.flask_app.config.get("LOGIN_DISABLED")
         self.original_users = dict(web.web_login_users)
         self.original_download_state = download_stat.get_download_state()
+        web._reset_login_rate_limit()
 
     def tearDown(self):
         self.flask_app.config["LOGIN_DISABLED"] = self.original_login_disabled
         web.web_login_users = self.original_users
         download_stat.set_download_state(self.original_download_state)
+        web._reset_login_rate_limit()
 
     def test_root_and_get_login_redirect_to_spa(self):
         with self.flask_app.test_client() as client:
@@ -549,3 +551,63 @@ class WebRoutesTestCase(unittest.TestCase):
             metube.configure(orig_mt)
             organizer.configure(orig_org)
             organizer.reset()
+
+    def test_login_malformed_ciphertext_rate_limit_and_cookie_flags(self):
+        self.assertEqual("Lax", self.flask_app.config.get("SESSION_COOKIE_SAMESITE"))
+        self.assertTrue(self.flask_app.config.get("SESSION_COOKIE_HTTPONLY"))
+        self.flask_app.config["LOGIN_DISABLED"] = False
+        web.web_login_users = {"root": "secret123"}
+
+        with self.flask_app.test_client() as client:
+            bad = client.post("/login", data={"password": "not-valid-base64!!!"})
+            self.assertEqual(200, bad.status_code)
+            self.assertEqual({"code": "0"}, bad.get_json())
+
+            # Exceed 10 total failed attempts -> 429 rate limited
+            for _ in range(9):
+                resp = client.post("/login", data={"password": "bad"})
+                self.assertEqual(200, resp.status_code)
+            limited = client.post("/login", data={"password": web.deAesCrypt.encrypt("secret123")})
+            self.assertEqual(429, limited.status_code)
+            self.assertEqual("0", limited.get_json()["code"])
+
+    def test_nav_counts_and_sync_channel_payload(self):
+        from module.app import Application
+
+        self.flask_app.config["LOGIN_DISABLED"] = True
+        orig_app = web._bound_app
+        orig_handler = web._create_task_handler
+        app = Application("", "")
+        web.bind_app(app)
+        captured = []
+
+        def fake_create(payload):
+            captured.append(payload)
+            return True, "ok", {}
+
+        web.register_create_task_handler(fake_create)
+        try:
+            with self.flask_app.test_client() as client:
+                save_resp = client.post(
+                    "/save_channel",
+                    json={"chat_id": "-100999888", "last_read_message_id": 42},
+                )
+                self.assertEqual(200, save_resp.status_code)
+                self.assertTrue(app.chat_download_config[-100999888].need_check)
+
+                nav_resp = client.get("/get_nav_counts")
+                self.assertEqual(200, nav_resp.status_code)
+                nav = nav_resp.get_json()
+                self.assertEqual(1, nav["channels"])
+                self.assertIn("results", nav)
+                self.assertIn("organize", nav)
+
+                sync_resp = client.post("/sync_channel", json={"chat_id": "-100999888"})
+                self.assertEqual(200, sync_resp.status_code)
+                self.assertEqual(1, len(captured))
+                self.assertEqual("-100999888", captured[0]["target"])
+                self.assertEqual("-100999888", captured[0]["chat_id"])
+                self.assertEqual(43, captured[0]["start_id"])
+        finally:
+            web.bind_app(orig_app)
+            web.register_create_task_handler(orig_handler)
