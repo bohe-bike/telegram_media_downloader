@@ -20,6 +20,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from module.app import Application  # noqa: E402
 from module import (  # noqa: E402
+    archive,
+    disk_guard,
     history_store,
     media_server,
     metube,
@@ -43,6 +45,8 @@ def main():
     notifier.configure(app.notify_config)
     media_server.configure(app.media_server_config)
     metube.configure(app.metube_config)
+    disk_guard.configure(app.disk_guard_config, lambda: app.save_path)
+    archive.configure(app.archive_config)
     web_module.bind_app(app)
     web_log.install_log_sink()
     web_log.append_log(

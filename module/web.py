@@ -29,7 +29,16 @@ from flask_login import (
 from werkzeug.utils import safe_join
 
 import utils
-from module import history_store, media_server, metube, notifier, organizer, web_log
+from module import (
+    archive,
+    disk_guard,
+    history_store,
+    media_server,
+    metube,
+    notifier,
+    organizer,
+    web_log,
+)
 from module.app import Application, ChatDownloadConfig
 from module.download_stat import (
     DownloadState,
@@ -61,6 +70,8 @@ _LOGIN_WINDOW_SECONDS = 300.0
 _bound_app: Optional[Application] = None
 _retry_handler: Optional[Callable[[str, int], Tuple[bool, str]]] = None
 _create_task_handler: Optional[Callable[[dict], Tuple[bool, str, dict]]] = None
+_sync_all_handler: Optional[Callable[[], Tuple[bool, str, dict]]] = None
+_auto_sync_status_provider: Optional[Callable[[], dict]] = None
 deAesCrypt = AesBase64(
     os.environ.get("TDL_AES_KEY", "1234123412ABCDEF"),
     os.environ.get("TDL_AES_IV", "ABCDEF1234123412"),
@@ -119,6 +130,22 @@ def register_create_task_handler(
     _create_task_handler = handler
 
 
+def register_sync_all_handler(
+    handler: Optional[Callable[[], Tuple[bool, str, dict]]]
+) -> None:
+    """Register callback used by the Web UI to trigger an all-channel sync."""
+    global _sync_all_handler
+    _sync_all_handler = handler
+
+
+def register_auto_sync_status_provider(
+    provider: Optional[Callable[[], dict]]
+) -> None:
+    """Register callback returning live auto-sync scheduler status."""
+    global _auto_sync_status_provider
+    _auto_sync_status_provider = provider
+
+
 def run_web_server(app: Application):
     """
     Runs a web server using the Flask framework.
@@ -147,6 +174,9 @@ def init_web(app: Application):
     notifier.configure(app.notify_config)
     media_server.configure(app.media_server_config)
     metube.configure(app.metube_config)
+    disk_guard.configure(app.disk_guard_config, lambda: app.save_path)
+    disk_guard.start_monitor()
+    archive.configure(app.archive_config)
     if not app.organize_config.download_root:
         app.organize_config.download_root = app.save_path
     organizer.configure(app.organize_config)
@@ -303,13 +333,14 @@ def react_app(path: str = ""):
 @_flask_app.route("/get_download_status")
 @login_required
 def get_download_speed():
-    """Get download speed and state"""
+    """Get download speed, state, and local disk watermark telemetry."""
     is_paused = get_download_state() is DownloadState.StopDownload
     return jsonify(
         download_speed=format_byte(get_total_download_speed()) + "/s",
         upload_speed="0.00 B/s",
         download_state="continue" if is_paused else "pause",
         is_paused=is_paused,
+        disk=disk_guard.get_disk_status(),
     )
 
 
@@ -393,10 +424,12 @@ def web_set_download_state():
     state = request.args.get("state")
 
     if state == "continue" and get_download_state() is DownloadState.StopDownload:
+        disk_guard.clear_guard_pause()
         set_download_state(DownloadState.Downloading)
         return "pause"
 
     if state == "pause" and get_download_state() is DownloadState.Downloading:
+        disk_guard.clear_guard_pause()
         set_download_state(DownloadState.StopDownload)
         return "continue"
 
@@ -831,8 +864,29 @@ def retry_download_task():
     )
 
 
+def _get_auto_sync_status() -> dict:
+    if _auto_sync_status_provider is not None:
+        try:
+            return _auto_sync_status_provider()
+        except Exception:
+            pass
+    app = _bound_app
+    return {
+        "enabled": bool(getattr(app, "auto_sync_enable", False)) if app else False,
+        "interval_minutes": int(getattr(app, "auto_sync_interval_minutes", 60)) if app else 60,
+        "running": False,
+        "last_run_at": 0.0,
+        "next_run_at": 0.0,
+        "last_queued": 0,
+        "last_channels": 0,
+        "last_message": "",
+    }
+
+
 def _serialize_settings() -> dict:
     org = organizer.get_config()
+    dg = disk_guard.get_config()
+    arc = archive.get_config()
     app = _bound_app
     proxy = getattr(app, "proxy", {}) if app else {}
     cloud = getattr(app, "cloud_drive_config", None) if app else None
@@ -859,6 +913,15 @@ def _serialize_settings() -> dict:
             "enable_global_dedup": bool(getattr(app, "enable_global_dedup", True))
             if app
             else True,
+            "auto_sync_enable": bool(getattr(app, "auto_sync_enable", False))
+            if app
+            else False,
+            "auto_sync_interval_minutes": int(
+                getattr(app, "auto_sync_interval_minutes", 60)
+            )
+            if app
+            else 60,
+            "auto_sync_status": _get_auto_sync_status(),
         },
         "proxy": {
             "enabled": bool(proxy and proxy.get("hostname")),
@@ -911,6 +974,7 @@ def _serialize_settings() -> dict:
             "on_mount_blocked": bool(notifier.get_config().on_mount_blocked),
             "on_download_complete": bool(notifier.get_config().on_download_complete),
             "on_download_failed": bool(notifier.get_config().on_download_failed),
+            "on_disk_low": bool(notifier.get_config().on_disk_low),
         },
         "media_server": {
             "enable": bool(media_server.get_config().enable),
@@ -933,6 +997,26 @@ def _serialize_settings() -> dict:
             "default_quality": metube.get_config().default_quality or "best",
             "default_format": metube.get_config().default_format or "any",
             "default_folder": metube.get_config().default_folder or "",
+        },
+        "disk_guard": {
+            "enable": bool(dg.enable),
+            "min_free_gb": float(dg.min_free_gb),
+            "resume_free_gb": float(dg.resume_free_gb),
+            "check_interval_seconds": int(dg.check_interval_seconds),
+            "auto_pause": bool(dg.auto_pause),
+            "auto_resume": bool(dg.auto_resume),
+            "status": disk_guard.get_disk_status(
+                path=getattr(app, "save_path", None) if app else None,
+                config=dg,
+            ),
+        },
+        "archive": {
+            "enable": bool(arc.enable),
+            "passwords": list(arc.passwords or []),
+            "delete_after_extract": bool(arc.delete_after_extract),
+            "enqueue_to_organizer": bool(arc.enqueue_to_organizer),
+            "max_extract_size_mb": int(arc.max_extract_size_mb),
+            "seven_z_available": archive.is_7z_available(),
         },
     }
 
@@ -1061,6 +1145,15 @@ def save_settings():
                 pass
         if "enable_global_dedup" in gen_in:
             app.enable_global_dedup = bool(gen_in["enable_global_dedup"])
+        if "auto_sync_enable" in gen_in:
+            app.auto_sync_enable = bool(gen_in["auto_sync_enable"])
+        if "auto_sync_interval_minutes" in gen_in:
+            try:
+                app.auto_sync_interval_minutes = max(
+                    5, min(int(gen_in["auto_sync_interval_minutes"]), 1440)
+                )
+            except (TypeError, ValueError):
+                pass
 
     notify_in = payload.get("notify")
     ncfg = notifier.get_config()
@@ -1079,6 +1172,7 @@ def save_settings():
             "on_mount_blocked",
             "on_download_complete",
             "on_download_failed",
+            "on_disk_low",
         ):
             if flag in notify_in:
                 setattr(ncfg, flag, bool(notify_in[flag]))
@@ -1117,6 +1211,27 @@ def save_settings():
         if app is not None:
             app.metube_config = mtcfg
 
+    dg_in = payload.get("disk_guard")
+    dgcfg = disk_guard.get_config()
+    if isinstance(dg_in, dict):
+        disk_guard.assign_disk_guard_config(dgcfg, dg_in)
+        disk_guard.configure(dgcfg)
+        if app is not None:
+            app.disk_guard_config = dgcfg
+        if dgcfg.enable:
+            disk_guard.check_once(
+                path=getattr(app, "save_path", None) if app else None,
+                config=dgcfg,
+            )
+
+    arc_in = payload.get("archive")
+    arccfg = archive.get_config()
+    if isinstance(arc_in, dict):
+        archive.assign_archive_config(arccfg, arc_in)
+        archive.configure(arccfg)
+        if app is not None:
+            app.archive_config = arccfg
+
     persisted = False
     if app is not None:
         if isinstance(app.config, dict):
@@ -1125,6 +1240,8 @@ def save_settings():
             app.config["failed_download_retry_interval"] = app.failed_download_retry_interval
             app.config["download_media_timeout"] = app.download_media_timeout
             app.config["enable_global_dedup"] = app.enable_global_dedup
+            app.config["auto_sync_enable"] = app.auto_sync_enable
+            app.config["auto_sync_interval_minutes"] = app.auto_sync_interval_minutes
             org_cfg = app.config.get("organize")
             if not isinstance(org_cfg, dict):
                 org_cfg = {}
@@ -1165,6 +1282,7 @@ def save_settings():
                 "on_mount_blocked": ncfg.on_mount_blocked,
                 "on_download_complete": ncfg.on_download_complete,
                 "on_download_failed": ncfg.on_download_failed,
+                "on_disk_low": ncfg.on_disk_low,
             }
             app.config["media_server"] = {
                 "enable": mscfg.enable,
@@ -1183,6 +1301,21 @@ def save_settings():
                 "default_quality": mtcfg.default_quality,
                 "default_format": mtcfg.default_format,
                 "default_folder": mtcfg.default_folder,
+            }
+            app.config["disk_guard"] = {
+                "enable": dgcfg.enable,
+                "min_free_gb": dgcfg.min_free_gb,
+                "resume_free_gb": dgcfg.resume_free_gb,
+                "check_interval_seconds": dgcfg.check_interval_seconds,
+                "auto_pause": dgcfg.auto_pause,
+                "auto_resume": dgcfg.auto_resume,
+            }
+            app.config["archive"] = {
+                "enable": arccfg.enable,
+                "passwords": list(arccfg.passwords),
+                "delete_after_extract": arccfg.delete_after_extract,
+                "enqueue_to_organizer": arccfg.enqueue_to_organizer,
+                "max_extract_size_mb": arccfg.max_extract_size_mb,
             }
         if getattr(app, "config_file", "") and os.path.isfile(app.config_file):
             try:
@@ -1467,6 +1600,7 @@ def _serialize_channels() -> dict:
                     "upload_telegram_chat_id": (
                         str(getattr(cfg, "upload_telegram_chat_id", "") or "")
                     ),
+                    "auto_sync": bool(getattr(cfg, "auto_sync", True)),
                     "ids_to_retry_count": len(getattr(cfg, "ids_to_retry", None) or []),
                     "finish_task": int(getattr(cfg, "finish_task", 0) or 0),
                     "total_task": int(getattr(cfg, "total_task", 0) or 0),
@@ -1476,6 +1610,8 @@ def _serialize_channels() -> dict:
         "channels": channels,
         "total": len(channels),
         "can_sync": _create_task_handler is not None,
+        "can_sync_all": _sync_all_handler is not None,
+        "auto_sync_status": _get_auto_sync_status(),
     }
 
 
@@ -1488,6 +1624,7 @@ def _sync_app_chat_list(app: Application) -> None:
         item = {
             "chat_id": cid,
             "last_read_message_id": int(getattr(cfg, "last_read_message_id", 0) or 0),
+            "auto_sync": bool(getattr(cfg, "auto_sync", True)),
         }
         dl_filter = str(getattr(cfg, "download_filter", "") or "").strip()
         if dl_filter:
@@ -1567,6 +1704,8 @@ def save_channel():
         cfg.last_read_message_id = last_read
         cfg.download_filter = dl_filter
         cfg.upload_telegram_chat_id = upload_cid
+        if "auto_sync" in payload:
+            cfg.auto_sync = bool(payload["auto_sync"])
 
         _sync_app_chat_list(app)
         persisted = False
@@ -1719,3 +1858,45 @@ def sync_channel():
         "module.web:sync_channel",
     )
     return jsonify({"ok": ok, "message": msg, "meta": meta}), (200 if ok else 400)
+
+
+@_flask_app.route("/sync_all_channels", methods=["POST"])
+@login_required
+def sync_all_channels():
+    """Trigger an immediate incremental sync across all auto-sync channels."""
+    if _sync_all_handler is None:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "message": "当前为本地预览模式，未连接 Telegram 客户端；运行 python media_downloader.py 后即可一键同步全部频道",
+                    "auto_sync_status": _get_auto_sync_status(),
+                }
+            ),
+            503,
+        )
+    ok, msg, status = _sync_all_handler()
+    web_log.append_log(
+        "INFO" if ok else "WARNING",
+        f"Web sync_all_channels: {msg}",
+        "module.web:sync_all_channels",
+    )
+    return (
+        jsonify({"ok": ok, "message": msg, "auto_sync_status": status}),
+        (200 if ok else 400),
+    )
+
+
+@_flask_app.route("/extract_archives_now", methods=["POST"])
+@login_required
+def extract_archives_now():
+    """Scan the download directory and safely extract discovered archives."""
+    app = _bound_app
+    org = organizer.get_config()
+    root_dir = (
+        (org.download_root or "").strip()
+        or (getattr(app, "save_path", "") if app else "")
+        or os.path.join(os.path.abspath("."), "downloads")
+    )
+    result = archive.scan_and_extract_directory(root_dir)
+    return jsonify(result), (200 if result["ok"] else 400)

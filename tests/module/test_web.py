@@ -611,3 +611,77 @@ class WebRoutesTestCase(unittest.TestCase):
         finally:
             web.bind_app(orig_app)
             web.register_create_task_handler(orig_handler)
+
+    def test_disk_guard_archive_and_auto_sync_endpoints(self):
+        import zipfile
+        from module import archive, disk_guard
+        from module.app import Application
+
+        self.flask_app.config["LOGIN_DISABLED"] = True
+        orig_app = web._bound_app
+        orig_sync_all = web._sync_all_handler
+        orig_dg = disk_guard.get_config()
+        orig_arc = archive.get_config()
+        orig_org = organizer.get_config()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Application("", "")
+            app.save_path = tmp
+            web.bind_app(app)
+
+            org_cfg = organizer.OrganizeConfig()
+            org_cfg.download_root = tmp
+            organizer.configure(org_cfg)
+
+            zip_path = os.path.join(tmp, "demo.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("demo.mp3", b"audio")
+
+            sync_calls = []
+            web.register_sync_all_handler(
+                lambda: (sync_calls.append(1) or True, "已触发同步", {"enabled": True})
+            )
+            try:
+                with self.flask_app.test_client() as client:
+                    save_resp = client.post(
+                        "/save_settings",
+                        json={
+                            "general": {
+                                "auto_sync_enable": True,
+                                "auto_sync_interval_minutes": 30,
+                            },
+                            "disk_guard": {
+                                "enable": True,
+                                "min_free_gb": 1.0,
+                                "resume_free_gb": 2.0,
+                            },
+                            "archive": {
+                                "enable": True,
+                                "passwords": ["pwd1", "pwd2"],
+                                "delete_after_extract": False,
+                            },
+                            "notify": {"on_disk_low": True},
+                        },
+                    )
+                    self.assertEqual(200, save_resp.status_code)
+                    st = save_resp.get_json()["settings"]
+                    self.assertTrue(st["general"]["auto_sync_enable"])
+                    self.assertEqual(30, st["general"]["auto_sync_interval_minutes"])
+                    self.assertTrue(st["disk_guard"]["enable"])
+                    self.assertEqual(["pwd1", "pwd2"], st["archive"]["passwords"])
+                    self.assertTrue(st["notify"]["on_disk_low"])
+
+                    sync_all = client.post("/sync_all_channels")
+                    self.assertEqual(200, sync_all.status_code)
+                    self.assertEqual(1, len(sync_calls))
+
+                    ext = client.post("/extract_archives_now")
+                    self.assertEqual(200, ext.status_code)
+                    self.assertEqual(1, ext.get_json()["extracted_media_count"])
+            finally:
+                web.bind_app(orig_app)
+                web.register_sync_all_handler(orig_sync_all)
+                disk_guard.configure(orig_dg)
+                archive.configure(orig_arc)
+                organizer.configure(orig_org)
+                organizer.reset()
