@@ -1,7 +1,9 @@
 """Media server library refresh dispatcher (Emby, Jellyfin, Navidrome/Subsonic)."""
 import hashlib
+import ipaddress
 import json
 import logging
+import os
 import secrets
 import threading
 import urllib.parse
@@ -69,6 +71,44 @@ def get_config() -> MediaServerConfig:
         return _config
 
 
+def _is_local_host(url: str) -> bool:
+    """Return True if ``url`` points to loopback, private LAN, .local, or Docker service name."""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+        return True
+    if "." not in host and ":" not in host:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
+
+
+_REAL_URLOPEN = urllib.request.urlopen
+
+
+def _open_url(req: urllib.request.Request, timeout: float = 10.0):
+    """Open URL while bypassing global HTTP(S) proxy for LAN / Docker-internal targets."""
+    has_proxy_env = any(
+        os.environ.get(k)
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+    )
+    if (
+        urllib.request.urlopen is _REAL_URLOPEN
+        and has_proxy_env
+        and _is_local_host(req.full_url)
+    ):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _refresh_emby_like(base_url: str, api_key: str, timeout: float = 10.0) -> None:
     endpoint = f"{base_url.rstrip('/')}/Library/Refresh"
     req = urllib.request.Request(
@@ -80,7 +120,7 @@ def _refresh_emby_like(base_url: str, api_key: str, timeout: float = 10.0) -> No
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _open_url(req, timeout=timeout) as resp:
         if resp.status >= 400:
             raise RuntimeError(f"HTTP {resp.status}")
 
@@ -106,7 +146,7 @@ def _refresh_navidrome(
         headers={"Accept": "application/json"},
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _open_url(req, timeout=timeout) as resp:
         if resp.status >= 400:
             raise RuntimeError(f"HTTP {resp.status}")
         raw_body = resp.read().decode("utf-8", errors="replace").strip()

@@ -117,6 +117,26 @@ class MediaServerTestCase(unittest.TestCase):
         self.assertEqual(0, res["triggered"])
         self.assertIn("Wrong username or password", res["message"])
 
+    def test_local_host_bypasses_http_proxy(self):
+        self.assertTrue(media_server._is_local_host("http://192.168.1.10:8096"))
+        self.assertTrue(media_server._is_local_host("http://emby:8096"))
+        self.assertTrue(media_server._is_local_host("http://127.0.0.1:4533"))
+        self.assertFalse(media_server._is_local_host("https://media.example.com"))
+
+        cfg = media_server.MediaServerConfig()
+        cfg.enable = True
+        cfg.emby_url = "http://192.168.1.10:8096"
+        cfg.emby_api_key = "KEY"
+
+        fake_opener = mock.Mock()
+        fake_opener.open.return_value = _FakeResponse(204, "")
+        with mock.patch.dict("os.environ", {"http_proxy": "http://127.0.0.1:7890"}):
+            with mock.patch("urllib.request.build_opener", return_value=fake_opener) as bo:
+                res = media_server.trigger_refresh(config=cfg)
+        self.assertTrue(res["ok"])
+        bo.assert_called_once()
+        fake_opener.open.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

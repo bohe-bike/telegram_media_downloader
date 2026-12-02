@@ -2787,6 +2787,34 @@ def _probe_video_duration(path: str) -> Optional[float]:
         return None
 
 
+_THUMB_FFMPEG_SEMAPHORE = threading.Semaphore(2)
+MAX_THUMB_CACHE_FILES = 500
+
+
+def _prune_thumb_cache(cache_dir: str, max_files: int = MAX_THUMB_CACHE_FILES) -> None:
+    """Evict oldest cached thumbnails when cache exceeds ``max_files``."""
+    try:
+        entries = []
+        with os.scandir(cache_dir) as it:
+            for de in it:
+                if de.is_file() and de.name.endswith((".jpg", ".png")):
+                    try:
+                        entries.append((de.stat().st_mtime, de.path))
+                    except OSError:
+                        pass
+        if len(entries) <= max_files:
+            return
+        entries.sort(key=lambda item: item[0])
+        target_keep = max(100, int(max_files * 0.8))
+        for _, path in entries[: len(entries) - target_keep]:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def _extract_video_keyframe(path: str, slot: int = 0) -> Optional[bytes]:
     """Extract a 320px-wide JPEG keyframe from a video using ffmpeg fast-seek."""
     ffmpeg = shutil.which("ffmpeg")
@@ -2804,32 +2832,33 @@ def _extract_video_keyframe(path: str, slot: int = 0) -> Optional[bytes]:
 
     def _run_ffmpeg(ts: float) -> Optional[bytes]:
         try:
-            proc = subprocess.run(
-                [
-                    ffmpeg,
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-ss",
-                    f"{ts:.2f}",
-                    "-i",
-                    path,
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=320:-2",
-                    "-q:v",
-                    "6",
-                    "-f",
-                    "image2pipe",
-                    "-vcodec",
-                    "mjpeg",
-                    "pipe:1",
-                ],
-                capture_output=True,
-                timeout=12,
-                check=False,
-            )
+            with _THUMB_FFMPEG_SEMAPHORE:
+                proc = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        f"{ts:.2f}",
+                        "-i",
+                        path,
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=320:-2",
+                        "-q:v",
+                        "6",
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "mjpeg",
+                        "pipe:1",
+                    ],
+                    capture_output=True,
+                    timeout=12,
+                    check=False,
+                )
             if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 200:
                 return proc.stdout
         except Exception:
@@ -2892,6 +2921,7 @@ def get_entry_thumbnail(
         with open(tmp_path, "wb") as fh:
             fh.write(img_bytes)
         os.replace(tmp_path, target_cache)
+        _prune_thumb_cache(cache_dir)
     except OSError:
         pass
     return img_bytes, mime
