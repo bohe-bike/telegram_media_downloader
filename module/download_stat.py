@@ -197,7 +197,11 @@ def finish_download_status(
 
 
 def get_total_download_speed() -> int:
-    """get total download speed"""
+    """get total download speed (returns 0 when paused or idle)"""
+    if _download_state is DownloadState.StopDownload:
+        return 0
+    if time.time() - _last_download_time > 3.0:
+        return 0
     return _total_download_speed
 
 
@@ -209,8 +213,11 @@ def get_download_state() -> DownloadState:
 # pylint: disable = W0603
 def set_download_state(state: DownloadState):
     """set download state"""
-    global _download_state
+    global _download_state, _total_download_speed, _total_download_size
     _download_state = state
+    if state is DownloadState.StopDownload:
+        _total_download_speed = 0
+        _total_download_size = 0
 
 
 def request_cancel_download(chat_id, message_id) -> bool:

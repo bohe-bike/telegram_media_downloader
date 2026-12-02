@@ -613,7 +613,7 @@ async def _dispatch_web_create_task(payload: dict) -> Tuple[bool, str, dict]:
         return True, msg_text, {"queued": queued_total, "errors": errors}
 
     # Range / channel scan mode
-    target = str(payload.get("target") or "").strip()
+    target = str(payload.get("target") or payload.get("chat_id") or "").strip()
     if not target:
         return False, "请填写频道链接、@用户名或 Chat ID", {}
 
@@ -626,12 +626,22 @@ async def _dispatch_web_create_task(payload: dict) -> Tuple[bool, str, dict]:
         chat_id = _resolve_chat_target(target)
         post_id = 0
 
+    subscribed_cfg = None
+    with app._config_lock:
+        for cfg_key, cfg_val in app.chat_download_config.items():
+            if cfg_key == chat_id or str(cfg_key).lstrip("@") == str(chat_id).lstrip("@"):
+                chat_id = cfg_key
+                subscribed_cfg = cfg_val
+                break
+
     start_id = int(payload.get("start_id") or 0)
     if start_id <= 0 and post_id:
         start_id = int(post_id)
     end_id = int(payload.get("end_id") or 0)
     limit = int(payload.get("limit") or 0)
-    download_filter = str(payload.get("download_filter") or "").strip() or None
+    download_filter = str(payload.get("download_filter") or "").strip() or (
+        subscribed_cfg.download_filter if subscribed_cfg else None
+    )
 
     _WEB_TASK_SEQ += 1
     node = TaskNode(
@@ -644,16 +654,24 @@ async def _dispatch_web_create_task(payload: dict) -> Tuple[bool, str, dict]:
         download_filter=download_filter,
     )
     chat_cfg = ChatDownloadConfig()
-    chat_cfg.last_read_message_id = max(0, start_id - 1) if start_id > 0 else 0
+    if start_id > 0:
+        chat_cfg.last_read_message_id = max(0, start_id - 1)
+    elif subscribed_cfg is not None:
+        chat_cfg.last_read_message_id = max(0, int(subscribed_cfg.last_read_message_id or 0))
+    else:
+        chat_cfg.last_read_message_id = 0
     chat_cfg.download_filter = download_filter
+    if subscribed_cfg is not None:
+        chat_cfg.upload_telegram_chat_id = subscribed_cfg.upload_telegram_chat_id
 
     async def _run_and_notify():
         await download_chat_task(client, chat_cfg, node)
-        notifier.send_notification_async(
-            "频道扫描任务已提交",
-            f"频道 {chat_id} 共入队 {node.total_task} 个下载任务",
-            event="download_complete",
-        )
+        if node.total_task == 0:
+            notifier.send_notification_async(
+                "频道扫描完成",
+                f"频道 {chat_id} 扫描完成，无新增可下载媒体",
+                event="download_complete",
+            )
 
     app.loop.create_task(_run_and_notify())
     return (
@@ -731,7 +749,10 @@ async def add_download_task(
     """Add Download task"""
     if message.empty:
         return False
-    clear_download_cancelled(node.chat_id, message.id)
+    if not is_retry:
+        clear_download_cancelled(node.chat_id, message.id)
+    elif is_download_cancelled(node.chat_id, message.id):
+        return False
     if message.id in node.queued_message_ids:
         logger.warning(
             "Message[{}]: already queued for chat {}, ignoring duplicate task.",
@@ -772,7 +793,6 @@ async def save_msg_to_file(
 
     file_save_path = app.get_file_save_path("msg", dirname, datetime_dir_name)
     file_name = os.path.join(
-        app.temp_save_path,
         file_save_path,
         f"{app.get_file_name(message.id, None, None)}.txt",
     )
@@ -958,6 +978,39 @@ async def finalize_download_task(
         elapsed_seconds=elapsed_seconds,
         detail=result_detail,
     )
+    if (
+        download_status is DownloadStatus.FailedDownload
+        and not is_download_cancelled(node.chat_id, message.id)
+        and (result_detail or "") != "用户手动取消"
+    ):
+        notifier.send_notification_async(
+            "媒体下载失败",
+            f"频道 {chat_display_name} · Message[{message.id}] "
+            f"({_get_display_file_name(message, result_file_name)})：{result_detail or 'download failed'}",
+            event="download_failed",
+            level="warning",
+            cooldown_key=f"download_failed:{node.chat_id}",
+        )
+
+    if not node.is_collecting_tasks and node.total_task > 0:
+        finished_statuses = [
+            st for st in node.download_status.values() if st is not DownloadStatus.Downloading
+        ]
+        if len(finished_statuses) >= node.total_task and not getattr(
+            node, "_download_complete_notified", False
+        ):
+            node._download_complete_notified = True
+            ok_cnt = sum(1 for st in finished_statuses if st is DownloadStatus.SuccessDownload)
+            skip_cnt = sum(1 for st in finished_statuses if st is DownloadStatus.SkipDownload)
+            fail_cnt = sum(1 for st in finished_statuses if st is DownloadStatus.FailedDownload)
+            if ok_cnt > 0 or fail_cnt > 0:
+                notifier.send_notification_async(
+                    "频道下载任务完成",
+                    f"频道 {chat_display_name}：成功 {ok_cnt} · 跳过 {skip_cnt} · 失败 {fail_cnt}",
+                    event="download_complete",
+                    level="info" if fail_cnt == 0 else "warning",
+                )
+
     if node.chat_id in app.chat_download_config:
         # Only flag the checkpoint as dirty; the main loop flushes it
         # periodically so each finished file does not block the event loop
@@ -965,6 +1018,7 @@ async def finalize_download_task(
         app.mark_config_dirty()
     node.failed_download_retry_count.pop(message.id, None)
     node.queued_message_ids.discard(message.id)
+    clear_download_cancelled(node.chat_id, message.id)
 
 
 def _should_retry_failed_download(
@@ -975,6 +1029,9 @@ def _should_retry_failed_download(
     """Whether a failed task should be retried again in this run."""
 
     if download_status is not DownloadStatus.FailedDownload:
+        return False
+
+    if node.is_stop_transmission or is_download_cancelled(node.chat_id, message_id):
         return False
 
     if app.failed_download_retry_count <= 0:
@@ -1028,8 +1085,15 @@ async def _retry_failed_download_later(
         _finish_abandoned_retry(message, node, "retry cancelled")
         raise
 
-    if node.is_stop_transmission:
-        _finish_abandoned_retry(message, node, "task stopped before retry")
+    if node.is_stop_transmission or is_download_cancelled(node.chat_id, message.id):
+        _finish_abandoned_retry(
+            message,
+            node,
+            "用户手动取消"
+            if is_download_cancelled(node.chat_id, message.id)
+            else "task stopped before retry",
+        )
+        clear_download_cancelled(node.chat_id, message.id)
         return
 
     if app.is_running:
@@ -1197,6 +1261,14 @@ async def download_media(
     message_id = message.id
 
     for retry in range(MAX_DOWNLOAD_ATTEMPTS):
+        if node.is_stop_transmission or is_download_cancelled(node.chat_id, message_id):
+            failure_reason = (
+                "用户手动取消"
+                if is_download_cancelled(node.chat_id, message_id)
+                else "任务已停止"
+            )
+            _cleanup_temp_download(temp_file_name)
+            break
         try:
             temp_download_path = await _download_media_with_timeout(
                 client,
@@ -1208,6 +1280,15 @@ async def download_media(
                 node,
                 chat_title,
             )
+
+            if node.is_stop_transmission or is_download_cancelled(node.chat_id, message_id):
+                failure_reason = (
+                    "用户手动取消"
+                    if is_download_cancelled(node.chat_id, message_id)
+                    else "任务已停止"
+                )
+                _cleanup_temp_download(temp_file_name)
+                break
 
             if temp_download_path and isinstance(temp_download_path, str):
                 _check_download_finish(media_size, temp_download_path, ui_file_name)
@@ -1361,6 +1442,19 @@ async def worker(client: pyrogram.client.Client):
                 node.queued_message_ids.discard(message.id)
                 continue
 
+            if is_download_cancelled(node.chat_id, message.id):
+                node.download_result_detail[message.id] = "用户手动取消"
+                await finalize_download_task(
+                    client,
+                    message,
+                    node,
+                    DownloadStatus.FailedDownload,
+                    None,
+                    0,
+                    0,
+                )
+                continue
+
             _log_download_task_event("Starting", message, node)
             started_at = time.time()
             download_status = DownloadStatus.FailedDownload
@@ -1499,7 +1593,9 @@ async def download_chat_task(
 
 async def download_all_chat(client: pyrogram.Client):
     """Download All chat"""
-    for key, value in app.chat_download_config.items():
+    with app._config_lock:
+        chat_items = list(app.chat_download_config.items())
+    for key, value in chat_items:
         value.node = TaskNode(chat_id=key)
         try:
             await download_chat_task(client, value, value.node)
@@ -1515,7 +1611,9 @@ async def run_until_all_task_finish():
     waited = 0
     while True:
         finish: bool = True
-        for _, value in app.chat_download_config.items():
+        with app._config_lock:
+            chat_values = list(app.chat_download_config.values())
+        for value in chat_values:
             if not value.need_check or value.total_task != value.finish_task:
                 finish = False
 

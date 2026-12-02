@@ -271,3 +271,23 @@ class DownloadStatTestCase(unittest.TestCase):
 
         node.is_collecting_tasks = False
         self.assertTrue(node.is_finish())
+
+    def test_total_download_speed_resets_when_paused_or_stale(self):
+        orig_state = download_stat.get_download_state()
+        try:
+            download_stat.set_download_state(download_stat.DownloadState.Downloading)
+            download_stat._total_download_speed = 1024 * 1024
+            download_stat._last_download_time = time.time()
+            self.assertEqual(1024 * 1024, download_stat.get_total_download_speed())
+
+            # Stale (>3s since last byte update) returns 0
+            download_stat._last_download_time = time.time() - 5.0
+            self.assertEqual(0, download_stat.get_total_download_speed())
+
+            # Paused state immediately resets speed to 0
+            download_stat._total_download_speed = 2048
+            download_stat._last_download_time = time.time()
+            download_stat.set_download_state(download_stat.DownloadState.StopDownload)
+            self.assertEqual(0, download_stat.get_total_download_speed())
+        finally:
+            download_stat.set_download_state(orig_state)

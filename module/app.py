@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import threading
 import time
 from asyncio import Lock
 from concurrent.futures import ThreadPoolExecutor
@@ -382,6 +383,7 @@ class Application:
         self.application_name: str = application_name
         self.download_filter = Filter()
         self.is_running = True
+        self._config_lock = threading.RLock()
         self.config_dirty: bool = False
         self.config_flush_interval: float = 30.0
         self._last_config_flush: float = 0.0
@@ -892,82 +894,89 @@ class Application:
         immediate: bool
             If update config immediate,default True
         """
-        # TODO: fix this not exist chat
-        if not isinstance(self.config.get("chat"), list):
-            self.config["chat"] = []
-        if not self.app_data.get("chat") and self.config.get("chat"):
-            self.app_data["chat"] = [
-                {"chat_id": i} for i in range(0, len(self.config["chat"]))
-            ]
-        if not isinstance(self.app_data.get("chat"), list):
-            self.app_data["chat"] = []
-        idx = 0
-        # pylint: disable = R1733
-        for key, value in self.chat_download_config.items():
-            # pylint: disable = W0201
-            unfinished_ids = set(value.ids_to_retry)
+        with self._config_lock:
+            if not isinstance(self.config.get("chat"), list):
+                self.config["chat"] = []
+            if not self.app_data.get("chat") and self.config.get("chat"):
+                self.app_data["chat"] = [
+                    {"chat_id": i} for i in range(0, len(self.config["chat"]))
+                ]
+            if not isinstance(self.app_data.get("chat"), list):
+                self.app_data["chat"] = []
 
-            for it in value.ids_to_retry:
-                if value.node.download_status.get(
-                    it, DownloadStatus.FailedDownload
-                ) in [DownloadStatus.SuccessDownload, DownloadStatus.SkipDownload]:
-                    unfinished_ids.remove(it)
+            config_chat_by_id = {
+                str(item["chat_id"]): item
+                for item in self.config["chat"]
+                if isinstance(item, dict) and "chat_id" in item
+            }
 
-            for _idx, _value in value.node.download_status.items():
-                if _value not in (
-                    DownloadStatus.SuccessDownload,
-                    DownloadStatus.SkipDownload,
-                ):
-                    unfinished_ids.add(_idx)
+            idx = 0
+            # pylint: disable = R1733
+            for key, value in list(self.chat_download_config.items()):
+                # pylint: disable = W0201
+                unfinished_ids = set(value.ids_to_retry)
 
-            self.chat_download_config[key].ids_to_retry = list(unfinished_ids)
+                for it in value.ids_to_retry:
+                    if value.node.download_status.get(
+                        it, DownloadStatus.FailedDownload
+                    ) in [DownloadStatus.SuccessDownload, DownloadStatus.SkipDownload]:
+                        unfinished_ids.remove(it)
 
-            if idx >= len(self.app_data["chat"]):
-                self.app_data["chat"].append({})
+                for _idx, _value in value.node.download_status.items():
+                    if _value not in (
+                        DownloadStatus.SuccessDownload,
+                        DownloadStatus.SkipDownload,
+                    ):
+                        unfinished_ids.add(_idx)
 
-            if value.finish_task and idx < len(self.config["chat"]):
-                self.config["chat"][idx]["last_read_message_id"] = (
-                    value.last_read_message_id + 1
-                )
+                self.chat_download_config[key].ids_to_retry = list(unfinished_ids)
 
-            self.app_data["chat"][idx]["chat_id"] = key
-            self.app_data["chat"][idx]["ids_to_retry"] = value.ids_to_retry
-            idx += 1
+                if idx >= len(self.app_data["chat"]):
+                    self.app_data["chat"].append({})
 
-        self.config["save_path"] = self.save_path
-        self.config["file_path_prefix"] = self.file_path_prefix
+                if value.finish_task:
+                    chat_entry = config_chat_by_id.get(str(key))
+                    if chat_entry is None and idx < len(self.config["chat"]):
+                        chat_entry = self.config["chat"][idx]
+                    if isinstance(chat_entry, dict):
+                        chat_entry["last_read_message_id"] = (
+                            value.last_read_message_id + 1
+                        )
 
-        if self.config.get("ids_to_retry"):
-            self.config.pop("ids_to_retry")
+                self.app_data["chat"][idx]["chat_id"] = key
+                self.app_data["chat"][idx]["ids_to_retry"] = value.ids_to_retry
+                idx += 1
 
-        if self.config.get("chat_id"):
-            self.config.pop("chat_id")
+            self.config["save_path"] = self.save_path
+            self.config["file_path_prefix"] = self.file_path_prefix
 
-        if self.config.get("download_filter"):
-            self.config.pop("download_filter")
+            if self.config.get("ids_to_retry"):
+                self.config.pop("ids_to_retry")
 
-        if self.config.get("last_read_message_id"):
-            self.config.pop("last_read_message_id")
+            if self.config.get("chat_id"):
+                self.config.pop("chat_id")
 
-        self.config["language"] = self.language.name
-        # for it in self.downloaded_ids:
-        #    self.already_download_ids_set.add(it)
+            if self.config.get("download_filter"):
+                self.config.pop("download_filter")
 
-        # self.app_data["already_download_ids"] = list(self.already_download_ids_set)
-        self.config["filter_advertisement_list"] = self.filter_advertisement_list
-        self.config["replace_advertisement_list"] = self.replace_advertisement_list
-        self.config["group_add_advertisement"] = self.group_add_advertisement
+            if self.config.get("last_read_message_id"):
+                self.config.pop("last_read_message_id")
 
-        try:
-            if immediate:
-                self._dump_config_file(self.config_file, self.config)
+            self.config["language"] = self.language.name
+            self.config["filter_advertisement_list"] = self.filter_advertisement_list
+            self.config["replace_advertisement_list"] = self.replace_advertisement_list
+            self.config["group_add_advertisement"] = self.group_add_advertisement
 
-            if immediate:
-                self._dump_config_file(self.app_data_file, self.app_data)
-            self.config_dirty = False
-            self._last_config_flush = time.time()
-        except Exception as e:
-            logger.error(f"Failed to save config: {e}")
+            try:
+                if immediate:
+                    self._dump_config_file(self.config_file, self.config)
+
+                if immediate:
+                    self._dump_config_file(self.app_data_file, self.app_data)
+                self.config_dirty = False
+                self._last_config_flush = time.time()
+            except Exception as e:
+                logger.error(f"Failed to save config: {e}")
 
     @staticmethod
     def _dump_config_file(file_path: str, data: dict):
@@ -981,12 +990,13 @@ class Application:
 
     def persist_config(self) -> bool:
         """Persist ``self.config`` atomically to ``self.config_file`` if it exists."""
-        if not getattr(self, "config_file", "") or not os.path.isfile(self.config_file):
-            return False
-        self._dump_config_file(self.config_file, self.config)
-        self.config_dirty = False
-        self._last_config_flush = time.time()
-        return True
+        with self._config_lock:
+            if not getattr(self, "config_file", "") or not os.path.isfile(self.config_file):
+                return False
+            self._dump_config_file(self.config_file, self.config)
+            self.config_dirty = False
+            self._last_config_flush = time.time()
+            return True
 
     def mark_config_dirty(self):
         """Flag that config/app data changed and should be flushed soon."""
@@ -1119,11 +1129,12 @@ class Application:
         if download_status is DownloadStatus.SuccessDownload:
             self.total_download_task += 1
 
-        if node.chat_id not in self.chat_download_config:
-            return
+        with self._config_lock:
+            if node.chat_id not in self.chat_download_config:
+                return
 
-        self.chat_download_config[node.chat_id].finish_task += 1
+            cfg = self.chat_download_config[node.chat_id]
+            if cfg.node is node:
+                cfg.finish_task += 1
 
-        self.chat_download_config[node.chat_id].last_read_message_id = max(
-            self.chat_download_config[node.chat_id].last_read_message_id, message_id
-        )
+            cfg.last_read_message_id = max(cfg.last_read_message_id, message_id)

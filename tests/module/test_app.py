@@ -139,3 +139,20 @@ class AppTestCase(unittest.TestCase):
         mock_replace.assert_any_call("data_test.yaml.tmp", "data_test.yaml")
         self.assertEqual(mock_dump.call_count, 2)
         self.assertFalse(app.config_dirty)
+
+    def test_update_config_matches_chat_by_id_not_position(self):
+        app = Application("", "")
+        app.chat_download_config[111] = ChatDownloadConfig()
+        app.chat_download_config[222] = ChatDownloadConfig()
+        app.chat_download_config[222].last_read_message_id = 50
+        app.chat_download_config[222].finish_task = 1
+        # Reverse order in config['chat'] relative to chat_download_config
+        app.config["chat"] = [
+            {"chat_id": 222, "last_read_message_id": 10},
+            {"chat_id": 111, "last_read_message_id": 5},
+        ]
+
+        app.update_config(immediate=False)
+
+        self.assertEqual(51, app.config["chat"][0]["last_read_message_id"])
+        self.assertEqual(5, app.config["chat"][1]["last_read_message_id"])
