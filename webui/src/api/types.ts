@@ -398,6 +398,12 @@ export interface ChannelsResponse {
   can_sync: boolean
 }
 
+export interface NavCounts {
+  results: number
+  organize: number
+  channels: number
+}
+
 export interface ChannelMutationResult extends ChannelsResponse {
   ok: boolean
   persisted?: boolean

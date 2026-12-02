@@ -16,6 +16,7 @@ export default defineConfig({
       '/get_download_list': 'http://127.0.0.1:5000',
       '/get_download_summary': 'http://127.0.0.1:5000',
       '/get_download_status': 'http://127.0.0.1:5000',
+      '/get_nav_counts': 'http://127.0.0.1:5000',
       '/get_app_version': 'http://127.0.0.1:5000',
       '/set_download_state': 'http://127.0.0.1:5000',
       '/get_organize_plan': 'http://127.0.0.1:5000',

@@ -18,32 +18,59 @@ export function LogsPage({ onAuthRequired }: Props) {
   const [connected, setConnected] = useState(false)
   const consoleRef = useRef<HTMLDivElement | null>(null)
   const pausedRef = useRef(false)
+  const latestSeqRef = useRef(0)
   pausedRef.current = paused
 
   useEffect(() => {
     let alive = true
     let es: EventSource | null = null
+    let reconnectTimer: number | null = null
+
+    function connectStream() {
+      if (!alive) return
+      if (es) {
+        es.close()
+        es = null
+      }
+      const nextEs = new EventSource(`/stream_logs?after_seq=${latestSeqRef.current}`, { withCredentials: true })
+      es = nextEs
+      nextEs.onopen = () => { if (alive) setConnected(true) }
+      nextEs.onerror = () => {
+        if (!alive) return
+        setConnected(false)
+        nextEs.close()
+        if (es === nextEs) es = null
+        if (reconnectTimer === null) {
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null
+            connectStream()
+          }, 2000)
+        }
+      }
+      nextEs.onmessage = (ev) => {
+        if (!alive) return
+        try {
+          const item = JSON.parse(ev.data) as LogEntry
+          if (item.seq > latestSeqRef.current) {
+            latestSeqRef.current = item.seq
+          }
+          if (pausedRef.current) return
+          setLogs((prev) => {
+            if (prev.length > 0 && prev[prev.length - 1].seq >= item.seq) return prev
+            const next = [...prev, item]
+            return next.length > 1000 ? next.slice(next.length - 1000) : next
+          })
+        } catch { /* ignore malformed frame */ }
+      }
+    }
 
     async function init() {
       try {
         const res = await api.getLogs({ limit: 300 })
         if (!alive) return
         setLogs(res.logs)
-        const afterSeq = res.latest_seq || 0
-        es = new EventSource(`/stream_logs?after_seq=${afterSeq}`, { withCredentials: true })
-        es.onopen = () => { if (alive) setConnected(true) }
-        es.onerror = () => { if (alive) setConnected(false) }
-        es.onmessage = (ev) => {
-          if (!alive || pausedRef.current) return
-          try {
-            const item = JSON.parse(ev.data) as LogEntry
-            setLogs((prev) => {
-              if (prev.length > 0 && prev[prev.length - 1].seq >= item.seq) return prev
-              const next = [...prev, item]
-              return next.length > 1000 ? next.slice(next.length - 1000) : next
-            })
-          } catch { /* ignore malformed frame */ }
-        }
+        latestSeqRef.current = res.latest_seq || 0
+        connectStream()
       } catch (e) {
         if (alive && e instanceof AuthRequiredError) onAuthRequired()
       }
@@ -52,6 +79,7 @@ export function LogsPage({ onAuthRequired }: Props) {
     init()
     return () => {
       alive = false
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
       if (es) es.close()
     }
   }, [onAuthRequired])

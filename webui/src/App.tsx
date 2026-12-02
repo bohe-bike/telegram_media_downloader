@@ -34,11 +34,12 @@ function AppInner() {
     probeAuth().then(setAuth)
   }, [])
 
-  // 全局速度 / 暂停状态轮询
+  // 全局速度 / 暂停状态轮询（标签页隐藏时自动降频暂停）
   useEffect(() => {
     if (auth !== 'authenticated' && auth !== 'open') return
     let alive = true
     const tick = async () => {
+      if (document.hidden) return
       try {
         const st = await api.getStatus()
         if (!alive) return
@@ -51,37 +52,46 @@ function AppInner() {
         if (alive && e instanceof AuthRequiredError) onAuthRequired()
       }
     }
+    const onVisible = () => {
+      if (!document.hidden) tick()
+    }
     tick()
     const id = window.setInterval(tick, 1000)
-    return () => { alive = false; window.clearInterval(id) }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      alive = false
+      window.clearInterval(id)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [auth, onAuthRequired])
 
-  // 任务结果与整理计划计数（侧栏 badge）——低频刷新
+  // 侧栏角标计数——调用轻量 /get_nav_counts，避免高频拉取整张列表/计划 JSON
   useEffect(() => {
     if (auth !== 'authenticated' && auth !== 'open') return
     let alive = true
     const tick = async () => {
+      if (document.hidden) return
       try {
-        const [list, plan, chResp] = await Promise.all([
-          api.getDownloadList(true),
-          api.getOrganizePlan().catch(() => null),
-          api.getChannels().catch(() => null),
-        ])
+        const nav = await api.getNavCounts()
         if (!alive) return
-        setResultsCount(list.length)
-        if (plan) {
-          setOrganizeCount(plan.summary.move + plan.summary.conflict + plan.summary.pending)
-        }
-        if (chResp) {
-          setChannelsCount(chResp.total)
-        }
+        setResultsCount(nav.results)
+        setOrganizeCount(nav.organize)
+        setChannelsCount(nav.channels)
       } catch (e) {
         if (alive && e instanceof AuthRequiredError) onAuthRequired()
       }
     }
+    const onVisible = () => {
+      if (!document.hidden) tick()
+    }
     tick()
     const id = window.setInterval(tick, 5000)
-    return () => { alive = false; window.clearInterval(id) }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      alive = false
+      window.clearInterval(id)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [auth, onAuthRequired])
 
   const onSummary = useCallback((s: DownloadSummary) => {

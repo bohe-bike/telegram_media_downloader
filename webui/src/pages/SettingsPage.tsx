@@ -477,7 +477,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
               <div className="form-two">
                 <div className="form-row">
-                  <label>MAX_CONCURRENT // 最大并发数</label>
+                  <label>MAX_CONCURRENT // 最大并发数（重启生效）</label>
                   <input
                     type="number"
                     min={1}

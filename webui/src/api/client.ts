@@ -23,6 +23,7 @@ import type {
   MeTubeAddPayload,
   MeTubeAddResult,
   MeTubeTestResult,
+  NavCounts,
   NotifyTestResult,
   OrganizeBackupsResponse,
   OrganizeHistoryResponse,
@@ -78,6 +79,9 @@ export const api = {
   },
   getStatus(): Promise<DownloadStatus> {
     return request<DownloadStatus>('/get_download_status')
+  },
+  getNavCounts(): Promise<NavCounts> {
+    return request<NavCounts>('/get_nav_counts')
   },
   getVersion(): Promise<string> {
     return fetch('/get_app_version', { credentials: 'same-origin' }).then((r) => {
