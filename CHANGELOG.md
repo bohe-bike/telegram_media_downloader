@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.0.0] - 2026-12-02
+
+### Added
+
+- **MEDIA.FETCH Web Console (React 19 + Vite + TypeScript)**: Replaced legacy Layui templates with a cyberpunk-HUD SPA featuring dark/light themes, Active Dashboard (with Web task creation & 7-day SQLite analytics), Results & Archive, Organize Plan (table + `ffmpeg` thumbnail review wall + Range media preview dock + bulk author assignment + regex pattern rules + backup rollback), Channel Subscriptions (visual CRUD + immediate/all-channel sync), Live SSE Logs, and Online Settings.
+- **SQLite Persistent History & Global Deduplication**: Added `log/history.db` (WAL mode) for download history, organize audit logs, and cross-channel deduplication via Telegram `file_unique_id` & `SHA-256`.
+- **Post-Download Media Organizer & NAS/CD2 Adaptation**: Added multi-signal author recognition (audio tags, filenames, captions, `yt-dlp .info.json`), unified tag writing, conflict policies (`skip`/`rename`/`dedupe`), backup/rollback, conservative scheduled auto-organizing, expired backup cleanup, and CloudDrive2 `remote_mount_mode` + `mount_sentinel` protection.
+- **Unattended Automation Suite**: Added scheduled periodic channel auto-sync (`auto_sync_enable`), local disk free-space watermark guard with hysteresis auto-pause/resume (`disk_guard`), and safe post-download archive auto-extraction (`zip`/`tar`/`7z`/`rar` with ZipSlip protection, password book, and organizer handoff).
+- **Ecosystem Integrations**: Added Emby / Jellyfin / Navidrome auto-refresh (`media_server`), YouTube / MeTube (`yt-dlp`) bridge (`metube` + `extra_scan_dirs`), and multi-channel notifications (`Webhook` / `Bark` / `Feishu` / `Telegram Bot`).
+- **Multi-Stage Docker Build**: Upgraded `Dockerfile` (Debian slim Node build stage + Python 3.11 Alpine runtime with bundled `rclone`, `ffmpeg`, and `7zip`) and NAS/CD2 `docker-compose.yaml`.
+
+### Changed & Fixed
+
+- Hardened config persistence with thread locks, fixed channel sync payload/cursor sync, prevented cancelled download tasks from resurrecting on retry, fixed idle/paused download speed reset, added login rate-limiting and `SameSite=Lax` cookies, throttled `ffmpeg` thumbnail concurrency with cache eviction, bypassed system proxy for LAN/Docker media servers and MeTube, and optimized frontend polling via `/get_nav_counts`.
+
 ## [2.2.7] - 2026-06-22
 
 ### Fixed
