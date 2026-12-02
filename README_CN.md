@@ -1,339 +1,443 @@
-<h1 align="center">电报资源下载</h1>
+<h1 align="center">Telegram Media Downloader (MEDIA.FETCH)</h1>
 
 <p align="center">
-<a href="https://github.com/bohe-bike/telegram_media_downloader/actions"><img alt="Unittest" src="https://github.com/bohe-bike/telegram_media_downloader/workflows/Unittest/badge.svg"></a>
-<a href="https://codecov.io/gh/bohe-bike/telegram_media_downloader"><img alt="Coverage Status" src="https://codecov.io/gh/bohe-bike/telegram_media_downloader/branch/master/graph/badge.svg"></a>
-<a href="https://github.com/bohe-bike/telegram_media_downloader/blob/master/LICENSE"><img alt="License: MIT" src="https://black.readthedocs.io/en/stable/_static/license.svg"></a>
-<a href="https://github.com/python/black"><img alt="Code style: black" src="https://img.shields.io/badge/code%20style-black-000000.svg"></a>
-<a href="https://github.com/bohe-bike/telegram_media_downloader/releases">
-<img alt="Code style: black" src="https://img.shields.io/github/v/release/bohe-bike/telegram_media_downloader?display_name=tag">
-</a>
+  面向 NAS 与个人媒体库的 Telegram 媒体下载、全局去重、智能整理与自动化入库系统
 </p>
 
-<h3 align="center">
-  <a href="./README.md">English</a><span> · </span>
-  <a href="https://github.com/bohe-bike/telegram_media_downloader/discussions/categories/ideas">新功能请求</a>
-  <span> · </span>
-  <a href="https://github.com/bohe-bike/telegram_media_downloader/issues">报告bug</a>
-  <span> · </span>
-  帮助: <a href="https://github.com/bohe-bike/telegram_media_downloader/discussions">讨论</a>
-  <span> & </span>
-  <a href="https://t.me/TeegramMediaDownload">电报讨论群</a>
-</h3>
+<p align="center">
+  <a href="https://github.com/bohe-bike/telegram_media_downloader/actions/workflows/unittest.yml"><img alt="Unittest" src="https://github.com/bohe-bike/telegram_media_downloader/actions/workflows/unittest.yml/badge.svg"></a>
+  <a href="https://github.com/bohe-bike/telegram_media_downloader/blob/master/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg"></a>
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white">
+  <img alt="Web UI" src="https://img.shields.io/badge/Web%20UI-React%20%2B%20Vite%20%2B%20TS-61DAFB?logo=react&logoColor=black">
+</p>
 
-## 概述
+<p align="center">
+  <a href="./README.md">English</a> ·
+  <a href="#核心功能">核心功能</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#配置说明">配置说明</a> ·
+  <a href="#nas--clouddrive2-cd2-适配">NAS / CD2 适配</a> ·
+  <a href="#telegram-bot-命令">Bot 命令</a> ·
+  <a href="./TG_PRIVATE_PROTECTED_DOWNLOAD_CN.md">私有群/受限资源用法</a>
+</p>
 
-> 支持两种默认运行
+---
 
-- 机器人运行，从机器人下发命令`下载`或者`转发`
-- 作为一个一次性的下载工具下载
+## 项目简介
 
-### 界面
+**Telegram Media Downloader（MEDIA.FETCH）** 是一套围绕 Telegram 媒体资源归档打造的完整自动化工具。除支持多频道并发下载与 Telegram Bot 远程控制外，项目内置了全新设计的 **React + Vite + TypeScript Web 控制台**、**SQLite 持久化历史与跨频道全局去重引擎**、**下载后媒体整理引擎（支持音视频作者识别、标签写入、预览试听、备份回滚与定时高置信自动整理）**、**CloudDrive2 (CD2) 远程挂载盘防掉挂载适配**、**Emby / Jellyfin / Navidrome 媒体库自动刷新**以及**多渠道消息告警推送**。
 
-#### 网页
+> 本项目最初 fork 自 [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader)，在此基础上对前端控制台、下载管理、持久化去重、媒体库整理及 NAS 自动化工作流进行了全面重构与扩展。
 
-> 运行后打开浏览器访问`localhost:5000`
-> 如果是远程机器需要配置web_host: 0.0.0.0
+---
 
-<img alt="Code style: black" style="width:100%; high:60%;" src="./screenshot/web_ui.gif"/>
+## 核心功能
 
-### 机器人
+### 1. 现代化 Web 控制台（MEDIA.FETCH）
 
-> 需要配置bot_token,具体参考[文档](https://github.com/bohe-bike/telegram_media_downloader/wiki/%E5%A6%82%E4%BD%95%E4%BD%BF%E7%94%A8%E6%9C%BA%E5%99%A8%E4%BA%BA%E4%B8%8B%E8%BD%BD)
+内置 Flask 后端与 React 19 + TypeScript SPA（构建后托管于 `/app/`，访问根路径自动跳转），支持 `NIGHT`（深色）与 `LAB`（浅色）双主题切换，并支持可选的 AES-128-CBC 加密口令登录（`web_login_secret`）：
 
-<img alt="Code style: black" style="width:60%; high:30%; " src="./screenshot/bot.gif"/>
+| 模块 | 页面 | 主要能力 |
+| --- | --- | --- |
+| `01` | **进行中（Dashboard）** | 实时下载速率与进度监控、全局暂停/继续、单任务取消、按频道筛选；支持 **Web 端直接新建下载任务**（粘贴消息链接或指定频道 ID + 消息区间 + 过滤表达式）；内置基于 SQLite 的 **累计下载量 / 去重节省空间 / 近 7 天趋势图 / Top 频道统计** |
+| `02` | **任务结果（Results）** | 4 个子视图：本次会话结果（支持单个/批量一键重试）、SQLite 持久下载历史（按状态/频道/关键词分页检索）、SQLite 整理流水审计、全局去重指纹库（检索或删除指纹以允许重新下载） |
+| `03` | **整理计划（Organize）** | 3 个子视图：**计划审阅与执行**（频道筛选、置信度标注、行内修改作者、内置 **音视频 Range 流式试听预览 Dock**、冲突策略与后台异步进度条）、**规则库管理**（作者别名与频道默认作者增删改）、**备份管理**（查看批次与磁盘占用、一键回滚、按批次或保留天数清理） |
+| `04` | **频道订阅（Channels）** | 可视化管理 `config.yaml` 中的频道订阅列表（添加、编辑、删除频道 ID / `@用户名` / `t.me` 链接 / `me`、游标 `last_read_message_id`、过滤表达式、转发目标），支持单频道**一键立即增量扫描** |
+| `05` | **实时日志（Logs）** | 基于 SSE（`/stream_logs`）的实时日志终端，1000 条环形缓冲，支持按级别（`ALL` / `INFO` / `SUCCESS` / `WARNING` / `ERROR`）与关键词过滤、暂停滚动与清屏 |
+| `06` | **系统设置（Settings）** | 在线可视化修改并持久化到 `config.yaml`（即时生效）：下载并发/超时/重试、全局去重开关、代理与云盘状态概览、整理与 CD2 远程挂载参数（含实时挂载健康状态）、定时自动整理与备份清理（含立即触发）、多渠道通知（含一键测试）、媒体服务器刷新（含一键测试） |
 
-### 支持
+### 2. 高并发下载、过滤与容错
 
-| 类别         | 支持                                     |
-| ------------ | ---------------------------------------- |
-| 语言         | `Python 3.7` 及以上                      |
-| 下载媒体类型 | 音频、文档、照片、视频、video_note、语音 |
+- **多类型媒体支持**：支持 `audio`、`video`、`photo`、`document`、`voice`、`video_note`、`animation`，可选下载纯文本消息（`enable_download_txt`）。
+- **表达式过滤引擎**：每个频道或单次任务可配置 `download_filter`，支持按 `media_type`、`file_size`、`message_date`、`file_name`、`caption`、`media_duration`、`file_extension`、`sender_id`、`topic_id` 等字段组合筛选。
+- **自定义目录与命名**：自由组合 `file_path_prefix`（`chat_title`、`media_datetime`、`media_type`）与 `file_name_prefix`（`message_id`、`file_name`、`caption`）。
+- **稳定容错机制**：支持单文件下载硬超时（`download_media_timeout`）、文件大小校验、单次运行内自动重试（`failed_download_retry_count` / `failed_download_retry_interval`）、`data.yaml` 失败消息持久化重试，以及 Web 端手动取消与批量重试。
+- **私有群与受保护内容**：支持通过用户账号下载已加入的私有群/频道资源，并支持通过 Bot `/forward` 以“下载后重传”方式转存禁止转发的受保护内容。
+- **网盘上传（可选）**：支持通过 `rclone` 或 `aligo` 在下载后自动上传至云盘，可选上传前压缩与上传后删除本地文件。
 
-### 版本发布计划
+### 3. SQLite 持久化历史与跨频道全局去重
 
-- [v2.2.0](https://github.com/bohe-bike/telegram_media_downloader/issues/2)
+- 所有下载结果、去重指纹与整理审计记录自动持久化至 `log/history.db`（SQLite WAL 模式），包含 `download_history`、`media_fingerprints`、`organize_history` 三张表。
+- **下载前全局去重**（`enable_global_dedup: true`）：基于 Telegram 媒体 `file_unique_id` 跨频道识别已下载资源，直接跳过重复下载，节省带宽与磁盘空间。
+- **整理期内容去重**：结合文件 `SHA-256` 指纹识别不同频道或不同文件名下的同内容文件，可在冲突策略中选择 `dedupe` 自动去重清理。
+- 若需强制重新下载某资源，可在 Web 控制台 **任务结果 -> 去重指纹库** 中检索并移除对应指纹。
 
-## 安装
+### 4. 智能下载后媒体整理引擎
 
-对于具有 `make` 可用性的 \*nix 操作系统发行版
+启用 `organize.enable` 并配置 `organize.sync_root` 后，可将下载的音频（`mp3`、`m4a`、`flac`、`aac`、`mp4a`、`wav`、`ogg`、`opus`）与视频（`mp4`、`mkv`、`mov`、`webm`、`m4v`）安全归档到结构化媒体库：
 
-```sh
+```text
+<sync_root>/
+├── mp3/<作者>/<音频文件>
+├── mp4/<作者>/<视频文件>
+└── 未整理/<无法确认作者的文件>
+```
+
+- **先规划、后执行，绝不猜测**：扫描下载目录及同步库未归档根目录生成可审阅的整理计划（持久化至 `log/organize_plan.json`），作者无法确认时统一归入 `未整理`，绝不胡乱合并或猜测。
+- **多维度作者识别**：
+  - 音频优先读取 `Artist` / `AlbumArtist` / `Album` 标签并清理 `source_markers`（如 `TG@Jingluoasmr`、`ASMR圖書館` 等来源标记）；
+  - 视频及无标签音频结合文件名方括号/前缀、同频道多文件共享前缀、Telegram 消息正文（如 `CV:`、`作者:`、`#标签`）进行识别；
+  - 支持从已有作者目录自动学习别名（`auto_learn_aliases`），以及手动维护 `author_aliases`（别名映射）与 `channel_authors`（频道默认作者，持久化在 `log/organize_rules.json`）。
+- **音频标签统一写入**：对 `mp3` / `m4a` / `flac` / `mp4a` 通过 `mutagen` 自动统一写入正式作者标签；`aac` / `wav` / `ogg` / `opus` 安全移动不修改标签；可选在标签写入异常时自动降级为仅移动（`fallback_move_on_tag_error`）。
+- **三种冲突策略**：`skip`（跳过不覆盖，默认）、`rename`（自动追加序号重命名保存）、`dedupe`（校验完全一致时删除重复源文件）。
+- **安全备份与一键回滚**：移动前自动备份源文件并生成批次清单，移动后执行完整性校验（`sha256` 或 `size`），任一步骤失败自动恢复源文件；已完成的批次随时可在 Web 控制台一键回滚或按保留天数清理。
+- **定时保守自动整理**：可开启后台定时维护（`auto_organize_enable`），仅对满足最低置信度（默认 `0.95`）且（可选）目标作者目录已存在的高确定性条目自动归档，低置信度条目保留供人工审阅；同时支持定时自动清理过期备份（`auto_backup_cleanup_enable`）。
+
+### 5. NAS + CloudDrive2 (CD2) 远程挂载适配
+
+针对将媒体库挂载为 CloudDrive2 / FUSE / SMB 等远程网盘目录的 NAS 场景，提供专门优化与安全保护：
+
+- **远程挂载模式（`remote_mount_mode: true`）**：跳过对远程目录的大规模全文件标签扫描，并将目标校验从重读整文件计算 SHA-256 切换为轻量的 `size` 校验，避免触发 CD2 重复拉取网盘文件。
+- **掉挂载写穿保护（`mount_sentinel`）**：整理执行前自动检查 `sync_root` 与哨兵文件是否存在；若检测到 CD2 掉挂载，立即阻断写入防止写穿 NAS 本地系统盘，并触发 `mount_blocked` 告警通知。
+- **本地备份目录提醒**：当远程挂载模式下 `backup_dir` 位于 `sync_root` 内部时自动发出警告，建议将 `backup_dir` 指向 NAS 本地路径（如 `/app/downloads/.organize_backup`）以避免双倍上传流量。
+
+### 6. 媒体服务器联动刷新
+
+整理任务成功移动文件后，自动在后台异步触发媒体服务器扫库（也可在 Web「系统设置」中手动一键刷新/测试）：
+
+- **Emby**（`POST /Library/Refresh`）
+- **Jellyfin**（`POST /Library/Refresh`）
+- **Navidrome / Subsonic**（`GET /rest/startScan`，支持加盐 MD5 Token 鉴权）
+
+### 7. 多渠道通知与告警推送
+
+内置轻量通知分发器，支持以下渠道同时配置与一键测试：
+
+- **通用 Webhook**（JSON POST，含 `source` / `event` / `level` / `title` / `body` / `timestamp`）
+- **Bark**（iOS 推送）
+- **飞书（Feishu / Lark）机器人 Webhook**
+- **Telegram Bot 独立通知推送**
+
+支持按事件粒度开关：`on_download_complete`、`on_download_failed`、`on_organize_complete`、`on_mount_blocked`（告警类通知内置 10 分钟冷却防刷屏）。
+
+---
+
+## 快速开始
+
+### 方式一：Docker Compose 部署（推荐）
+
+项目提供三阶段多架构友好的 [Dockerfile](./Dockerfile)（Node 22 自动构建 React 前端 + Python 3.11 Alpine 运行时 + 内置 `rclone`）以及针对 NAS / CD2 优化的 [docker-compose.yaml](./docker-compose.yaml)。
+
+1. **克隆仓库并准备配置文件**
+
+```bash
 git clone https://github.com/bohe-bike/telegram_media_downloader.git
 cd telegram_media_downloader
-make install
+mkdir -p downloads log sessions temp
 ```
 
-对于没有内置 `make` 的 Windows
+2. **编辑 `config.yaml`**
 
-```sh
+至少填写 `api_id`、`api_hash`，并根据需要配置 `bot_token`、`chat`、`web_login_secret` 或代理（详见[配置说明](#配置说明)）。
+
+3. **首次前台启动完成 Telegram 登录**
+
+```bash
+docker compose build
+docker compose run --rm telegram_media_downloader
+```
+
+按提示输入手机号、验证码（以及两步验证密码，如有），登录成功后会在 `./sessions` 目录生成会话文件，按 `Ctrl + C` 退出。
+
+4. **后台常驻运行**
+
+```bash
+docker compose up -d
+```
+
+启动后访问 `http://<你的IP>:5000` 即可打开 **MEDIA.FETCH Web 控制台**（默认自动跳转至 `/app/`）。
+
+---
+
+### 方式二：本地源码运行
+
+**环境要求**：
+- Python `3.10+`（推荐 `3.11`）
+- Node.js `20+`（仅在需要重新构建前端时要求；仓库 `module/static/app` 通常已包含构建产物）
+
+```bash
 git clone https://github.com/bohe-bike/telegram_media_downloader.git
 cd telegram_media_downloader
-pip3 install -r requirements.txt
+
+# 1. 安装 Python 依赖
+pip install -r requirements.txt
+
+# 2. （可选）如需自行构建 React Web 控制台
+cd webui && npm ci && npm run build && cd ..
+
+# 3. 编辑 config.yaml 后启动
+python media_downloader.py
 ```
 
-## Docker容器
+启动后在浏览器访问 `http://127.0.0.1:5000`（若需局域网访问，确保 `config.yaml` 中 `web_host: 0.0.0.0`）。
 
-> 更详细安装教程请查看wiki
+---
 
-确保安装了 **docker** 和 **docker-compose**
+## 配置说明
 
-```sh
-docker pull sbkdockerhub/telegram_media_downloader:latest
-mkdir -p ~/app && mkdir -p ~/app/log/ && cd ~/app
-wget https://raw.githubusercontent.com/bohe-bike/telegram_media_downloader/master/docker-compose.yaml -O docker-compose.yaml
-wget https://raw.githubusercontent.com/bohe-bike/telegram_media_downloader/master/config.yaml -O config.yaml
-wget https://raw.githubusercontent.com/bohe-bike/telegram_media_downloader/master/data.yaml -O data.yaml
-# vi config.yaml and docker-compose.yaml
-vi config.yaml
+### 获取 Telegram API 密钥与 Chat ID
 
-# 第一次需要前台启动
-# 输入你的电话号码和密码，然后退出(ctrl + c)
-docker-compose run --rm telegram_media_downloader
+1. **获取 `api_id` 与 `api_hash`**：登录 [https://my.telegram.org/apps](https://my.telegram.org/apps) 创建一个应用即可获得。
+2. **获取 `chat_id`**：
+   - 下载个人「收藏夹（Saved Messages）」请填写 `'me'`；
+   - 公开频道/群组可直接填写 `'@username'` 或数字 ID；
+   - 私有频道/超级群组可使用 [@username_to_id_bot](https://t.me/username_to_id_bot) 或从网页版消息链接 `https://t.me/c/<数字ID>/<消息ID>` 中提取，并在前面加上 `-100`（例如 `-1001234567890`）。
 
-# 执行完以上操作后，后面的所有启动都在后台启动
-docker-compose up -d
+### 完整 `config.yaml` 参考示例
 
-＃ 升级
-docker pull sbkdockerhub/telegram_media_downloader:latest
-cd ~/app
-docker-compose down
-docker-compose up -d
-```
-
-## 升级安装
-
-```sh
-cd telegram_media_downloader
-pip3 install -r requirements.txt
-```
-
-## 配置
-
-所有配置都通过 config.yaml 文件传递给 `Telegram Media Downloader`。
-
-**获取您的 API 密钥：**
-第一步需要您获得有效的 Telegram API 密钥（API id/hash pair）：
-
-1. 访问 [https://my.telegram.org/apps](https://my.telegram.org/apps) 并使用您的 Telegram 帐户登录。
-2. 填写表格以注册新的 Telegram 应用程序。
-3. 完成！ API 密钥由两部分组成：**api_id** 和**api_hash**。
-
-**获取聊天ID：**
-
-> 如果你需要下载收藏夹的内容请填`me`
-
-**1。使用网络电报：**
-
-1. 打开 [https://web.telegram.org/?legacy=1#/im](https://web.telegram.org/?legacy=1#/im)
-2. 现在转到聊天/频道，您将看到 URL 类似
-
-- `https://web.telegram.org/?legacy=1#/im?p=u853521067_2449618633394` 这里 `853521067` 是聊天 ID。
-- `https://web.telegram.org/?legacy=1#/im?p=@somename` 这里的 `somename` 是聊天 ID。
-- `https://web.telegram.org/?legacy=1#/im?p=s1301254321_6925449697188775560` 此处取 `1301254321` 并将 `-100` 添加到 id => `-1001301254321` 的开头。
-- `https://web.telegram.org/?legacy=1#/im?p=c1301254321_6925449697188775560` 此处取 `1301254321` 并将 `-100` 添加到 id => `-1001301254321` 的开头。
-
-**2。使用机器人：** 1.使用[@username_to_id_bot](https://t.me/username_to_id_bot)获取chat_id
-
-- 几乎所有电报用户：将用户名发送给机器人或将他们的消息转发给机器人
-- 任何聊天：发送聊天用户名或复制并发送其加入聊天链接到机器人
-- 公共或私人频道：与聊天相同，只需复制并发送给机器人
-- 任何电报机器人的 ID
-
-### 配置文件
+> 提示：除 `api_id`、`api_hash`、`bot_token`、`proxy`、`upload_drive`、`web_login_secret` 外，频道订阅、下载参数、整理规则、CD2 适配、通知推送与媒体服务器均可在启动后通过 Web 控制台的 **频道订阅** 与 **系统设置** 页面可视化编辑并自动回写到 `config.yaml`。
 
 ```yaml
+# === Telegram 基础认证 ===
+api_id: 12345678
 api_hash: your_api_hash
-api_id: your_api_id
-bot_token: your_bot_token
+# 可选：填写后启用 Telegram Bot 命令控制
+bot_token: ""
+allowed_user_ids:
+  - "me"
+
+# === 订阅频道列表（也可在 Web「频道订阅」页可视化管理） ===
 chat:
-  - chat_id: telegram_chat_id
+  - chat_id: -1001234567890
     last_read_message_id: 0
-    download_filter: message_date >= 2022-12-01 00:00:00 and message_date <= 2023-01-17 00:00:00
-  - chat_id: telegram_chat_id_2
-    last_read_message_id: 0
-# 我们将ids_to_retry移到data.yaml
-ids_to_retry: []
+    # 可选过滤表达式
+    download_filter: "media_type == 'audio' or media_type == 'video'"
+    # 可选：下载后转发到指定 Telegram 频道
+    # upload_telegram_chat_id: -1009876543210
+
+# === 下载媒体类型与格式 ===
 media_types:
   - audio
-  - document
-  - photo
   - video
+  - photo
+  - document
   - voice
-  - animation #gif
+  - video_note
+  - animation
 file_formats:
-  audio:
-    - all
-  document:
-    - pdf
-    - epub
-  video:
-    - mp4
-save_path: D:\telegram_media_downloader
+  audio: [all]
+  document: [all]
+  video: [all]
+
+# === 存储路径与命名 ===
+save_path: ./downloads
 file_path_prefix:
   - chat_title
   - media_datetime
-upload_drive:
-  enable_upload_file: true
-  remote_dir: drive:/telegram
-  before_upload_file_zip: True
-  after_upload_file_delete: True
-hide_file_name: true
 file_name_prefix:
   - message_id
   - file_name
 file_name_prefix_split: " - "
-max_download_task: 5
-download_media_timeout: 0
-run_until_all_task_finish_timeout: 3600
-failed_download_retry_count: 2
-failed_download_retry_interval: 30
-web_host: 127.0.0.1
-web_port: 5000
-web_login_secret: 123
-allowed_user_ids:
-  - "me"
 date_format: "%Y_%m"
 enable_download_txt: false
+
+# === 并发、重试、超时与全局去重 ===
+max_download_task: 5
+download_media_timeout: 3600              # 单文件下载硬超时（秒），0 表示关闭
+run_until_all_task_finish_timeout: 0      # Bot 模式等待超时（秒），0 表示常驻不自动退出
+failed_download_retry_count: 2            # 单次运行内失败后额外重试次数
+failed_download_retry_interval: 30        # 重试等待间隔（秒）
+enable_global_dedup: true                 # 跨频道全局去重（基于 SQLite file_unique_id）
+
+# === Web 控制台 ===
+web_host: 0.0.0.0
+web_port: 5000
+web_login_secret: ""                      # 留空则无需登录；设置后启用口令登录
+hide_file_name: false
+language: ZH                              # EN / ZH / RU / UA
+log_level: INFO
+
+# === 代理（可选：支持 socks4 / socks5 / http） ===
+# proxy:
+#   scheme: socks5
+#   hostname: 127.0.0.1
+#   port: 7890
+#   username: ""
+#   password: ""
+
+# === 下载后媒体整理引擎（默认关闭） ===
+organize:
+  enable: false
+  sync_root: "/CloudNAS/115/ASMR"         # 媒体库根目录
+  download_root: ""                       # 待整理下载目录，留空默认使用 save_path
+  audio_dir: mp3                          # 音频子目录
+  video_dir: mp4                          # 视频子目录
+  pending_dir: 未整理                     # 作者无法确认时的暂存目录
+  backup_dir: "/app/downloads/.organize_backup" # 移动前备份目录（CD2 模式强烈建议放本地）
+  plan_file: log/organize_plan.json       # 计划审计文件
+  write_audio_tags: true                  # 统一写入 mp3/m4a/flac/mp4a 作者标签
+  fallback_move_on_tag_error: false       # 标签写入失败时是否降级为仅移动
+  conflict_policy: skip                   # 冲突策略：skip / rename / dedupe
+  auto_learn_aliases: true                # 自动从已有作者目录学习别名
+  scan_library_roots: true                # 扫描同步库根目录下未归档文件
+  scan_download_root: true                # 扫描下载目录（重启可继续整理）
+  source_markers:                         # 从标签中剔除的来源标记
+    - TG@Jingluoasmr
+    - ASMR圖書館
+  # author_aliases:                       # 手动别名映射（也可在 Web 规则库管理）
+  #   别名: 正式作者
+  # channel_authors:                      # 频道默认作者（也可在 Web 规则库管理）
+  #   频道文件夹名: 正式作者
+
+  # --- NAS / CD2 远程挂载盘适配 ---
+  remote_mount_mode: false                # 开启后优化远程 IO 并启用掉挂载检查
+  verify_target_mode: sha256              # 校验模式：sha256（本地推荐）/ size（CD2 自动采用）
+  mount_sentinel: ""                      # 哨兵文件/目录名（位于 sync_root 下，例如 .cd2_mounted）
+
+  # --- 定时高置信自动整理 & 备份清理 ---
+  auto_organize_enable: false             # 开启后台定时保守整理
+  auto_organize_interval_minutes: 60      # 执行周期（5 ~ 1440 分钟）
+  auto_organize_min_confidence: 0.95      # 仅自动执行置信度 >= 阈值的条目（0.5 ~ 1.0）
+  auto_organize_existing_only: true       # 仅自动归档到已存在的作者目录
+  auto_backup_cleanup_enable: false       # 开启过期备份自动清理
+  auto_backup_retention_days: 7           # 备份保留天数（1 ~ 365 天）
+
+# === 媒体服务器自动刷新（整理完成后触发） ===
+media_server:
+  enable: false
+  refresh_after_organize: true
+  emby_url: ""                            # 例如 http://192.168.1.10:8096
+  emby_api_key: ""
+  jellyfin_url: ""                        # 例如 http://192.168.1.10:8096
+  jellyfin_api_key: ""
+  navidrome_url: ""                       # 例如 http://192.168.1.10:4533
+  navidrome_username: ""
+  navidrome_password: ""
+
+# === 多渠道通知与告警推送 ===
+notify:
+  enable: false
+  webhook_url: ""
+  bark_url: ""                            # 例如 https://api.day.app/your_key
+  feishu_webhook: ""
+  telegram_bot_token: ""
+  telegram_chat_id: ""
+  on_download_complete: true
+  on_download_failed: false
+  on_organize_complete: true
+  on_mount_blocked: true
+
+# === 云盘直传（可选：rclone / aligo） ===
+# upload_drive:
+#   enable_upload_file: false
+#   upload_adapter: rclone
+#   rclone_path: /app/rclone/rclone
+#   remote_dir: drive:/telegram
+#   before_upload_file_zip: false
+#   after_upload_file_delete: false
 ```
 
-- **api_hash** - 你从电报应用程序获得的 api_hash
-- **api_id** - 您从电报应用程序获得的 api_id
-- **bot_token** - 你的机器人凭证
-- **chat** - 多频道
-  - `chat_id` - 您要下载媒体的聊天/频道的 ID。你从上述步骤中得到的。
-  - `download_filter` - 下载过滤器, 查阅 [如何使用过滤器](https://github.com/bohe-bike/telegram_media_downloader/wiki/%E5%A6%82%E4%BD%95%E4%BD%BF%E7%94%A8%E8%BF%87%E6%BB%A4%E5%99%A8)
-  - `last_read_message_id` -如果这是您第一次阅读频道，请将其设置为“0”，或者如果您已经使用此脚本下载媒体，它将有一些数字，这些数字会在脚本成功执行后自动更新。不要改变它。
-- **chat_id** - 您要下载媒体的聊天/频道的 ID。你从上述步骤中得到的。
-- **last_read_message_id** - 如果这是您第一次阅读频道，请将其设置为“0”，或者如果您已经使用此脚本下载媒体，它将有一些数字，这些数字会在脚本成功执行后自动更新。不要改变它。
-- **ids_to_retry** - `保持原样。`下载器脚本使用它来跟踪所有跳过的下载，以便在下次执行脚本时可以下载它。
-- **media_types** - 要下载的媒体类型，您可以更新要下载的媒体类型，它可以是一种或任何可用类型。
-- **file_formats** - 为支持的媒体类型（“音频”、“文档”和“视频”）下载的文件类型。默认格式为“all”，下载所有文件。
-- **save_path** - 你想存储下载文件的根目录
-- **file_path_prefix** - 存储文件子文件夹，列表的顺序不定，可以随机组合
-  - `chat_title` - 聊天频道或者群组标题, 如果找不到标题则为配置文件中的`chat_id`
-  - `media_datetime` - 资源的发布时间
-  - `media_type` - 资源类型，类型查阅 `media_types`
-- **upload_drive** - 您可以将文件上传到云盘
-  - `enable_upload_file` - [必填]启用上传文件，默认为`false`
-  - `remote_dir` - [必填]你上传的地方
-  - `upload_adapter` - [必填]上传文件适配器，可以为`rclone`,`aligo`。如果为`rclone`，则支持rclone所有支持上传的服务器，如果为aligo，则支持上传阿里云盘
-  - `rclone_path`，如果配置`upload_adapter`为`rclone`则为必填，`rclone`的可执行目录，查阅 [如何使用rclone](https://github.com/bohe-bike/telegram_media_downloader/wiki/Rclone)
-  - `before_upload_file_zip` - 上传前压缩文件，默认为`false`
-  - `after_upload_file_delete` - 上传成功后删除文件，默认为`false`
-- **file_name_prefix** - 自定义文件名称,使用和 **file_path_prefix** 一样
-  - `message_id` - 消息id
-  - `file_name` - 文件名称（可能为空）
-  - `caption` - 消息的标题（可能为空）
-- **file_name_prefix_split** - 自定义文件名称分割符号，默认为`-`
-- **max_download_task** - 最大任务下载任务个数，默认为5个。
-- **download_media_timeout** - 单个媒体下载的硬超时时间（秒），`0` 表示关闭。建议长期运行设置为`3600`。
-- **run_until_all_task_finish_timeout** - bot 模式等待任务完成的最大时间（秒），`0` 表示不自动退出。长任务建议设置为`0`。
-- **failed_download_retry_count** - 单个任务在最终失败后，当前运行内额外重试的次数，默认`2`。
-- **failed_download_retry_interval** - 单个任务在当前运行内重新入队前的等待秒数，默认`30`。
-- **hide_file_name** - 是否隐藏web界面文件名称，默认`false`
-- **web_host** - web界面地址
-- **web_port** - web界面端口
-- **language** - 应用语言，默认为英文(`EN`),可选`ZH`（中文）,`RU`,`UA`
-- **web_login_secret** - 网页登录密码，如果不配置则访问网页不需要登录
-- **log_level** - 默认日志等级，请参阅 `logging._nameToLevel`
-- **forward_limit** - 限制每分钟转发次数，默认为33，默认请不要修改该参数
-- **allowed_user_ids** - 允许哪些人使用机器人，默认登录账号可以使用，带@的名称请加单引号
-- **date_format** - 支持自定义配置file_path_prefix中media_datetime的格式，具体格式查看 [python-datetime](https://docs.python.org/zh-cn/3/library/time.html)
-- **enable_download_txt** 启用下载txt文件，默认`false`
-- **organize** - 下载完成后整理并同步到媒体库（默认关闭）
-  - `enable` - 是否启用，默认`false`
-  - `sync_root` - 同步库根目录，例如 `E:\ASMR`
-  - `audio_dir` / `video_dir` - 音频/视频目标子目录，默认`mp3` / `mp4`
-  - `pending_dir` - 无法确认作者时的目录，默认`未整理`
-  - `backup_dir` - 执行前备份目录，默认`.organize_backup`
-  - `plan_file` - 整理计划审计文件，默认`log/organize_plan.json`
-  - `source_markers` - 需要从作者/专辑标签中清除的来源标记
-  - `author_aliases` - 手动别名映射，格式`别名: 正式作者`
-  - `write_audio_tags` - 是否统一写入音频 Artist/AlbumArtist/Album，默认`true`
-  - `auto_learn_aliases` - 是否从已有作者目录学习别名，默认`true`
-  - `scan_library_roots` - 是否扫描同步库根目录下的未归档文件，默认`true`
-  - `download_root` - 下载目录，留空时使用`save_path`
-  - `scan_download_root` - 是否扫描下载目录（重启后可继续整理），默认`true`
+---
 
-## 执行
+## NAS + CloudDrive2 (CD2) 适配
 
-```sh
-python3 media_downloader.py
-```
+如果你在群晖 / 威联通 / Unraid / 飞牛等 NAS 上使用 Docker 部署本项目，并希望整理引擎直接归档至 CloudDrive2 挂载的网盘目录，请按以下最佳实践配置：
 
-所有下载的媒体都将存储在`save_path`根目录下。
-具体位置参考如下：
+1. **Docker 挂载传播设为 `:rslave`（或 `:rshared`）**：
+   在 `docker-compose.yaml` 中挂载 CD2 目录时必须添加传播选项，否则容器重启或 CD2 重连后容器内看不到网盘内容：
+   ```yaml
+   volumes:
+     - "./downloads:/app/downloads"
+     - "/CloudNAS:/CloudNAS:rslave"
+   ```
+2. **开启远程挂载模式**：
+   在 Web 控制台「系统设置 -> 媒体整理」中勾选 **CD2 / 远程挂载盘适配模式（`remote_mount_mode: true`）**，将自动跳过远程全量标签扫描并切换为 `size` 校验。
+3. **配置挂载哨兵文件**：
+   在网盘同步库根目录（`sync_root`）下新建一个空文件（如 `.cd2_mounted`），并在设置中填入 `mount_sentinel: ".cd2_mounted"`。一旦 CD2 掉挂载，整理引擎会立刻拦截写入并推送 `mount_blocked` 告警。
+4. **备份目录指向本地盘**：
+   将 `organize.backup_dir` 设为 NAS 本地绝对路径（如 `/app/downloads/.organize_backup`），避免备份文件被上传到网盘产生双倍流量。
 
-```yaml
-file_path_prefix:
-  - chat_title
-  - media_datetime
-  - media_type
-```
+---
 
-视频下载完整目录为：`save_path`/`chat_title`/`media_datetime`/`media_type`。
-列表的顺序不定，可以随机组合。
-如果配置为空，则所有文件保存在`save_path`下。
+## Telegram Bot 命令
 
-## 下载后整理
+配置 `bot_token` 与 `allowed_user_ids` 后，可直接向 Bot 发送指令、转发媒体或粘贴 `https://t.me/...` 消息链接触发下载：
 
-启用 `organize.enable` 并配置 `organize.sync_root` 后，Web 界面会多出“整理计划”标签页。
-规划器会扫描下载完成的文件，按以下结构生成计划：
+| 命令 / 操作 | 说明 |
+| --- | --- |
+| `/start` / `/help` | 查看帮助信息 |
+| `/get_info <消息链接>` | 查询消息链接对应的群组/频道与用户信息 |
+| `/download <链接> <起始ID> <结束ID> [过滤表达式]` | 按范围下载频道/私有群资源（结束 ID 填 `0` 表示下载至最新） |
+| `/forward <源链接> <目标链接> <起始ID> <结束ID> [过滤表达式]` | 转发消息；若源频道开启禁止转发/保护内容，自动下载后重新上传 |
+| `/listen_forward ...` | 监听源频道新消息并自动转发至目标频道 |
+| `/forward_to_comments ...` | 转发内容到评论区 |
+| `/add_filter ...` | 为 Bot 下载任务配置过滤表达式 |
+| `/set_language` | 切换 Bot 交互语言 |
+| `/stop` | 停止正在运行的 Bot 下载或转发任务 |
+| 直接发送 `https://t.me/...` 链接或转发媒体 | 立即下载单条消息或所转发的媒体文件 |
 
-```text
-<sync_root>/mp3/<作者>/<文件>
-<sync_root>/mp4/<作者>/<文件>
-<sync_root>/未整理/<文件>      # 无法确认作者
-```
+关于私有群、私有频道及禁止转发内容的详细命令示例，请参阅 [私有群/受限资源下载用法](./TG_PRIVATE_PROTECTED_DOWNLOAD_CN.md)。
 
-- 音频优先读取 Artist/AlbumArtist/Album 标签，并清除 `TG@Jingluoasmr` 等来源标记。
-- MP3/M4A/FLAC/MP4A 会统一写入正式作者标签；AAC 只移动，不修改标签。
-- 视频只使用文件名中的作者标记，并优先复用已有作者目录。
-- 整理规则以 `download_root` 下的频道文件夹为单位执行，不同频道文件夹之间不会互相影响。
-- 同一频道文件夹内多个视频文件共享可靠前缀时，会使用该前缀作为这些文件的作者。
-- 作者无法确认时不猜测，直接放入`未整理`；不会基于名称相似度合并作者。
-- 规划表支持按频道文件夹筛选，可以只执行当前筛选结果。
-- 目标文件已存在时默认跳过，不覆盖。
-- 点击“执行全部”后才会移动文件；执行前自动备份并校验，失败时恢复源文件。
-
-## 代理
-
-该项目目前支持 socks4、socks5、http 代理。要使用它，请将以下内容添加到`config.yaml`文件的底部
-
-```yaml
-proxy:
-  scheme: socks5
-  hostname: 127.0.0.1
-  port: 1234
-  username: 你的用户名（无则删除该行）
-  password: 你的密码（无则删除该行）
-```
-
-如果您的代理不需要授权，您可以省略用户名和密码。然后代理将自动启用。
+---
 
 ## 环境变量
 
-以下环境变量为可选项，可用于自定义应用程序的行为：
+| 环境变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `TDL_SECRET_KEY` | Flask Session 签名密钥。生产环境建议设为固定随机长字符串，避免重启后 Web 登录态失效 | 每次启动随机生成 |
+| `TDL_AES_KEY` | Web 登录密码 AES-128-CBC 加密密钥（16 字节） | `1234123412ABCDEF` |
+| `TDL_AES_IV` | Web 登录密码 AES-128-CBC 初始向量（16 字节） | `ABCDEF1234123412` |
+| `TDL_CONFIG` | 本地前端联调桩（`tools/web_dev_harness.py`）加载的配置文件路径 | `config.yaml` |
+| `TZ` | 容器时区 | `Asia/Shanghai` |
+| `http_proxy` / `https_proxy` | 可选容器级 HTTP 代理 | 无 |
 
-| 变量             | 说明                                                                                              | 默认值             |
-| ---------------- | ------------------------------------------------------------------------------------------------- | ------------------ |
-| `TDL_SECRET_KEY` | Flask 用于签名 session cookie 的密钥。如果未设置，每次重启会生成随机密钥（所有 Web 会话将失效）。 | 随机十六进制字符串 |
-| `TDL_AES_KEY`    | Web 登录的 AES 加密密钥，必须与`login.html` 前端中的密钥一致。                                    | `1234123412ABCDEF` |
-| `TDL_AES_IV`     | Web 登录的 AES 加密 IV，必须与`login.html` 前端中的 IV 一致。                                     | `ABCDEF1234123412` |
+> **注意**：若修改了 `TDL_AES_KEY` 或 `TDL_AES_IV`，需同步修改 [webui/src/pages/LoginPage.tsx](./webui/src/pages/LoginPage.tsx) 中的 `AES_KEY` / `AES_IV` 并重新构建前端（`cd webui && npm run build`），否则 Web 登录将无法解密密码。
 
-**注意：** 如果修改了 `TDL_AES_KEY` 或 `TDL_AES_IV`，必须同时更新前端 `login.html` 文件中的对应值，否则 Web 登录将无法正常工作。
+---
 
-## 贡献
+## 目录结构与本地开发
 
-### 贡献指南
+```text
+telegram_media_downloader/
+├── media_downloader.py          # 主程序入口（下载队列、去重、重试、Bot 与 Web 集成）
+├── module/
+│   ├── app.py                   # 配置模型与持久化
+│   ├── bot.py                   # Telegram Bot 命令与转发处理
+│   ├── cloud_drive.py           # rclone / aligo 云盘上传适配器
+│   ├── download_stat.py         # 实时下载速率、状态与取消控制
+│   ├── filter.py                # PLY 表达式过滤引擎
+│   ├── history_store.py         # SQLite 历史记录、统计分析与全局去重指纹库
+│   ├── media_server.py          # Emby / Jellyfin / Navidrome 刷新分发器
+│   ├── notifier.py              # Webhook / Bark / 飞书 / Telegram 通知分发器
+│   ├── organizer.py             # 媒体整理引擎、规则库、备份回滚与定时维护
+│   ├── web.py                   # Flask REST / SSE API 与 React SPA 托管
+│   ├── web_log.py               # 内存环形日志缓冲与 SSE 推送
+│   └── static/app/              # 构建后的 React 前端静态产物
+├── webui/                       # React 19 + Vite + TypeScript Web 控制台源码
+├── tools/web_dev_harness.py     # 无 Telegram 账号的前端本地联调桩
+├── tests/                       # 单元测试套件
+├── Dockerfile                   # 三阶段生产镜像构建文件
+└── docker-compose.yaml          # NAS + CD2 适配 Compose 模板
+```
 
-通读我们的[贡献指南](./CONTRIBUTING.md)，了解我们的提交流程、编码规则等。
+### 前端开发与联调（无需登录 Telegram）
 
-### 想帮忙？
+```bash
+# 终端 1：启动轻量 Flask 联调桩（默认 5000 端口）
+python tools/web_dev_harness.py
 
-想要提交错误、贡献一些代码或改进文档？出色的！阅读我们的 [贡献指南](./CONTRIBUTING.md)。
+# 终端 2：启动 Vite 开发服务器（5199 端口，已配置接口代理到 5000）
+cd webui
+npm install
+npm run dev
+```
 
-### 行为守则
+构建生产前端并输出至 `module/static/app`：
 
-帮助我们保持 Telegram Media Downloader 的开放性和包容性。请阅读并遵守我们的[行为准则](./CODE_OF_CONDUCT.md)。
+```bash
+cd webui && npm run build
+```
+
+### 运行单元测试
+
+```bash
+pytest tests/
+```
+
+---
+
+## 许可证与致谢
+
+本项目基于 [MIT License](./LICENSE) 开源。
+
+感谢上游项目 [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader) 提供的早期基础架构。

@@ -1,350 +1,436 @@
-
-<h1 align="center">Telegram Media Downloader</h1>
+<h1 align="center">Telegram Media Downloader (MEDIA.FETCH)</h1>
 
 <p align="center">
-<a href="https://deepwiki.com/tangyoha/telegram_media_downloader"><img alt="DeepWiki" src="https://img.shields.io/badge/DeepWiki-Documentation-blue"></a>
-<a href="https://github.com/bohe-bike/telegram_media_downloader/actions"><img alt="Unittest" src="https://github.com/bohe-bike/telegram_media_downloader/workflows/Unittest/badge.svg"></a>
-<a href="https://codecov.io/gh/bohe-bike/telegram_media_downloader"><img alt="Coverage Status" src="https://codecov.io/gh/bohe-bike/telegram_media_downloader/branch/master/graph/badge.svg"></a>
-<a href="https://github.com/bohe-bike/telegram_media_downloader/blob/master/LICENSE"><img alt="License: MIT" src="https://black.readthedocs.io/en/stable/_static/license.svg"></a>
-<a href="https://github.com/python/black"><img alt="Code style: black" src="https://img.shields.io/badge/code%20style-black-000000.svg"></a>
-<a href="https://github.com/bohe-bike/telegram_media_downloader/releases">
-<img alt="Code style: black" src="https://img.shields.io/github/v/release/bohe-bike/telegram_media_downloader?display_name=tag"></a>
+  End-to-end Telegram media downloading, cross-channel deduplication, intelligent library organization, and NAS/media-server automation.
 </p>
 
-<h3 align="center">
-  <a href="./README_CN.md">中文</a><span> · </span>
-  <a href="https://github.com/bohe-bike/telegram_media_downloader/discussions/categories/ideas">Feature request</a>
-  <span> · </span>
-  <a href="https://github.com/bohe-bike/telegram_media_downloader/issues">Report a bug</a>
-  <span> · </span>
-  Support: <a href="https://github.com/bohe-bike/telegram_media_downloader/discussions">Discussions</a>
-  <span> & </span>
-  <a href="https://t.me/TeegramMediaDownload">Telegram Community</a>
-</h3>
+<p align="center">
+  <a href="https://github.com/bohe-bike/telegram_media_downloader/actions/workflows/unittest.yml"><img alt="Unittest" src="https://github.com/bohe-bike/telegram_media_downloader/actions/workflows/unittest.yml/badge.svg"></a>
+  <a href="https://github.com/bohe-bike/telegram_media_downloader/blob/master/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg"></a>
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white">
+  <img alt="Web UI" src="https://img.shields.io/badge/Web%20UI-React%20%2B%20Vite%20%2B%20TS-61DAFB?logo=react&logoColor=black">
+</p>
+
+<p align="center">
+  <a href="./README_CN.md">简体中文</a> ·
+  <a href="#key-features">Key Features</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#nas--clouddrive2-cd2-adaptation">NAS / CD2 Adaptation</a> ·
+  <a href="#telegram-bot-commands">Bot Commands</a> ·
+  <a href="./TG_PRIVATE_PROTECTED_DOWNLOAD_CN.md">Private / Protected Chats (CN)</a>
+</p>
+
+---
 
 ## Overview
-> Support two default running
 
-* The robot is running, and the command `download` or `forward` is issued from the robot
+**Telegram Media Downloader (`MEDIA.FETCH`)** is a self-hosted Telegram media archiving and automation suite built for personal media libraries and NAS deployments. Alongside high-concurrency multi-channel downloads and Telegram Bot control, it features a completely rebuilt **React + TypeScript + Vite Web Console**, a **SQLite-backed history & cross-channel deduplication store**, a **post-download media organizer** (with multi-signal author identification, audio tag unification, built-in preview playback, backup/rollback, and conservative scheduled auto-organizing), **CloudDrive2 (CD2) remote-mount protection**, **Emby / Jellyfin / Navidrome auto-refresh**, and **multi-channel notifications**.
 
-* Download as a one-time download tool
+> Originally forked from [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader), this repository has been substantially redesigned and expanded with a modern SPA console, persistent deduplication, automated library organization, and NAS-oriented operational tooling.
 
-### UI
+---
 
-#### Web page
+## Key Features
 
-> After running, open a browser and visit `localhost:5000`
-> If it is a remote machine, you need to configure web_host: 0.0.0.0
+### 1. Modern Web Console (`MEDIA.FETCH`)
 
+Served by the built-in Flask backend at `http://<host>:5000` (automatically redirecting to `/app/`), featuring `NIGHT` (dark) and `LAB` (light) themes plus optional AES-128-CBC encrypted password authentication (`web_login_secret`):
 
-<img alt="Code style: black" style="width:100%; high:60%;" src="./screenshot/web_ui.gif"/>
+| # | Page | Capabilities |
+| --- | --- | --- |
+| `01` | **Active Dashboard** | Live download speed & per-task progress, global pause/resume, single-task cancellation, channel filtering, **Web-side New Download Task dialog** (paste Telegram message links or specify channel ID + message ID range + filter expression), and **SQLite-backed analytics** (lifetime totals, dedup savings, 7-day trend chart, Top channels) |
+| `02` | **Results & Archive** | 4 views: current-session completed items (with single/batch retry), SQLite persistent download history (filter by status, channel, keyword with pagination), SQLite organize audit log, and global deduplication fingerprint manager (search & remove fingerprints to allow re-download) |
+| `03` | **Organize Plan** | 3 views: **Plan Review & Execution** (channel filter, confidence badges, inline author editing, built-in **HTTP Range audio/video preview dock**, conflict policy selector, async background execution progress bar), **Rules Manager** (`author_aliases` & `channel_authors`), and **Backups Manager** (batch inspection, disk usage, one-click rollback, manual/age-based cleanup) |
+| `04` | **Channel Subscriptions** | Visual CRUD for `config.yaml` channel entries (`chat_id` / `@username` / `t.me` link / `me`, `last_read_message_id` cursor, `download_filter`, `upload_telegram_chat_id`) plus **one-click immediate incremental sync** per channel |
+| `05` | **Live Logs Terminal** | Real-time Server-Sent Events (`/stream_logs`) console backed by a 1000-entry ring buffer, with level filters (`ALL` / `INFO` / `SUCCESS` / `WARNING` / `ERROR`), keyword search, pause/resume, and clear |
+| `06` | **System Settings** | Online editor that persists directly to `config.yaml` and takes effect immediately: download concurrency/timeout/retry, global dedup toggle, proxy & cloud-drive status, organizer & CD2 remote-mount settings (with live mount health status), scheduled auto-organize & backup cleanup (with "Run Now"), multi-channel notifications (with test button), and media server refresh (with test button) |
 
-### Robot
+### 2. High-Concurrency Downloading, Filtering & Resilience
 
-> Need to configure bot_token, please refer to [Documentation](https://github.com/bohe-bike/telegram_media_downloader/wiki/How-to-Download-Using-Robots)
+- **Supported Media Types**: `audio`, `video`, `photo`, `document`, `voice`, `video_note`, `animation`, plus optional plain-text message saving (`enable_download_txt`).
+- **Expression-Based Filtering**: Filter messages per channel or per task with `download_filter` expressions using `media_type`, `file_size`, `message_date`, `file_name`, `caption`, `media_duration`, `file_extension`, `sender_id`, `topic_id`, and more.
+- **Flexible Folder & Filename Templates**: Combine `file_path_prefix` (`chat_title`, `media_datetime`, `media_type`) and `file_name_prefix` (`message_id`, `file_name`, `caption`).
+- **Fault Tolerance**: Configurable per-file hard timeout (`download_media_timeout`), downloaded file-size verification, same-run automatic retries (`failed_download_retry_count` / `failed_download_retry_interval`), persistent `data.yaml` retry queue, plus Web UI cancellation and single/batch retry.
+- **Private & Protected Chats**: Download from joined private groups/channels via user session and archive forward-restricted content using Bot `/forward` (download-then-reupload).
+- **Optional Cloud Drive Upload**: Upload finished files via `rclone` or `aligo`, with optional zip-before-upload and delete-after-upload.
 
-<img alt="Code style: black" style="width:60%; high:30%; " src="./screenshot/bot.gif"/>
+### 3. SQLite Persistent History & Cross-Channel Global Deduplication
 
-### Support
+- Persists download history, deduplication fingerprints, and organize audit logs in `log/history.db` (SQLite WAL mode: `download_history`, `media_fingerprints`, `organize_history`).
+- **Pre-Download Global Dedup (`enable_global_dedup: true`)**: Matches Telegram's `file_unique_id` across all channels and skips already-archived media before downloading.
+- **Organize-Time Content Dedup**: Uses `SHA-256` digests to detect identical content across channels or renamed files, supporting automatic duplicate cleanup under `conflict_policy: dedupe`.
+- Any fingerprint can be inspected and removed from the Web Console (**Results -> Dedup Fingerprints**) if you ever want to re-download a file.
 
-| Category             | Support                                          |
-| -------------------- | ------------------------------------------------ |
-| Language             | `Python 3.7` and above                           |
-| Download media types | audio, document, photo, video, video_note, voice |
+### 4. Intelligent Post-Download Media Organizer
 
-### Version release plan
+When `organize.enable` and `organize.sync_root` are configured, audio (`mp3`, `m4a`, `flac`, `aac`, `mp4a`, `wav`, `ogg`, `opus`) and video (`mp4`, `mkv`, `mov`, `webm`, `m4v`) files are safely organized into a structured library:
 
-* [v2.2.0](https://github.com/bohe-bike/telegram_media_downloader/issues/2)
+```text
+<sync_root>/
+├── mp3/<author>/<audio_file>
+├── mp4/<author>/<video_file>
+└── 未整理/<unconfirmed_files>
+```
 
-## Installation
+- **Plan First, Never Guess**: Scans download folders and unclassified library roots into a reviewable plan (`log/organize_plan.json`). Files whose author cannot be confirmed go to `pending_dir` (`未整理`) rather than being guessed.
+- **Multi-Level Author Recognition**:
+  - Reads audio `Artist` / `AlbumArtist` / `Album` tags after stripping configurable `source_markers`;
+  - Parses video & untagged filenames (brackets, prefixes, shared prefixes per channel folder) and saved Telegram message captions (`CV:`, `Author:`, `#tag`);
+  - Supports automatic alias learning from existing author folders (`auto_learn_aliases`) plus persistent `author_aliases` and `channel_authors` rules (`log/organize_rules.json`).
+- **Audio Tag Unification**: Unifies `Artist` / `AlbumArtist` / `Album` tags via `mutagen` for `mp3`, `m4a`, `flac`, and `mp4a` (`aac`, `wav`, `ogg`, `opus` are moved cleanly without tag edits), with optional fallback-move on tag errors (`fallback_move_on_tag_error`).
+- **Conflict Policies**: `skip` (default, never overwrite), `rename` (append numeric suffix), or `dedupe` (remove duplicate source when contents match).
+- **Backup, Verification & Rollback**: Every move backs up the source into a timestamped batch manifest, verifies integrity (`sha256` or `size`), and automatically restores the source on any failure. Completed batches can be rolled back or pruned from the Web Console.
+- **Scheduled Conservative Maintenance**: Optional background scheduler (`auto_organize_enable`) automatically organizes only high-confidence entries (default threshold `0.95`, optionally restricted to already-existing author folders), holding uncertain items for manual review, and optionally prunes expired backups (`auto_backup_cleanup_enable`).
 
-For *nix os distributions with `make` availability
+### 5. NAS + CloudDrive2 (CD2) Adaptation
 
-```sh
+Built for NAS setups mounting cloud storage via CloudDrive2 / FUSE / SMB:
+
+- **Remote Mount Mode (`remote_mount_mode: true`)**: Skips heavy remote full-file tag-learning scans and switches post-move verification from full `sha256` re-reads to lightweight `size` verification.
+- **Mount-Drop Protection (`mount_sentinel`)**: Verifies `sync_root` and an optional sentinel file/directory before any write; if a mount drop is detected, writes are blocked immediately to avoid filling local NAS storage and a `mount_blocked` alert is dispatched.
+- **Local Backup Warning**: Warns if `backup_dir` resides inside `sync_root` so backups stay on local storage (e.g., `/app/downloads/.organize_backup`) instead of triggering double cloud uploads.
+
+### 6. Media Server Auto-Refresh
+
+Automatically triggers library scans in the background after organize execution completes (or on demand from Web Settings):
+
+- **Emby** (`POST /Library/Refresh`)
+- **Jellyfin** (`POST /Library/Refresh`)
+- **Navidrome / Subsonic** (`GET /rest/startScan` with salted MD5 token authentication)
+
+### 7. Multi-Channel Notifications & Alerts
+
+Supports simultaneous delivery and one-click testing across:
+
+- **Generic Webhook** (JSON POST with `source`, `event`, `level`, `title`, `body`, `timestamp`)
+- **Bark** (iOS push)
+- **Feishu (Lark) Bot Webhook**
+- **Telegram Bot Push**
+
+Configurable per event: `on_download_complete`, `on_download_failed`, `on_organize_complete`, and `on_mount_blocked` (with a 10-minute alert cooldown).
+
+---
+
+## Quick Start
+
+### Option 1: Docker Compose (Recommended)
+
+The repository includes a 3-stage [Dockerfile](./Dockerfile) (Node 22 for React Web UI build + Python 3.11 Alpine runtime + bundled `rclone`) and a NAS/CD2-ready [docker-compose.yaml](./docker-compose.yaml).
+
+1. **Clone the repository and prepare persistence directories**
+
+```bash
 git clone https://github.com/bohe-bike/telegram_media_downloader.git
 cd telegram_media_downloader
-make install
+mkdir -p downloads log sessions temp
 ```
 
-For Windows which doesn't have `make` inbuilt
+2. **Edit `config.yaml`**
 
-```sh
+Configure at least `api_id` and `api_hash`, plus optional `bot_token`, `chat`, `web_login_secret`, or `proxy` (see [Configuration](#configuration)).
+
+3. **First-time interactive Telegram login**
+
+```bash
+docker compose build
+docker compose run --rm telegram_media_downloader
+```
+
+Enter your phone number and Telegram login code (and 2FA password if enabled). Once logged in and the session is saved under `./sessions`, press `Ctrl + C`.
+
+4. **Start in the background**
+
+```bash
+docker compose up -d
+```
+
+Open `http://<your-host>:5000` in your browser to access the **MEDIA.FETCH Web Console**.
+
+---
+
+### Option 2: Run from Source
+
+**Requirements**:
+- Python `3.10+` (tested with `3.11`)
+- Node.js `20+` (only required if rebuilding the frontend; prebuilt assets are served from `module/static/app`)
+
+```bash
 git clone https://github.com/bohe-bike/telegram_media_downloader.git
 cd telegram_media_downloader
-pip3 install -r requirements.txt
+
+# 1. Install Python dependencies
+pip install -r requirements.txt
+
+# 2. (Optional) Rebuild the React Web Console
+cd webui && npm ci && npm run build && cd ..
+
+# 3. Configure config.yaml and run
+python media_downloader.py
 ```
 
-## Docker
-> For more detailed installation tutorial, please check the wiki
+Open `http://127.0.0.1:5000` (set `web_host: 0.0.0.0` in `config.yaml` for LAN/remote access).
 
-Make sure you have **docker** and **docker-compose** installed
-```sh
-docker pull sbkdockerhub/telegram_media_downloader:latest
-mkdir -p ~/app && mkdir -p ~/app/log/ && cd ~/app
-wget https://raw.githubusercontent.com/bohe-bike/telegram_media_downloader/master/docker-compose.yaml -O docker-compose.yaml
-wget https://raw.githubusercontent.com/bohe-bike/telegram_media_downloader/master/config.yaml -O config.yaml
-wget https://raw.githubusercontent.com/bohe-bike/telegram_media_downloader/master/data.yaml -O data.yaml
-# vi config.yaml and docker-compose.yaml
-vi config.yaml
-
-# The first time you need to start the foreground
-# enter your phone number and code, then exit(ctrl + c)
-docker-compose run --rm telegram_media_downloader
-
-# After performing the above operations, all subsequent startups will start in the background
-docker-compose up -d
-
-# Upgrade
-docker pull sbkdockerhub/telegram_media_downloader:latest
-cd ~/app
-docker-compose down
-docker-compose up -d
-```
-
-## Upgrade installation
-
-```sh
-cd telegram_media_downloader
-pip3 install -r requirements.txt
-```
+---
 
 ## Configuration
 
-All the configurations are  passed to the Telegram Media Downloader via `config.yaml` file.
+### Obtaining Telegram API Keys & Chat IDs
 
-**Getting your API Keys:**
-The very first step requires you to obtain a valid Telegram API key (API id/hash pair):
+1. **API Credentials**: Visit [https://my.telegram.org/apps](https://my.telegram.org/apps), sign in, and register an app to get your `api_id` and `api_hash`.
+2. **Chat IDs**:
+   - Use `'me'` for Saved Messages;
+   - Use `'@username'` or numeric ID for public chats/channels;
+   - For private channels/supergroups, use [@username_to_id_bot](https://t.me/username_to_id_bot) or take the numeric chat segment from `https://t.me/c/<id>/<msg_id>` and prefix it with `-100` (e.g., `-1001234567890`).
 
-1. Visit  [https://my.telegram.org/apps](https://my.telegram.org/apps)  and log in with your Telegram Account.
-2. Fill out the form to register a new Telegram application.
-3. Done! The API key consists of two parts:  **api_id**  and  **api_hash**.
+### Annotated `config.yaml` Reference
 
-**Getting chat id:**
-
-**1. Using web telegram:**
-
-1. Open <https://web.telegram.org/?legacy=1#/im>
-
-2. Now go to the chat/channel and you will see the URL as something like
-   - `https://web.telegram.org/?legacy=1#/im?p=u853521067_2449618633394` here `853521067` is the chat id.
-   - `https://web.telegram.org/?legacy=1#/im?p=@somename` here `somename` is the chat id.
-   - `https://web.telegram.org/?legacy=1#/im?p=s1301254321_6925449697188775560` here take `1301254321` and add `-100` to the start of the id => `-1001301254321`.
-   - `https://web.telegram.org/?legacy=1#/im?p=c1301254321_6925449697188775560` here take `1301254321` and add `-100` to the start of the id => `-1001301254321`.
-
-**2. Using bot:**
-
-1. Use [@username_to_id_bot](https://t.me/username_to_id_bot) to get the chat_id of
-    - almost any telegram user: send username to the bot or just forward their message to the bot
-    - any chat: send chat username or copy and send its joinchat link to the bot
-    - public or private channel: same as chats, just copy and send to the bot
-    - id of any telegram bot
-
-### config.yaml
+> Tip: Channel subscriptions, download concurrency/retries, global dedup, organizer & CD2 settings, notifications, and media server credentials can also be configured visually from the Web Console (**Channels** & **Settings** pages), which writes changes straight back to `config.yaml`.
 
 ```yaml
+# === Telegram Credentials ===
+api_id: 12345678
 api_hash: your_api_hash
-api_id: your_api_id
-chat:
-- chat_id: telegram_chat_id
-  last_read_message_id: 0
-  download_filter: message_date >= 2022-12-01 00:00:00 and message_date <= 2023-01-17 00:00:00
-- chat_id: telegram_chat_id_2
-  last_read_message_id: 0
-# note we remove ids_to_retry to data.yaml
-ids_to_retry: []
-media_types:
-- audio
-- document
-- photo
-- video
-- voice
-- animation #gif
-file_formats:
-  audio:
-  - all
-  document:
-  - pdf
-  - epub
-  video:
-  - mp4
-save_path: D:\telegram_media_downloader
-file_path_prefix:
-- chat_title
-- media_datetime
-upload_drive:
-  # required
-  enable_upload_file: true
-  # required
-  remote_dir: drive:/telegram
-  # required
-  upload_adapter: rclone
-  # option,when config upload_adapter rclone then this config are required
-  rclone_path: D:\rclone\rclone.exe
-  # option
-  before_upload_file_zip: True
-  # option
-  after_upload_file_delete: True
-hide_file_name: true
-file_name_prefix:
-- message_id
-- file_name
-file_name_prefix_split: ' - '
-max_download_task: 5
-download_media_timeout: 0
-run_until_all_task_finish_timeout: 3600
-failed_download_retry_count: 2
-failed_download_retry_interval: 30
-web_host: 127.0.0.1
-web_port: 5000
-language: EN
-web_login_secret: 123
+bot_token: ""                             # Optional: enables Telegram Bot commands
 allowed_user_ids:
-- 'me'
-date_format: '%Y_%m'
+  - "me"
+
+# === Channel Subscriptions (also manageable in Web UI) ===
+chat:
+  - chat_id: -1001234567890
+    last_read_message_id: 0
+    download_filter: "media_type == 'audio' or media_type == 'video'"
+    # upload_telegram_chat_id: -1009876543210
+
+# === Media Types & Formats ===
+media_types:
+  - audio
+  - video
+  - photo
+  - document
+  - voice
+  - video_note
+  - animation
+file_formats:
+  audio: [all]
+  document: [all]
+  video: [all]
+
+# === Storage Paths & Naming ===
+save_path: ./downloads
+file_path_prefix:
+  - chat_title
+  - media_datetime
+file_name_prefix:
+  - message_id
+  - file_name
+file_name_prefix_split: " - "
+date_format: "%Y_%m"
 enable_download_txt: false
+
+# === Concurrency, Retries, Timeouts & Global Dedup ===
+max_download_task: 5
+download_media_timeout: 3600              # Hard timeout per file (seconds); 0 disables
+run_until_all_task_finish_timeout: 0      # Bot mode idle timeout (seconds); 0 keeps running
+failed_download_retry_count: 2            # Extra same-run retries after failure
+failed_download_retry_interval: 30        # Seconds before requeuing a failed task
+enable_global_dedup: true                 # Cross-channel SQLite file_unique_id dedup
+
+# === Web Console ===
+web_host: 0.0.0.0
+web_port: 5000
+web_login_secret: ""                      # Leave empty to disable login prompt
+hide_file_name: false
+language: EN                              # EN / ZH / RU / UA
+log_level: INFO
+
+# === Proxy (Optional: socks4 / socks5 / http) ===
+# proxy:
+#   scheme: socks5
+#   hostname: 127.0.0.1
+#   port: 7890
+#   username: ""
+#   password: ""
+
+# === Post-Download Media Organizer (disabled by default) ===
+organize:
+  enable: false
+  sync_root: "/CloudNAS/115/ASMR"         # Media library root
+  download_root: ""                       # Defaults to save_path when empty
+  audio_dir: mp3
+  video_dir: mp4
+  pending_dir: 未整理
+  backup_dir: "/app/downloads/.organize_backup"
+  plan_file: log/organize_plan.json
+  write_audio_tags: true                  # Unify Artist/AlbumArtist/Album for mp3/m4a/flac/mp4a
+  fallback_move_on_tag_error: false
+  conflict_policy: skip                   # skip / rename / dedupe
+  auto_learn_aliases: true
+  scan_library_roots: true
+  scan_download_root: true
+  source_markers:
+    - TG@Jingluoasmr
+    - ASMR圖書館
+  # author_aliases:
+  #   AliasName: CanonicalAuthor
+  # channel_authors:
+  #   ChannelFolderName: CanonicalAuthor
+
+  # --- NAS / CD2 Remote Mount Options ---
+  remote_mount_mode: false
+  verify_target_mode: sha256              # sha256 (local) / size (auto-used in remote_mount_mode)
+  mount_sentinel: ""                      # Relative file/dir inside sync_root, e.g. .cd2_mounted
+
+  # --- Scheduled Conservative Auto-Organize & Backup Cleanup ---
+  auto_organize_enable: false
+  auto_organize_interval_minutes: 60      # 5 ~ 1440
+  auto_organize_min_confidence: 0.95      # 0.5 ~ 1.0
+  auto_organize_existing_only: true
+  auto_backup_cleanup_enable: false
+  auto_backup_retention_days: 7           # 1 ~ 365
+
+# === Media Server Auto-Refresh ===
+media_server:
+  enable: false
+  refresh_after_organize: true
+  emby_url: ""
+  emby_api_key: ""
+  jellyfin_url: ""
+  jellyfin_api_key: ""
+  navidrome_url: ""
+  navidrome_username: ""
+  navidrome_password: ""
+
+# === Multi-Channel Notifications ===
+notify:
+  enable: false
+  webhook_url: ""
+  bark_url: ""
+  feishu_webhook: ""
+  telegram_bot_token: ""
+  telegram_chat_id: ""
+  on_download_complete: true
+  on_download_failed: false
+  on_organize_complete: true
+  on_mount_blocked: true
+
+# === Cloud Drive Upload (Optional: rclone / aligo) ===
+# upload_drive:
+#   enable_upload_file: false
+#   upload_adapter: rclone
+#   rclone_path: /app/rclone/rclone
+#   remote_dir: drive:/telegram
+#   before_upload_file_zip: false
+#   after_upload_file_delete: false
 ```
 
-- **api_hash**  - The api_hash you got from telegram apps
-- **api_id** - The api_id you got from telegram apps
-- **bot_token** - Your bot token
-- **chat** - Chat list
-  - `chat_id` -  The id of the chat/channel you want to download media. Which you get from the above-mentioned steps.
-  - `download_filter` - Download filter, see [How to use Filter](https://github.com/bohe-bike/telegram_media_downloader/wiki/How-to-use-Filter)
-  - `last_read_message_id` - If it is the first time you are going to read the channel let it be `0` or if you have already used this script to download media it will have some numbers which are auto-updated after the scripts successful execution. Don't change it.
-  - `ids_to_retry` - `Leave it as it is.` This is used by the downloader script to keep track of all skipped downloads so that it can be downloaded during the next execution of the script.
-- **media_types** - Type of media to download, you can update which type of media you want to download it can be one or any of the available types.
-- **file_formats** - File types to download for supported media types which are `audio`, `document` and `video`. Default format is `all`, downloads all files.
-- **save_path** - The root directory where you want to store downloaded files.
-- **file_path_prefix** - Store file subfolders, the order of the list is not fixed, can be randomly combined.
-  - `chat_title`      - Channel or group title, it will be chat id if not exist title.
-  - `media_datetime`  - Media date.
-  - `media_type`      - Media type, also see `media_types`.
-- **upload_drive** - You can upload file to cloud drive.
-  - `enable_upload_file` - Enable upload file, default `false`.
-  - `remote_dir` - Where you upload, like `drive_id/drive_name`.
-  - `upload_adapter` - Upload file adapter, which can be `rclone`, `aligo`. If it is `rclone`, it supports all `rclone` servers that support uploading. If it is `aligo`, it supports uploading `Ali cloud disk`.
-  - `rclone_path` - RClone exe path, see [How to use rclone](https://github.com/bohe-bike/telegram_media_downloader/wiki/Rclone)
-  - `before_upload_file_zip` - Zip file before upload, default `false`.
-  - `after_upload_file_delete` - Delete file after upload success, default `false`.
-- **file_name_prefix** - Custom file name, use the same as **file_path_prefix**
-  - `message_id` - Message id
-  - `file_name` - File name (may be empty)
-  - `caption` - The title of the message (may be empty)
-- **file_name_prefix_split** - Custom file name prefix symbol, the default is `-`
-- **max_download_task** - The maximum number of task download tasks, the default is 5.
-- **download_media_timeout** - Hard timeout in seconds for a single media download. `0` disables it. Default `0`.
-- **run_until_all_task_finish_timeout** - Maximum wait in seconds for bot mode task completion. `0` disables automatic exit. Default `3600`.
-- **failed_download_retry_count** - Extra same-run retries after a task is finally marked failed. Default `2`.
-- **failed_download_retry_interval** - Delay in seconds before a same-run retry is requeued. Default `30`.
-- **hide_file_name** - Whether to hide the web interface file name, default `false`
-- **web_host** - Web host
-- **web_port** - Web port
-- **language** - Application language, the default is English (`EN`), optional `ZH`(Chinese),`RU`,`UA`
-- **web_login_secret** - Web page login password, if not configured, no login is required to access the web page
-- **log_level** - see `logging._nameToLevel`.
-- **forward_limit** - Limit the number of forwards per minute, the default is 33, please do not modify this parameter by default.
-- **allowed_user_ids** - Who is allowed to use the robot? The default login account can be used. Please add single quotes to the name with @.
-- **date_format** Support custom configuration of media_datetime format in file_path_prefix.see [python-datetime](https://docs.python.org/3/library/datetime.html)
-- **enable_download_txt** Enable download txt file, default `false`
-- **organize** - Organize downloads into a synchronized media library (disabled by default)
-  - `enable` - Enable the planner, default `false`
-  - `sync_root` - Media library root, e.g. `E:\ASMR`
-  - `audio_dir` / `video_dir` - Target subfolders, default `mp3` / `mp4`
-  - `pending_dir` - Folder for files whose author cannot be confirmed, default `未整理`
-  - `backup_dir` - Backup folder used before moving, default `.organize_backup`
-  - `plan_file` - Audit file for the generated plan, default `log/organize_plan.json`
-  - `source_markers` - Source markers removed from author/album tags
-  - `author_aliases` - Manual alias mapping (`alias: canonical author`)
-  - `write_audio_tags` - Unify audio Artist/AlbumArtist/Album tags, default `true`
-  - `auto_learn_aliases` - Learn aliases from existing author folders, default `true`
-  - `scan_library_roots` - Scan unclassified files under the library roots, default `true`
-  - `download_root` - Download directory; falls back to `save_path` when empty
-  - `scan_download_root` - Scan the download directory so work resumes after a restart, default `true`
+---
 
-## Execution
+## NAS + CloudDrive2 (CD2) Adaptation
 
-```sh
-python3 media_downloader.py
-```
+When running in Docker on a NAS and organizing into a CloudDrive2-mounted cloud drive:
 
-All downloaded media will be stored at the root of `save_path`.
-The specific location reference is as follows:
+1. **Use `:rslave` (or `:rshared`) mount propagation** in `docker-compose.yaml`:
+   ```yaml
+   volumes:
+     - "./downloads:/app/downloads"
+     - "/CloudNAS:/CloudNAS:rslave"
+   ```
+2. **Enable Remote Mount Mode** (`organize.remote_mount_mode: true`) in Web Settings to avoid unnecessary remote tag scans and switch verification to `size`.
+3. **Configure a Mount Sentinel** (`organize.mount_sentinel`, e.g., `.cd2_mounted` created inside `sync_root`) so writes are blocked and alerted if CD2 disconnects.
+4. **Keep `organize.backup_dir` on local NAS storage** (e.g., `/app/downloads/.organize_backup`) to prevent backups from uploading to cloud storage.
 
-The complete directory of video download is: `save_path`/`chat_title`/`media_datetime`/`media_type`.
-The order of the list is not fixed and can be randomly combined.
-If the configuration is empty, all files are saved under `save_path`.
+---
 
-## Post-download organizing
+## Telegram Bot Commands
 
-After setting `organize.enable` and `organize.sync_root`, the web dashboard exposes an
-organize-plan tab. The planner scans downloaded files and proposes:
+When `bot_token` and `allowed_user_ids` are configured, you can control the downloader via Telegram:
 
-```text
-<sync_root>/mp3/<author>/<file>
-<sync_root>/mp4/<author>/<file>
-<sync_root>/未整理/<file>      # author cannot be confirmed
-```
+| Command / Action | Description |
+| --- | --- |
+| `/start` / `/help` | Show help message |
+| `/get_info <message_link>` | Inspect chat/user metadata from a message link |
+| `/download <link> <start_id> <end_id> [filter]` | Download a range of messages (`end_id = 0` downloads up to latest) |
+| `/forward <src_link> <dst_link> <start_id> <end_id> [filter]` | Forward messages; automatically downloads & re-uploads protected/no-forward content |
+| `/listen_forward ...` | Listen to new messages in a source chat and auto-forward to target |
+| `/forward_to_comments ...` | Forward content into discussion comments |
+| `/add_filter ...` | Configure bot download filter expression |
+| `/set_language` | Switch bot interface language |
+| `/stop` | Stop active bot download or forward tasks |
+| Send a `https://t.me/...` link or forward media | Download that single message or forwarded media immediately |
 
-- Audio author comes from Artist/AlbumArtist/Album tags after removing source markers.
-- MP3/M4A/FLAC/MP4A tags are unified to the confirmed author; AAC is only moved.
-- Video authors come from filename markers, reusing existing author folders first.
-- Rules are applied per channel folder under `download_root`; channel folders never
-  influence each other.
-- When several videos in one channel folder share a reliable prefix, that prefix is
-  used as their author.
-- Unknown authors are never guessed; those files go to `未整理`.
-- The plan can be filtered by channel folder, and only the filtered rows can be executed.
-- Existing targets are skipped by default; nothing is overwritten.
-- Files are moved only after you confirm the plan. Every move is backed up and verified,
-  and the source is restored on failure.
+For detailed examples of downloading private/protected channels, see [TG_PRIVATE_PROTECTED_DOWNLOAD_CN.md](./TG_PRIVATE_PROTECTED_DOWNLOAD_CN.md).
 
-## Proxy
-
-`socks4, socks5, http` proxies are supported in this project currently. To use it, add the following to the bottom of your `config.yaml` file
-
-```yaml
-proxy:
-  scheme: socks5
-  hostname: 127.0.0.1
-  port: 1234
-  username: your_username(delete the line if none)
-  password: your_password(delete the line if none)
-```
-
-If your proxy doesn’t require authorization you can omit username and password. Then the proxy will automatically be enabled.
+---
 
 ## Environment Variables
 
-The following environment variables are optional and can be used to customize the behavior of the application:
-
 | Variable | Description | Default |
 | --- | --- | --- |
-| `TDL_SECRET_KEY` | Flask secret key for signing session cookies. If not set, a random key is generated on each restart (all web sessions will be invalidated). | Random hex string |
-| `TDL_AES_KEY` | AES encryption key for web login. Must match the key in `login.html` frontend. | `1234123412ABCDEF` |
-| `TDL_AES_IV` | AES encryption IV for web login. Must match the IV in `login.html` frontend. | `ABCDEF1234123412` |
+| `TDL_SECRET_KEY` | Flask session signing key. Set a fixed long random string in production to keep Web sessions valid across restarts. | Random hex string |
+| `TDL_AES_KEY` | 16-byte AES-128-CBC key for Web login password encryption. | `1234123412ABCDEF` |
+| `TDL_AES_IV` | 16-byte AES-128-CBC IV for Web login password encryption. | `ABCDEF1234123412` |
+| `TDL_CONFIG` | Config file path loaded by `tools/web_dev_harness.py`. | `config.yaml` |
+| `TZ` | Container timezone. | `Asia/Shanghai` |
+| `http_proxy` / `https_proxy` | Optional container-level HTTP proxy. | None |
 
-**Note:** If you change `TDL_AES_KEY` or `TDL_AES_IV`, you must also update the corresponding values in the frontend `login.html` file, otherwise the web login will not work.
+> **Note**: If you change `TDL_AES_KEY` or `TDL_AES_IV`, update the matching `AES_KEY` / `AES_IV` constants in [webui/src/pages/LoginPage.tsx](./webui/src/pages/LoginPage.tsx) and rebuild the frontend (`cd webui && npm run build`).
 
-## Contributing
+---
 
-### Contributing Guidelines
+## Project Layout & Local Development
 
-Read through our [contributing guidelines](https://github.com/bohe-bike/telegram_media_downloader/blob/master/CONTRIBUTING.md) to learn about our submission process, coding rules and more.
+```text
+telegram_media_downloader/
+├── media_downloader.py          # Main entry point (download queue, dedup, retries, Bot & Web init)
+├── module/
+│   ├── app.py                   # Config model & YAML persistence
+│   ├── bot.py                   # Telegram Bot command & forward handlers
+│   ├── cloud_drive.py           # rclone / aligo upload adapters
+│   ├── download_stat.py         # Real-time speed, progress & cancellation state
+│   ├── filter.py                # PLY expression filter parser
+│   ├── history_store.py         # SQLite history, analytics & global dedup fingerprints
+│   ├── media_server.py          # Emby / Jellyfin / Navidrome refresh dispatcher
+│   ├── notifier.py              # Webhook / Bark / Feishu / Telegram notification dispatcher
+│   ├── organizer.py             # Media organizer, rules, backups/rollback & scheduler
+│   ├── web.py                   # Flask REST / SSE API & React SPA hosting
+│   ├── web_log.py               # In-memory ring log buffer & SSE stream
+│   └── static/app/              # Built React SPA bundle
+├── webui/                       # React 19 + Vite + TypeScript Web Console source
+├── tools/web_dev_harness.py     # Standalone Flask preview harness (no Telegram login required)
+├── tests/                       # Automated unit test suite
+├── Dockerfile                   # 3-stage production image build
+└── docker-compose.yaml          # NAS + CD2 Docker Compose template
+```
 
-### Want to Help?
+### Frontend Development (Without Telegram Login)
 
-Want to file a bug, contribute some code, or improve documentation? Excellent! Read up on our guidelines for [contributing](https://github.com/bohe-bike/telegram_media_downloader/blob/master/CONTRIBUTING.md).
+```bash
+# Terminal 1: Start lightweight Flask preview harness on port 5000
+python tools/web_dev_harness.py
 
-### Code of Conduct
+# Terminal 2: Start Vite dev server on port 5199 (proxies API calls to 127.0.0.1:5000)
+cd webui
+npm install
+npm run dev
+```
 
-Help us keep Telegram Media Downloader open and inclusive. Please read and follow our [Code of Conduct](https://github.com/bohe-bike/telegram_media_downloader/blob/master/CODE_OF_CONDUCT.md).
+Build the production Web Console bundle into `module/static/app`:
 
+```bash
+cd webui && npm run build
+```
 
-### Sponsor
+### Running Tests
 
-[PayPal](https://paypal.me/tangyoha?country.x=C2&locale.x=zh_XC)
+```bash
+pytest tests/
+```
 
+---
 
-## Star History
+## License & Acknowledgments
 
-[![Star History Chart](https://api.star-history.com/svg?repos=tangyoha/telegram_media_downloader&type=Date)](https://star-history.com/#tangyoha/telegram_media_downloader&Date)
+Released under the [MIT License](./LICENSE).
+
+Thanks to the upstream [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader) project for providing the original foundation.

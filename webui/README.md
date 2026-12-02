@@ -37,7 +37,7 @@ npm run build
 src/
   api/          # 接口客户端与类型定义
   components/   # 外壳、图标、徽章等公共组件
-  pages/        # 进行中 / 任务结果 / 整理计划 / 设置 / 登录
+  pages/        # 进行中 / 任务结果 / 整理计划 / 频道订阅 / 实时日志 / 系统设置 / 登录
   lib/          # 主题、格式化工具
   styles/       # tokens.css（设计变量）+ global.css（组件样式）
 ```
