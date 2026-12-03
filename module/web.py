@@ -673,6 +673,123 @@ def delete_organize_rule():
     return jsonify(result), (200 if result["ok"] else 400)
 
 
+@_flask_app.route("/save_organize_profiles", methods=["POST"])
+@login_required
+def save_organize_profiles():
+    """Save reusable audio/video media_rules and per-channel routing profiles."""
+    payload = request.get_json(silent=True) or {}
+    org = organizer.get_config()
+
+    if "media_rules" in payload:
+        if not isinstance(payload["media_rules"], list):
+            return jsonify({"ok": False, "message": "media_rules 必须为列表"}), 400
+        new_rules = []
+        seen_rule_ids = set()
+        for item in payload["media_rules"]:
+            norm = organizer.normalize_media_rule(item)
+            if not norm:
+                return jsonify({"ok": False, "message": "存在无效的音视频规则配置（缺少 kind）"}), 400
+            if norm["id"] in seen_rule_ids:
+                return jsonify({"ok": False, "message": f"规则 ID 重复：{norm['id']}"}), 400
+            seen_rule_ids.add(norm["id"])
+            new_rules.append(norm)
+    else:
+        new_rules = list(org.media_rules or [])
+
+    rules_by_id = {r["id"]: r for r in new_rules}
+
+    if "channel_profiles" in payload:
+        if not isinstance(payload["channel_profiles"], list):
+            return jsonify({"ok": False, "message": "channel_profiles 必须为列表"}), 400
+        new_profiles = []
+        seen_profile_ids = set()
+        for item in payload["channel_profiles"]:
+            norm = organizer.normalize_channel_profile(item)
+            if not norm:
+                return jsonify({"ok": False, "message": "存在无效的频道整理方案"}), 400
+            if norm["id"] in seen_profile_ids:
+                return jsonify({"ok": False, "message": f"方案 ID 重复：{norm['id']}"}), 400
+            if norm["audio_rule"]:
+                ref = rules_by_id.get(norm["audio_rule"])
+                if not ref or ref.get("kind") != "audio":
+                    return (
+                        jsonify(
+                            {
+                                "ok": False,
+                                "message": f"方案「{norm['name']}」引用了不存在或类型不匹配的音频规则：{norm['audio_rule']}",
+                            }
+                        ),
+                        400,
+                    )
+            if norm["video_rule"]:
+                ref = rules_by_id.get(norm["video_rule"])
+                if not ref or ref.get("kind") != "video":
+                    return (
+                        jsonify(
+                            {
+                                "ok": False,
+                                "message": f"方案「{norm['name']}」引用了不存在或类型不匹配的视频规则：{norm['video_rule']}",
+                            }
+                        ),
+                        400,
+                    )
+            seen_profile_ids.add(norm["id"])
+            new_profiles.append(norm)
+    else:
+        new_profiles = list(org.channel_profiles or [])
+
+    org.media_rules = new_rules
+    org.channel_profiles = new_profiles
+    organizer.configure(org)
+
+    persisted = False
+    app = _bound_app
+    if app is not None and isinstance(app.config, dict):
+        org_cfg = app.config.get("organize")
+        if not isinstance(org_cfg, dict):
+            org_cfg = {}
+            app.config["organize"] = org_cfg
+        org_cfg["media_rules"] = list(org.media_rules)
+        org_cfg["channel_profiles"] = list(org.channel_profiles)
+        if getattr(app, "config_file", "") and os.path.isfile(app.config_file):
+            try:
+                persisted = app.persist_config()
+            except Exception as exc:
+                web_log.append_log(
+                    "ERROR",
+                    f"Failed to persist organize profiles to config.yaml: {exc}",
+                    "module.web:save_organize_profiles",
+                )
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "message": f"内存已更新，但写入配置文件失败: {exc}",
+                            "rules": organizer.get_rules(org),
+                            "plan": organizer.build_plan(org),
+                        }
+                    ),
+                    500,
+                )
+
+    plan = organizer.build_plan(org)
+    web_log.append_log(
+        "INFO",
+        f"Organize profiles saved: rules={len(new_rules)}, profiles={len(new_profiles)}, persisted={persisted}",
+        "module.web:save_organize_profiles",
+    )
+    suffix = "并已写入 config.yaml" if persisted else "（当前会话生效）"
+    return jsonify(
+        {
+            "ok": True,
+            "persisted": persisted,
+            "message": f"已保存 {len(new_rules)} 条音视频规则、{len(new_profiles)} 个频道方案{suffix}，计划已刷新",
+            "rules": organizer.get_rules(org),
+            "plan": plan,
+        }
+    )
+
+
 @_flask_app.route("/get_organize_backups")
 @login_required
 def get_organize_backups():
@@ -956,6 +1073,8 @@ def _serialize_settings() -> dict:
             "auto_organize_existing_only": bool(org.auto_organize_existing_only),
             "auto_backup_cleanup_enable": bool(org.auto_backup_cleanup_enable),
             "auto_backup_retention_days": int(org.auto_backup_retention_days),
+            "media_rules": list(org.media_rules or []),
+            "channel_profiles": list(org.channel_profiles or []),
             "scheduler_status": organizer.get_scheduler_status(),
         },
         "cloud_drive": {
@@ -1113,6 +1232,24 @@ def save_settings():
                 )
             except (TypeError, ValueError):
                 pass
+        if isinstance(org_in.get("media_rules"), list):
+            parsed_rules = []
+            seen_rule_ids = set()
+            for item in org_in["media_rules"]:
+                norm = organizer.normalize_media_rule(item)
+                if norm and norm["id"] not in seen_rule_ids:
+                    seen_rule_ids.add(norm["id"])
+                    parsed_rules.append(norm)
+            org.media_rules = parsed_rules
+        if isinstance(org_in.get("channel_profiles"), list):
+            parsed_profiles = []
+            seen_profile_ids = set()
+            for item in org_in["channel_profiles"]:
+                norm = organizer.normalize_channel_profile(item)
+                if norm and norm["id"] not in seen_profile_ids:
+                    seen_profile_ids.add(norm["id"])
+                    parsed_profiles.append(norm)
+            org.channel_profiles = parsed_profiles
         organizer.configure(org)
 
     gen_in = payload.get("general")
@@ -1271,6 +1408,10 @@ def save_settings():
             org_cfg["auto_organize_existing_only"] = org.auto_organize_existing_only
             org_cfg["auto_backup_cleanup_enable"] = org.auto_backup_cleanup_enable
             org_cfg["auto_backup_retention_days"] = org.auto_backup_retention_days
+            if org.media_rules or "media_rules" in org_cfg:
+                org_cfg["media_rules"] = list(org.media_rules or [])
+            if org.channel_profiles or "channel_profiles" in org_cfg:
+                org_cfg["channel_profiles"] = list(org.channel_profiles or [])
             app.config["notify"] = {
                 "enable": ncfg.enable,
                 "webhook_url": ncfg.webhook_url,

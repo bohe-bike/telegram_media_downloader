@@ -797,3 +797,255 @@ class OrganizerTestCase(unittest.TestCase):
         )
         # Companion .info.json was cleaned up automatically after archiving.
         self.assertFalse(os.path.exists(sidecar))
+
+    def test_channel_profiles_multi_rule_routing_and_execution(self):
+        self.config.download_root = self.downloads
+        folder1 = os.path.join(self.root, "folder1")
+        folder2 = os.path.join(self.root, "folder2")
+        os.makedirs(os.path.join(folder1, "mp3", "Alice"), exist_ok=True)
+        os.makedirs(os.path.join(folder2, "asmr_vid", "Bob"), exist_ok=True)
+
+        organizer.assign_organize_config(
+            self.config,
+            {
+                "media_rules": [
+                    {
+                        "id": "audio_1",
+                        "name": "音频规则1（按作者写标签）",
+                        "kind": "audio",
+                        "layout": "by_author",
+                        "sub_dir": "mp3",
+                        "write_audio_tags": True,
+                    },
+                    {
+                        "id": "video_2",
+                        "name": "视频规则2（按频道归档）",
+                        "kind": "video",
+                        "layout": "by_channel",
+                        "sub_dir": "private_vid",
+                    },
+                    {
+                        "id": "audio_2",
+                        "name": "音频规则2（跳过）",
+                        "kind": "audio",
+                        "layout": "skip",
+                        "write_audio_tags": False,
+                    },
+                    {
+                        "id": "video_1",
+                        "name": "视频规则1（按作者）",
+                        "kind": "video",
+                        "layout": "by_author",
+                        "sub_dir": "asmr_vid",
+                    },
+                ],
+                "channel_profiles": [
+                    {
+                        "id": "prof_1",
+                        "name": "方案一",
+                        "channels": ["频道1", "频道2"],
+                        "target_root": folder1,
+                        "audio_rule": "audio_1",
+                        "video_rule": "video_2",
+                    },
+                    {
+                        "id": "prof_2",
+                        "name": "方案二",
+                        "channels": ["频道3"],
+                        "target_root": folder2,
+                        "audio_rule": "audio_2",
+                        "video_rule": "video_1",
+                    },
+                ],
+            },
+        )
+        self.config.write_audio_tags = False  # audio_1 overrides to True
+
+        f_ch1_aud = self._touch(
+            os.path.join(self.downloads, "频道1", "Alice - 晚安耳语.mp3"), b"aud1"
+        )
+        f_ch2_vid = self._touch(
+            os.path.join(self.downloads, "频道2", "random_clip_01.mp4"), b"vid2"
+        )
+        f_ch3_aud = self._touch(
+            os.path.join(self.downloads, "频道3", "Bob - 语音.mp3"), b"aud3"
+        )
+        f_ch3_vid = self._touch(
+            os.path.join(self.downloads, "频道3", "Bob - 助眠视频.mp4"), b"vid3"
+        )
+        f_ch4_vid = self._touch(
+            os.path.join(self.downloads, "频道4", "Charlie - 普通视频.mp4"), b"vid4"
+        )
+
+        plan = organizer.build_plan()
+        by_name = {e["filename"]: e for e in plan["entries"]}
+
+        e1 = by_name["Alice - 晚安耳语.mp3"]
+        self.assertEqual("prof_1", e1["profile_id"])
+        self.assertEqual("audio_1", e1["rule_id"])
+        self.assertEqual("Alice", e1["author"])
+        self.assertEqual(
+            os.path.join(folder1, "mp3", "Alice", "Alice - 晚安耳语.mp3"),
+            e1["target"],
+        )
+        self.assertTrue(e1["write_audio_tags"])
+        self.assertEqual("Alice", e1["tag_changes"]["artist"])
+
+        e2 = by_name["random_clip_01.mp4"]
+        self.assertEqual("prof_1", e2["profile_id"])
+        self.assertEqual("by_channel", e2["rule_layout"])
+        self.assertEqual("move", e2["action"])
+        self.assertEqual(
+            os.path.join(folder1, "private_vid", "频道2", "random_clip_01.mp4"),
+            e2["target"],
+        )
+
+        e3 = by_name["Bob - 语音.mp3"]
+        self.assertEqual("prof_2", e3["profile_id"])
+        self.assertEqual("skip", e3["rule_layout"])
+        self.assertEqual("skip", e3["action"])
+        self.assertEqual("", e3["target"])
+        self.assertEqual({}, e3["tag_changes"])
+
+        e4 = by_name["Bob - 助眠视频.mp4"]
+        self.assertEqual("prof_2", e4["profile_id"])
+        self.assertEqual("Bob", e4["author"])
+        self.assertEqual(
+            os.path.join(folder2, "asmr_vid", "Bob", "Bob - 助眠视频.mp4"),
+            e4["target"],
+        )
+
+        # Unmatched channel falls back to global sync_root
+        e5 = by_name["Charlie - 普通视频.mp4"]
+        self.assertEqual("", e5["profile_id"])
+        self.assertEqual(
+            os.path.join(self.sync_root, "mp4", "Charlie", "Charlie - 普通视频.mp4"),
+            e5["target"],
+        )
+
+        # Deterministic by_channel rule is NOT counted as pending and IS eligible for auto-organize
+        self.assertEqual(0, plan["summary"]["pending"])
+        auto_ids = organizer.select_auto_organize_entry_ids(plan, self.config)
+        self.assertIn(e1["id"], auto_ids)
+        self.assertIn(e2["id"], auto_ids)
+        self.assertIn(e4["id"], auto_ids)
+        self.assertNotIn(e3["id"], auto_ids)
+
+        # Execute plan (stub tag writer so dummy mp3 bytes succeed)
+        with mock.patch.object(organizer, "_write_audio_tags", return_value=(True, "")), mock.patch.object(
+            organizer, "_verify_audio", return_value=(True, "")
+        ):
+            res = organizer.execute_plan()
+        self.assertTrue(res["ok"])
+        self.assertTrue(os.path.isfile(e1["target"]))
+        self.assertTrue(os.path.isfile(e2["target"]))
+        self.assertTrue(os.path.isfile(e4["target"]))
+        self.assertTrue(os.path.isfile(e5["target"]))
+        # Skipped audio stayed untouched in source
+        self.assertTrue(os.path.isfile(f_ch3_aud))
+        self.assertFalse(os.path.exists(f_ch1_aud))
+        self.assertFalse(os.path.exists(f_ch2_vid))
+        self.assertFalse(os.path.exists(f_ch3_vid))
+        self.assertFalse(os.path.exists(f_ch4_vid))
+
+    def test_channel_profiles_isolated_author_indices_wildcards_and_health(self):
+        self.config.download_root = self.downloads
+        folder1 = os.path.join(self.root, "lib_asmr")
+        folder2 = os.path.join(self.root, "lib_private")
+        os.makedirs(os.path.join(folder1, "mp4", "小雪"), exist_ok=True)
+        os.makedirs(folder2, exist_ok=True)
+
+        organizer.assign_organize_config(
+            self.config,
+            {
+                "media_rules": [
+                    {
+                        "id": "flat_vid",
+                        "name": "平铺视频",
+                        "kind": "video",
+                        "layout": "flat",
+                        "sub_dir": "",
+                    },
+                    {
+                        "id": "fixed_asmr",
+                        "name": "固定作者",
+                        "kind": "video",
+                        "layout": "by_author",
+                        "sub_dir": "mp4",
+                        "fixed_author": "合集作者",
+                    },
+                ],
+                "channel_profiles": [
+                    # Put wildcard FIRST to verify exact match still takes priority
+                    {
+                        "id": "wild_private",
+                        "name": "私密通配",
+                        "channels": ["*私密*"],
+                        "target_root": folder2,
+                        "video_rule": "flat_vid",
+                    },
+                    {
+                        "id": "exact_special",
+                        "name": "精准覆盖",
+                        "channels": ["我的私密ASMR"],
+                        "target_root": folder1,
+                        "video_rule": "fixed_asmr",
+                    },
+                    {
+                        "id": "isolated_target",
+                        "name": "独立库",
+                        "channels": ["独立频道"],
+                        "target_root": folder2,
+                    },
+                ],
+            },
+        )
+
+        # File in 独立频道 mentions 小雪 (who only exists in folder1, NOT folder2)
+        self._touch(os.path.join(self.downloads, "独立频道", "随便什么小雪今天逛街.mp4"), b"v1")
+        # File in 私密精选 hits wildcard *私密* -> flat under folder2 root
+        self._touch(os.path.join(self.downloads, "私密精选", "clip99.mp4"), b"v2")
+        # File in 我的私密ASMR hits exact match (beats wildcard) -> fixed_author in folder1
+        self._touch(os.path.join(self.downloads, "我的私密ASMR", "track01.mp4"), b"v3")
+
+        plan = organizer.build_plan()
+        by_name = {e["filename"]: e for e in plan["entries"]}
+
+        # Isolation check: folder1's "小雪" did NOT leak into folder2's author index
+        iso = by_name["随便什么小雪今天逛街.mp4"]
+        self.assertEqual("", iso["author"])
+        self.assertEqual(os.path.join(folder2, "未整理", "随便什么小雪今天逛街.mp4"), iso["target"])
+
+        # Manual author override preserves entry's profile target_root (folder2)
+        upd = organizer.update_entry_author(iso["id"], "独立作者")
+        self.assertTrue(upd["ok"])
+        self.assertEqual(
+            os.path.join(folder2, "mp4", "独立作者", "随便什么小雪今天逛街.mp4"),
+            upd["entry"]["target"],
+        )
+
+        # Wildcard flat check
+        priv = by_name["clip99.mp4"]
+        self.assertEqual("wild_private", priv["profile_id"])
+        self.assertEqual(os.path.join(folder2, "clip99.mp4"), priv["target"])
+
+        # Exact match priority + fixed_author check
+        exact = by_name["track01.mp4"]
+        self.assertEqual("exact_special", exact["profile_id"])
+        self.assertEqual("合集作者", exact["author"])
+        self.assertEqual(os.path.join(folder1, "mp4", "合集作者", "track01.mp4"), exact["target"])
+
+        # Mount health checks ALL profile target roots
+        self.config.channel_profiles.append(
+            organizer.normalize_channel_profile(
+                {
+                    "id": "missing_prof",
+                    "name": "缺失目录",
+                    "channels": ["不存在频道"],
+                    "target_root": os.path.join(self.root, "does_not_exist"),
+                }
+            )
+        )
+        health = organizer.check_mount_health(self.config)
+        self.assertFalse(health["ok"])
+        self.assertIn("does_not_exist", health["error"])

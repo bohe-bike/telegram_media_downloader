@@ -685,3 +685,104 @@ class WebRoutesTestCase(unittest.TestCase):
                 archive.configure(orig_arc)
                 organizer.configure(orig_org)
                 organizer.reset()
+
+    def test_save_organize_profiles_endpoint_and_validation(self):
+        from module.app import Application
+
+        self.flask_app.config["LOGIN_DISABLED"] = True
+        orig_app = web._bound_app
+        orig_org = organizer.get_config()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "config.yaml")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write("api_id: 1\napi_hash: x\norganize:\n  enable: true\n")
+
+            folder1 = os.path.join(tmp, "folder1")
+            dl_root = os.path.join(tmp, "downloads")
+            os.makedirs(folder1, exist_ok=True)
+            os.makedirs(os.path.join(dl_root, "频道1"), exist_ok=True)
+            vid = os.path.join(dl_root, "频道1", "clip.mp4")
+            with open(vid, "wb") as fh:
+                fh.write(b"video-data")
+
+            app = Application(cfg_path, os.path.join(tmp, "data.yaml"))
+            app.config = {"api_id": 1, "api_hash": "x", "organize": {"enable": True}}
+            web.bind_app(app)
+
+            org_cfg = organizer.OrganizeConfig()
+            org_cfg.enable = True
+            org_cfg.sync_root = os.path.join(tmp, "default_sync")
+            os.makedirs(org_cfg.sync_root, exist_ok=True)
+            org_cfg.download_root = dl_root
+            org_cfg.plan_file = os.path.join(tmp, "plan.json")
+            organizer.configure(org_cfg)
+            organizer.reset()
+
+            try:
+                with self.flask_app.test_client() as client:
+                    # Invalid reference: video_rule pointing to an audio rule -> 400
+                    bad_resp = client.post(
+                        "/save_organize_profiles",
+                        json={
+                            "media_rules": [
+                                {"id": "aud_1", "name": "音频1", "kind": "audio", "layout": "by_author"}
+                            ],
+                            "channel_profiles": [
+                                {
+                                    "id": "p1",
+                                    "name": "方案1",
+                                    "channels": ["频道1"],
+                                    "target_root": folder1,
+                                    "video_rule": "aud_1",
+                                }
+                            ],
+                        },
+                    )
+                    self.assertEqual(400, bad_resp.status_code)
+                    self.assertFalse(bad_resp.get_json()["ok"])
+
+                    # Valid save persists to config.yaml and immediately rebuilds plan
+                    ok_resp = client.post(
+                        "/save_organize_profiles",
+                        json={
+                            "media_rules": [
+                                {
+                                    "id": "vid_ch",
+                                    "name": "私密按频道",
+                                    "kind": "video",
+                                    "layout": "by_channel",
+                                    "sub_dir": "private",
+                                }
+                            ],
+                            "channel_profiles": [
+                                {
+                                    "id": "p1",
+                                    "name": "私密方案",
+                                    "channels": ["频道1"],
+                                    "target_root": folder1,
+                                    "video_rule": "vid_ch",
+                                }
+                            ],
+                        },
+                    )
+                    self.assertEqual(200, ok_resp.status_code)
+                    data = ok_resp.get_json()
+                    self.assertTrue(data["ok"])
+                    self.assertTrue(data["persisted"])
+                    self.assertEqual(1, len(data["rules"]["media_rules"]))
+                    self.assertEqual(1, len(data["rules"]["channel_profiles"]))
+                    self.assertIn("频道1", data["rules"]["available_channels"])
+                    self.assertEqual(
+                        os.path.join(folder1, "private", "频道1", "clip.mp4"),
+                        data["plan"]["entries"][0]["target"],
+                    )
+
+                    # Settings endpoint exposes saved rules & profiles
+                    st = client.get("/get_settings").get_json()
+                    self.assertEqual("vid_ch", st["organize"]["media_rules"][0]["id"])
+                    self.assertEqual("p1", st["organize"]["channel_profiles"][0]["id"])
+            finally:
+                web.bind_app(orig_app)
+                organizer.configure(orig_org)
+                organizer.reset()

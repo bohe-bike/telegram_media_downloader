@@ -11,6 +11,7 @@ Nothing is moved until the plan is executed. Execution always keeps a backup,
 never overwrites an existing target and verifies the result before reporting
 success.
 """
+import fnmatch
 import hashlib
 import json
 import logging
@@ -21,7 +22,7 @@ import subprocess
 import threading
 import time
 import unicodedata
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from module import history_store, media_server, notifier
 
@@ -272,8 +273,110 @@ _CAPTION_AUTHOR_RE = re.compile(
 _CAPTION_HASHTAG_RE = re.compile(r"#([^\s#\[\]【】()（）/]{2,40})")
 VALID_CONFLICT_POLICIES = {"skip", "rename", "dedupe"}
 VALID_VERIFY_MODES = {"sha256", "size"}
+VALID_RULE_LAYOUTS = {"by_author", "by_channel", "flat", "skip"}
+VALID_RULE_RESOLVERS = (
+    "pattern",
+    "tag",
+    "sidecar",
+    "filename",
+    "caption",
+    "channel_default",
+    "cluster",
+)
 MAX_CAPTION_LENGTH = 500
 MAX_STORED_META_ENTRIES = 5000
+
+
+def normalize_media_rule(raw: dict) -> Optional[dict]:
+    """Validate and normalize one reusable audio/video organizing rule."""
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind not in ("audio", "video"):
+        return None
+    name = str(raw.get("name") or "").strip()
+    raw_id = str(raw.get("id") or "").strip()
+    if not raw_id:
+        slug_base = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_").lower()
+        if not slug_base:
+            slug_base = hashlib.sha1(f"{kind}:{name}".encode("utf-8")).hexdigest()[:8]
+        raw_id = f"{kind}_{slug_base}"
+    if not name:
+        name = raw_id
+    layout = str(raw.get("layout") or "by_author").strip().lower()
+    if layout not in VALID_RULE_LAYOUTS:
+        layout = "by_author"
+
+    # sub_dir: None -> inherit global audio_dir/video_dir; "" -> root of target_root
+    sub_dir_raw = raw.get("sub_dir")
+    sub_dir: Optional[str] = None
+    if sub_dir_raw is not None:
+        sub_dir = str(sub_dir_raw).strip().strip("/\\")
+
+    resolvers: List[str] = []
+    if isinstance(raw.get("resolvers"), list):
+        for r in raw["resolvers"]:
+            r_clean = str(r or "").strip().lower()
+            if r_clean in VALID_RULE_RESOLVERS and r_clean not in resolvers:
+                resolvers.append(r_clean)
+
+    write_audio_tags: Optional[bool] = None
+    if kind == "audio" and "write_audio_tags" in raw and raw["write_audio_tags"] is not None:
+        write_audio_tags = bool(raw["write_audio_tags"])
+
+    fixed_author = str(raw.get("fixed_author") or "").strip()
+    source_markers: List[str] = []
+    if isinstance(raw.get("source_markers"), list):
+        source_markers = [str(m).strip() for m in raw["source_markers"] if str(m).strip()]
+
+    return {
+        "id": raw_id,
+        "name": name,
+        "kind": kind,
+        "layout": layout,
+        "sub_dir": sub_dir,
+        "resolvers": resolvers,
+        "write_audio_tags": write_audio_tags,
+        "fixed_author": fixed_author,
+        "source_markers": source_markers,
+    }
+
+
+def normalize_channel_profile(raw: dict) -> Optional[dict]:
+    """Validate and normalize one channel -> target_root + audio/video rule routing profile."""
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name") or "").strip()
+    raw_id = str(raw.get("id") or "").strip()
+    if not raw_id:
+        slug_base = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_").lower()
+        if not slug_base:
+            slug_base = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+        raw_id = f"profile_{slug_base}"
+    if not name:
+        name = raw_id
+
+    channels: List[str] = []
+    raw_channels = raw.get("channels")
+    if isinstance(raw_channels, str):
+        raw_channels = [line.strip() for line in re.split(r"[\r\n,，]+", raw_channels) if line.strip()]
+    if isinstance(raw_channels, list):
+        seen_cf = set()
+        for ch in raw_channels:
+            c = str(ch or "").strip()
+            if c and c.casefold() not in seen_cf:
+                seen_cf.add(c.casefold())
+                channels.append(c)
+
+    return {
+        "id": raw_id,
+        "name": name,
+        "channels": channels,
+        "target_root": str(raw.get("target_root") or "").strip(),
+        "pending_dir": str(raw.get("pending_dir") or "").strip(),
+        "audio_rule": str(raw.get("audio_rule") or "").strip(),
+        "video_rule": str(raw.get("video_rule") or "").strip(),
+    }
 
 
 class OrganizeConfig:
@@ -296,6 +399,8 @@ class OrganizeConfig:
         self.author_aliases: Dict[str, str] = {}
         self.channel_authors: Dict[str, str] = {}
         self.pattern_rules: Dict[str, str] = {}
+        self.media_rules: List[dict] = []
+        self.channel_profiles: List[dict] = []
         self.write_audio_tags = True
         self.fallback_move_on_tag_error = False
         self.conflict_policy = "skip"
@@ -364,6 +469,24 @@ def assign_organize_config(config: OrganizeConfig, raw: dict) -> OrganizeConfig:
             for pattern, canonical in raw["pattern_rules"].items()
             if pattern and canonical
         }
+    if isinstance(raw.get("media_rules"), list):
+        parsed_rules: List[dict] = []
+        seen_rule_ids = set()
+        for item in raw["media_rules"]:
+            norm = normalize_media_rule(item)
+            if norm and norm["id"] not in seen_rule_ids:
+                seen_rule_ids.add(norm["id"])
+                parsed_rules.append(norm)
+        config.media_rules = parsed_rules
+    if isinstance(raw.get("channel_profiles"), list):
+        parsed_profiles: List[dict] = []
+        seen_profile_ids = set()
+        for item in raw["channel_profiles"]:
+            norm = normalize_channel_profile(item)
+            if norm and norm["id"] not in seen_profile_ids:
+                seen_profile_ids.add(norm["id"])
+                parsed_profiles.append(norm)
+        config.channel_profiles = parsed_profiles
     config.write_audio_tags = bool(raw.get("write_audio_tags", config.write_audio_tags))
     config.fallback_move_on_tag_error = bool(
         raw.get("fallback_move_on_tag_error", config.fallback_move_on_tag_error)
@@ -419,6 +542,273 @@ def assign_organize_config(config: OrganizeConfig, raw: dict) -> OrganizeConfig:
         except (TypeError, ValueError):
             pass
     return config
+
+
+def _all_target_roots(config: OrganizeConfig) -> List[str]:
+    """Return unique non-empty target root paths across global sync_root and channel profiles."""
+    roots: List[str] = []
+    seen = set()
+    candidates = [config.sync_root] + [
+        str(p.get("target_root") or "").strip()
+        for p in (config.channel_profiles or [])
+        if isinstance(p, dict)
+    ]
+    for candidate in candidates:
+        clean = str(candidate or "").strip()
+        if not clean:
+            continue
+        key = os.path.normcase(os.path.abspath(clean))
+        if key not in seen:
+            seen.add(key)
+            roots.append(clean)
+    return roots
+
+
+def _has_any_target_root(config: OrganizeConfig) -> bool:
+    """Return True if global sync_root or any channel profile specifies a target_root."""
+    return bool(_all_target_roots(config))
+
+
+def _find_media_rule(
+    config: OrganizeConfig, rule_id: str, kind: str
+) -> Optional[dict]:
+    """Find a configured audio/video rule by ID and media kind."""
+    clean_id = str(rule_id or "").strip()
+    if not clean_id:
+        return None
+    for rule in config.media_rules or []:
+        if (
+            isinstance(rule, dict)
+            and rule.get("id") == clean_id
+            and rule.get("kind") == kind
+        ):
+            return rule
+    return None
+
+
+def _target_root_sub_dirs(config: OrganizeConfig, target_root: str) -> List[str]:
+    """Collect sub_dirs used for author libraries under a specific ``target_root``."""
+    sub_dirs: List[str] = []
+    seen = set()
+
+    def _add(val: Optional[str]) -> None:
+        if val is None:
+            return
+        clean = str(val).strip().strip("/\\")
+        if clean not in seen:
+            seen.add(clean)
+            sub_dirs.append(clean)
+
+    target_key = os.path.normcase(os.path.abspath(target_root)) if target_root else ""
+    sync_key = (
+        os.path.normcase(os.path.abspath(config.sync_root)) if config.sync_root else ""
+    )
+
+    if target_key and target_key == sync_key:
+        _add(config.audio_dir)
+        _add(config.video_dir)
+
+    for profile in config.channel_profiles or []:
+        if not isinstance(profile, dict):
+            continue
+        p_root = str(profile.get("target_root") or "").strip() or config.sync_root
+        if not p_root:
+            continue
+        if os.path.normcase(os.path.abspath(p_root)) != target_key:
+            continue
+        for kind, rule_key, default_dir in (
+            ("audio", "audio_rule", config.audio_dir),
+            ("video", "video_rule", config.video_dir),
+        ):
+            rule = _find_media_rule(config, profile.get(rule_key, ""), kind)
+            if rule is None:
+                _add(default_dir)
+            elif rule.get("layout", "by_author") == "by_author":
+                _add(rule["sub_dir"] if rule.get("sub_dir") is not None else default_dir)
+
+    if not sub_dirs:
+        _add(config.audio_dir)
+        _add(config.video_dir)
+    return sub_dirs
+
+
+def _is_wildcard_pattern(pattern: str) -> bool:
+    return any(ch in pattern for ch in ("*", "?", "["))
+
+
+def _match_channel_pattern(pattern: str, candidate: str) -> bool:
+    pat = _normalize(pattern).casefold()
+    cand = _normalize(candidate).casefold()
+    if not pat:
+        return False
+    if _is_wildcard_pattern(pat):
+        if pat == "*":
+            return True
+        return bool(cand) and fnmatch.fnmatchcase(cand, pat)
+    return bool(cand) and cand == pat
+
+
+def _match_channel_profile(
+    config: OrganizeConfig, channel_folder: str, chat_title: str = ""
+) -> Optional[dict]:
+    """Match a channel folder / chat title against configured channel profiles.
+
+    Exact channel matches always take priority over wildcard patterns (e.g. ``*``),
+    preserving declaration order within each tier.
+    """
+    profiles = config.channel_profiles or []
+    if not profiles:
+        return None
+    candidates = [c for c in (channel_folder, chat_title) if _normalize(c)]
+
+    # Pass 1: exact matches
+    for profile in profiles:
+        if not isinstance(profile, dict):
+            continue
+        for pat in profile.get("channels") or []:
+            if not pat or _is_wildcard_pattern(pat):
+                continue
+            if any(_match_channel_pattern(pat, cand) for cand in candidates):
+                return profile
+
+    # Pass 2: wildcard matches
+    for profile in profiles:
+        if not isinstance(profile, dict):
+            continue
+        for pat in profile.get("channels") or []:
+            if not pat or not _is_wildcard_pattern(pat):
+                continue
+            if pat.strip() == "*" or any(
+                _match_channel_pattern(pat, cand) for cand in candidates
+            ):
+                return profile
+
+    return None
+
+
+def _effective_rule_context(
+    config: OrganizeConfig,
+    channel_folder: str,
+    chat_title: str,
+    kind: str,
+) -> dict:
+    """Resolve effective target_root, layout, sub_dir, resolvers, and tag policy for an item."""
+    profile = _match_channel_profile(config, channel_folder, chat_title)
+    target_root = (
+        str(profile.get("target_root") or "").strip() if profile else ""
+    ) or config.sync_root
+    pending_dir = (
+        str(profile.get("pending_dir") or "").strip() if profile else ""
+    ) or config.pending_dir
+    rule_id = (
+        str(profile.get("audio_rule" if kind == "audio" else "video_rule") or "").strip()
+        if profile
+        else ""
+    )
+    rule = _find_media_rule(config, rule_id, kind) if rule_id else None
+
+    default_sub = config.audio_dir if kind == "audio" else config.video_dir
+    layout = str(rule.get("layout") or "by_author") if rule else "by_author"
+    if layout not in VALID_RULE_LAYOUTS:
+        layout = "by_author"
+    sub_dir = (
+        rule["sub_dir"]
+        if (rule is not None and rule.get("sub_dir") is not None)
+        else default_sub
+    )
+    resolvers = (
+        list(rule["resolvers"])
+        if (rule is not None and rule.get("resolvers"))
+        else list(VALID_RULE_RESOLVERS)
+    )
+    if kind == "audio":
+        write_audio_tags = (
+            bool(rule["write_audio_tags"])
+            if (rule is not None and rule.get("write_audio_tags") is not None)
+            else bool(config.write_audio_tags)
+        )
+    else:
+        write_audio_tags = False
+
+    fixed_author = str(rule.get("fixed_author") or "").strip() if rule else ""
+    markers = list(config.source_markers or [])
+    if rule and rule.get("source_markers"):
+        for marker in rule["source_markers"]:
+            if marker and marker not in markers:
+                markers.append(marker)
+
+    return {
+        "profile_id": str(profile.get("id") or "") if profile else "",
+        "profile_name": str(profile.get("name") or "") if profile else "",
+        "rule_id": str(rule.get("id") or "") if rule else "",
+        "rule_name": str(rule.get("name") or "") if rule else "",
+        "layout": layout,
+        "target_root": target_root,
+        "pending_dir": pending_dir,
+        "sub_dir": sub_dir,
+        "resolvers": resolvers,
+        "write_audio_tags": write_audio_tags,
+        "fixed_author": fixed_author,
+        "source_markers": markers,
+    }
+
+
+def list_available_channels(
+    config: Optional[OrganizeConfig] = None,
+    configured_channels: Optional[List[str]] = None,
+) -> List[str]:
+    """Collect discoverable channel folder names for UI profile binding."""
+    config = config or _config
+    found: Dict[str, str] = {}
+
+    def _add(name: str) -> None:
+        clean = str(name or "").strip()
+        if not clean or clean.startswith(".") or _is_wildcard_pattern(clean):
+            return
+        found.setdefault(clean.casefold(), clean)
+
+    for ch in configured_channels or []:
+        _add(ch)
+
+    if config.download_root and os.path.isdir(config.download_root):
+        try:
+            for name in sorted(os.listdir(config.download_root)):
+                if not name.startswith(".") and os.path.isdir(
+                    os.path.join(config.download_root, name)
+                ):
+                    _add(name)
+        except OSError:
+            pass
+
+    for extra in config.extra_scan_dirs or []:
+        if not extra or not os.path.isdir(extra):
+            continue
+        base = os.path.basename(os.path.abspath(extra))
+        if base:
+            _add(base)
+        try:
+            for name in sorted(os.listdir(extra)):
+                if not name.startswith(".") and os.path.isdir(os.path.join(extra, name)):
+                    _add(name)
+        except OSError:
+            pass
+
+    with _plan_lock:
+        for entry in _plan_entries:
+            _add(entry.get("channel_folder", ""))
+            _add(entry.get("chat_title", ""))
+
+    saved_rules = _load_rules(config)
+    for mapping in (config.channel_authors or {}, saved_rules.get("channel_authors", {})):
+        for ch in mapping.keys():
+            _add(ch)
+
+    for profile in config.channel_profiles or []:
+        if isinstance(profile, dict):
+            for ch in profile.get("channels") or []:
+                _add(ch)
+
+    return sorted(found.values(), key=lambda v: v.casefold())
 
 
 class _AuthorIndex:
@@ -887,12 +1277,27 @@ def _save_rules(config: OrganizeConfig, rules: Dict[str, Dict[str, str]]) -> Non
     os.replace(tmp_path, path)
 
 
-def _build_author_index(config: OrganizeConfig) -> _AuthorIndex:
+def _build_author_index(
+    config: OrganizeConfig,
+    *,
+    target_root: Optional[str] = None,
+    sub_dirs: Optional[List[str]] = None,
+) -> _AuthorIndex:
     index = _AuthorIndex()
-    roots = [
-        os.path.join(config.sync_root, config.audio_dir),
-        os.path.join(config.sync_root, config.video_dir),
-    ]
+    effective_root = target_root if target_root is not None else config.sync_root
+    effective_subs = (
+        list(sub_dirs)
+        if sub_dirs is not None
+        else ([config.audio_dir, config.video_dir])
+    )
+    roots = (
+        [
+            os.path.join(effective_root, sub) if sub else effective_root
+            for sub in effective_subs
+        ]
+        if effective_root
+        else []
+    )
 
     for root in roots:
         if not os.path.isdir(root):
@@ -951,16 +1356,18 @@ def _build_author_index(config: OrganizeConfig) -> _AuthorIndex:
             logger.warning("Invalid organize pattern_rule %r: %s", raw_pattern, exc)
 
     if config.auto_learn_aliases and not config.remote_mount_mode and MutagenFile is not None:
-        _learn_aliases_from_directories(config, index)
+        _learn_aliases_from_directories(
+            config, index, target_root=effective_root, sub_dirs=effective_subs
+        )
     return index
 
 
 def _known_authors(config: OrganizeConfig, entries: List[dict]) -> List[str]:
     """Collect sorted canonical author names from library dirs, rules, and plan."""
     known: Dict[str, str] = {}
-    if config.sync_root:
-        for sub_dir in (config.audio_dir, config.video_dir):
-            root = os.path.join(config.sync_root, sub_dir)
+    for target_root in _all_target_roots(config):
+        for sub_dir in _target_root_sub_dirs(config, target_root):
+            root = os.path.join(target_root, sub_dir) if sub_dir else target_root
             if not os.path.isdir(root):
                 continue
             for name in sorted(os.listdir(root)):
@@ -983,6 +1390,12 @@ def _known_authors(config: OrganizeConfig, entries: List[dict]) -> List[str]:
             if name:
                 known.setdefault(name.casefold(), name)
 
+    for rule in config.media_rules or []:
+        if isinstance(rule, dict):
+            fixed = _normalize(rule.get("fixed_author", ""))
+            if fixed:
+                known.setdefault(fixed.casefold(), fixed)
+
     for entry in entries:
         author = _normalize(entry.get("author", ""))
         if author:
@@ -992,12 +1405,24 @@ def _known_authors(config: OrganizeConfig, entries: List[dict]) -> List[str]:
 
 
 def _learn_aliases_from_directories(
-    config: OrganizeConfig, index: _AuthorIndex
+    config: OrganizeConfig,
+    index: _AuthorIndex,
+    *,
+    target_root: Optional[str] = None,
+    sub_dirs: Optional[List[str]] = None,
 ) -> None:
     """Learn alias -> canonical pairs from already classified author folders."""
+    effective_root = target_root if target_root is not None else config.sync_root
+    if not effective_root:
+        return
+    effective_subs = (
+        list(sub_dirs)
+        if sub_dirs is not None
+        else [config.audio_dir, config.video_dir]
+    )
     roots = [
-        os.path.join(config.sync_root, config.audio_dir),
-        os.path.join(config.sync_root, config.video_dir),
+        os.path.join(effective_root, sub) if sub else effective_root
+        for sub in effective_subs
     ]
     for root in roots:
         if not os.path.isdir(root):
@@ -1259,18 +1684,59 @@ def _resolve_caption_author(
     return "", 0.0, ""
 
 
-def _target_path(config: OrganizeConfig, kind: str, author: str, filename: str) -> str:
-    if not author:
-        return os.path.join(config.sync_root, config.pending_dir, filename)
+def _target_path(
+    config: OrganizeConfig,
+    kind: str,
+    author: str,
+    filename: str,
+    *,
+    target_root: Optional[str] = None,
+    sub_dir: Optional[str] = None,
+    pending_dir: Optional[str] = None,
+    layout: str = "by_author",
+    channel_folder: str = "",
+) -> str:
+    effective_root = (target_root if target_root is not None else config.sync_root) or ""
+    if not effective_root or layout == "skip":
+        return ""
 
-    sub_dir = config.audio_dir if kind == "audio" else config.video_dir
-    target = os.path.join(
-        config.sync_root, sub_dir, _safe_path_component(author), filename
+    effective_pending = (pending_dir or config.pending_dir or "未整理").strip()
+    effective_sub = (
+        sub_dir
+        if sub_dir is not None
+        else (config.audio_dir if kind == "audio" else config.video_dir)
     )
-    # Never let a crafted tag escape the configured sync root.
-    sync_root = os.path.abspath(config.sync_root)
-    if os.path.commonpath([sync_root, os.path.abspath(target)]) != sync_root:
-        return os.path.join(config.sync_root, config.pending_dir, filename)
+
+    parts: List[str] = [effective_root]
+    if layout == "flat":
+        if effective_sub:
+            parts.append(effective_sub)
+        parts.append(filename)
+        target = os.path.join(*parts)
+    elif layout == "by_channel":
+        if effective_sub:
+            parts.append(effective_sub)
+        safe_channel = _safe_path_component(channel_folder) if channel_folder else ""
+        if safe_channel:
+            parts.append(safe_channel)
+        parts.append(filename)
+        target = os.path.join(*parts)
+    else:
+        if not author:
+            return os.path.join(effective_root, effective_pending, filename)
+        if effective_sub:
+            parts.append(effective_sub)
+        parts.append(_safe_path_component(author))
+        parts.append(filename)
+        target = os.path.join(*parts)
+
+    # Never let a crafted tag or channel name escape the configured target root.
+    abs_root = os.path.abspath(effective_root)
+    try:
+        if os.path.commonpath([abs_root, os.path.abspath(target)]) != abs_root:
+            return os.path.join(effective_root, effective_pending, filename)
+    except ValueError:
+        return os.path.join(effective_root, effective_pending, filename)
     return target
 
 
@@ -1399,67 +1865,71 @@ def _effective_verify_mode(config: OrganizeConfig) -> str:
 
 
 def check_mount_health(config: Optional[OrganizeConfig] = None) -> dict:
-    """Verify that sync_root (especially a CD2/FUSE mount) is mounted and safe to write."""
+    """Verify that sync_root and all profile target roots are mounted and safe to write."""
     config = config or _config
-    if not config.enable or not config.sync_root:
+    roots = _all_target_roots(config)
+    if not config.enable or not roots:
         return {"ok": True, "checked": False, "error": "", "warnings": []}
 
     warnings: List[str] = []
-    sync_root = config.sync_root
+    backup_inside_warned = False
+    backup_base = os.path.abspath(_backup_base_dir(config)) if config.remote_mount_mode else ""
 
-    if not os.path.isdir(sync_root):
-        return {
-            "ok": False,
-            "checked": True,
-            "error": f"同步库目录不存在：{sync_root}，请检查路径或确认 CD2 挂载已就绪",
-            "warnings": warnings,
-        }
-
-    if config.mount_sentinel:
-        sentinel_path = os.path.join(sync_root, config.mount_sentinel)
-        if not os.path.exists(sentinel_path):
+    for target_root in roots:
+        if not os.path.isdir(target_root):
             return {
                 "ok": False,
                 "checked": True,
-                "error": (
-                    f"未检测到挂载哨兵「{config.mount_sentinel}」，疑似 CD2 掉挂载，"
-                    "已阻止写入以防止写穿本地磁盘"
-                ),
-                "warnings": warnings,
-            }
-    elif config.remote_mount_mode:
-        expected_dirs = [
-            os.path.join(sync_root, d)
-            for d in (config.audio_dir, config.video_dir, config.pending_dir)
-            if d
-        ]
-        has_sub = any(os.path.isdir(path) for path in expected_dirs)
-        try:
-            has_any = bool(os.listdir(sync_root))
-        except OSError:
-            has_any = False
-        if not has_sub and not has_any:
-            return {
-                "ok": False,
-                "checked": True,
-                "error": (
-                    "远程挂载目录为空且未找到 mp3/mp4 子目录，疑似 CD2 尚未挂载"
-                    "（若是全新空库，请先在网盘中新建 mp3 目录或配置挂载哨兵）"
-                ),
+                "error": f"同步库目录不存在：{target_root}，请检查路径或确认 CD2 挂载已就绪",
                 "warnings": warnings,
             }
 
-    if config.remote_mount_mode:
-        backup_base = os.path.abspath(_backup_base_dir(config))
-        abs_sync = os.path.abspath(sync_root)
-        try:
-            inside_sync = os.path.commonpath([abs_sync, backup_base]) == abs_sync
-        except ValueError:
-            inside_sync = False
-        if inside_sync:
-            warnings.append(
-                "当前为 CD2 / 远程挂载模式，但备份目录位于同步库内部，建议将 backup_dir 改为 NAS 本地绝对路径以避免双倍上传"
-            )
+        if config.mount_sentinel:
+            sentinel_path = os.path.join(target_root, config.mount_sentinel)
+            if not os.path.exists(sentinel_path):
+                return {
+                    "ok": False,
+                    "checked": True,
+                    "error": (
+                        f"未检测到挂载哨兵「{config.mount_sentinel}」（目录：{target_root}），"
+                        "疑似 CD2 掉挂载，已阻止写入以防止写穿本地磁盘"
+                    ),
+                    "warnings": warnings,
+                }
+        elif config.remote_mount_mode:
+            expected_sub = list(_target_root_sub_dirs(config, target_root))
+            if config.pending_dir:
+                expected_sub.append(config.pending_dir)
+            expected_dirs = [
+                os.path.join(target_root, d) for d in expected_sub if d
+            ]
+            has_sub = any(os.path.isdir(path) for path in expected_dirs)
+            try:
+                has_any = bool(os.listdir(target_root))
+            except OSError:
+                has_any = False
+            if not has_sub and not has_any:
+                return {
+                    "ok": False,
+                    "checked": True,
+                    "error": (
+                        f"远程挂载目录为空且未找到媒体子目录（{target_root}），疑似 CD2 尚未挂载"
+                        "（若是全新空库，请先在网盘中新建子目录或配置挂载哨兵）"
+                    ),
+                    "warnings": warnings,
+                }
+
+        if config.remote_mount_mode and not backup_inside_warned:
+            abs_target = os.path.abspath(target_root)
+            try:
+                inside_sync = os.path.commonpath([abs_target, backup_base]) == abs_target
+            except ValueError:
+                inside_sync = False
+            if inside_sync:
+                backup_inside_warned = True
+                warnings.append(
+                    "当前为 CD2 / 远程挂载模式，但备份目录位于同步库内部，建议将 backup_dir 改为 NAS 本地绝对路径以避免双倍上传"
+                )
 
     return {"ok": True, "checked": True, "error": "", "warnings": warnings}
 
@@ -1495,13 +1965,48 @@ def _apply_author(
     author: str,
     confidence: float,
     reason: str,
+    *,
+    manual_override: bool = False,
 ) -> None:
     """Apply an author decision and recompute target-dependent fields."""
+    layout = str(entry.get("rule_layout") or "by_author")
+    if manual_override and author and layout != "by_author":
+        layout = "by_author"
+        entry["rule_layout"] = "by_author"
+
+    if layout == "skip":
+        entry["author"] = ""
+        entry["confidence"] = round(confidence, 2)
+        entry["target"] = ""
+        entry["tag_changes"] = {}
+        entry["conflict"] = False
+        entry["duplicate"] = False
+        entry["action"] = "skip"
+        entry["reason"] = reason or "规则设置为跳过整理"
+        entry["id"] = _entry_id(entry["source"], "")
+        return
+
+    effective_root = entry.get("target_root") or config.sync_root
     entry["author"] = author
     entry["confidence"] = round(confidence, 2)
-    entry["target"] = _target_path(config, entry["kind"], author, entry["filename"])
+    entry["target"] = _target_path(
+        config,
+        entry["kind"],
+        author,
+        entry["filename"],
+        target_root=effective_root,
+        sub_dir=entry.get("rule_sub_dir"),
+        pending_dir=entry.get("rule_pending_dir"),
+        layout=layout,
+        channel_folder=entry.get("channel_folder", ""),
+    )
+
+    write_tags = entry.get("write_audio_tags")
+    if write_tags is None:
+        write_tags = config.write_audio_tags
     if (
         entry["kind"] == "audio"
+        and write_tags
         and author
         and _file_extension(entry["source"]) in TAG_WRITABLE_EXTENSIONS
     ):
@@ -1512,6 +2017,14 @@ def _apply_author(
         }
     else:
         entry["tag_changes"] = {}
+
+    if not entry["target"]:
+        entry["conflict"] = False
+        entry["duplicate"] = False
+        entry["action"] = "skip"
+        entry["reason"] = f"{reason}；未配置目标目录" if reason else "未配置目标目录"
+        entry["id"] = _entry_id(entry["source"], "")
+        return
 
     already_in_place = _same_file(entry["source"], entry["target"])
     entry["conflict"] = os.path.exists(entry["target"]) and not already_in_place
@@ -1585,6 +2098,8 @@ def _build_entry(
     index: _AuthorIndex,
     source: str,
     meta: dict,
+    *,
+    ctx: Optional[dict] = None,
 ) -> Optional[dict]:
     kind = _file_kind(source)
     if kind is None:
@@ -1592,63 +2107,15 @@ def _build_entry(
 
     filename = os.path.basename(source)
     channel_folder = _channel_folder(config, source, meta.get("chat_title", ""))
-    author, confidence, reason = "", 0.0, ""
-
-    # 1) Explicit user regex pattern rules always win first.
-    raw_stem = os.path.splitext(filename)[0]
-    for compiled, _, canonical in index.pattern_rules:
-        if compiled.search(filename) or compiled.search(raw_stem):
-            author, confidence, reason = _resolve_canonical(
-                canonical, index, 0.95, "命中命名模板规则"
-            )
-            break
-
-    # 2) Embedded audio tags (for audio)
-    if not author and kind == "audio":
-        tags = _read_audio_tags(source)
-        author, confidence, reason = _resolve_audio_author(
-            tags, index, config.source_markers
+    if ctx is None:
+        ctx = _effective_rule_context(
+            config, channel_folder, meta.get("chat_title", ""), kind
         )
+    markers = ctx["source_markers"]
+    resolvers = ctx["resolvers"]
+    layout = ctx["layout"]
 
-    # 3) Authoritative yt-dlp / MeTube .info.json sidecar metadata
-    if not author:
-        sidecar_info = _read_sidecar_info_json(source)
-        if sidecar_info:
-            sc_author, sc_conf, sc_reason = _resolve_sidecar_author(
-                sidecar_info, index, config.source_markers
-            )
-            if sc_author:
-                author, confidence, reason = sc_author, sc_conf, sc_reason
-
-    # 4) Filename resolution
-    if not author:
-        fn_author, fn_conf, fn_reason = _resolve_filename_author(
-            source, index, config.source_markers
-        )
-        if fn_author:
-            author, confidence, reason = fn_author, fn_conf, fn_reason
-        elif not reason:
-            reason = fn_reason
-
-    if not author and meta.get("caption"):
-        cap_author, cap_conf, cap_reason = _resolve_caption_author(
-            meta.get("caption", ""), index, config.source_markers
-        )
-        if cap_author:
-            author, confidence, reason = cap_author, cap_conf, cap_reason
-
-    if not author:
-        for channel_key in (channel_folder, meta.get("chat_title", "")):
-            normalized_key = _normalize(channel_key).casefold()
-            if normalized_key and normalized_key in index.channel_authors:
-                author = index.channel_authors[normalized_key]
-                confidence = 0.9
-                reason = "命中频道默认作者"
-                break
-
-    style_group, suggested_pattern = _classify_style_group(
-        filename, config.source_markers
-    )
+    style_group, suggested_pattern = _classify_style_group(filename, markers)
     entry = {
         "id": "",
         "source": source,
@@ -1659,7 +2126,7 @@ def _build_entry(
         "target": "",
         "action": "move",
         "status": "planned",
-        "reason": reason,
+        "reason": "",
         "conflict": False,
         "duplicate": False,
         "tag_changes": {},
@@ -1667,74 +2134,200 @@ def _build_entry(
         "channel_folder": channel_folder,
         "style_group": style_group,
         "suggested_pattern": suggested_pattern,
+        "profile_id": ctx["profile_id"],
+        "profile_name": ctx["profile_name"],
+        "rule_id": ctx["rule_id"],
+        "rule_name": ctx["rule_name"],
+        "rule_layout": layout,
+        "rule_sub_dir": ctx["sub_dir"],
+        "rule_pending_dir": ctx["pending_dir"],
+        "target_root": ctx["target_root"],
+        "write_audio_tags": ctx["write_audio_tags"],
         "backup": "",
         "message": "",
     }
+
+    if layout == "skip":
+        reason = (
+            f"命中规则「{ctx['rule_name']}」：跳过整理"
+            if ctx["rule_name"]
+            else "规则设置为跳过整理"
+        )
+        _apply_author(config, entry, "", 1.0, reason)
+        return entry
+
+    if layout == "flat":
+        reason = (
+            f"命中规则「{ctx['rule_name']}」：平铺归档"
+            if ctx["rule_name"]
+            else "平铺归档"
+        )
+        _apply_author(config, entry, "", 1.0, reason)
+        return entry
+
+    if layout == "by_channel":
+        reason = (
+            f"命中规则「{ctx['rule_name']}」：按频道归档"
+            if ctx["rule_name"]
+            else "按频道归档"
+        )
+        _apply_author(config, entry, "", 1.0, reason)
+        return entry
+
+    author, confidence, reason = "", 0.0, ""
+    if ctx["fixed_author"]:
+        author = ctx["fixed_author"]
+        confidence = 1.0
+        reason = f"命中规则固定作者「{author}」"
+    else:
+        # 1) Explicit user regex pattern rules always win first.
+        if "pattern" in resolvers:
+            raw_stem = os.path.splitext(filename)[0]
+            for compiled, _, canonical in index.pattern_rules:
+                if compiled.search(filename) or compiled.search(raw_stem):
+                    author, confidence, reason = _resolve_canonical(
+                        canonical, index, 0.95, "命中命名模板规则"
+                    )
+                    break
+
+        # 2) Embedded audio tags (for audio)
+        if not author and kind == "audio" and "tag" in resolvers:
+            tags = _read_audio_tags(source)
+            author, confidence, reason = _resolve_audio_author(tags, index, markers)
+
+        # 3) Authoritative yt-dlp / MeTube .info.json sidecar metadata
+        if not author and "sidecar" in resolvers:
+            sidecar_info = _read_sidecar_info_json(source)
+            if sidecar_info:
+                sc_author, sc_conf, sc_reason = _resolve_sidecar_author(
+                    sidecar_info, index, markers
+                )
+                if sc_author:
+                    author, confidence, reason = sc_author, sc_conf, sc_reason
+
+        # 4) Filename resolution
+        if not author and "filename" in resolvers:
+            fn_author, fn_conf, fn_reason = _resolve_filename_author(
+                source, index, markers
+            )
+            if fn_author:
+                author, confidence, reason = fn_author, fn_conf, fn_reason
+            elif not reason:
+                reason = fn_reason
+
+        # 5) Telegram caption resolution
+        if not author and "caption" in resolvers and meta.get("caption"):
+            cap_author, cap_conf, cap_reason = _resolve_caption_author(
+                meta.get("caption", ""), index, markers
+            )
+            if cap_author:
+                author, confidence, reason = cap_author, cap_conf, cap_reason
+
+        # 6) Channel default author
+        if not author and "channel_default" in resolvers:
+            for channel_key in (channel_folder, meta.get("chat_title", "")):
+                normalized_key = _normalize(channel_key).casefold()
+                if normalized_key and normalized_key in index.channel_authors:
+                    author = index.channel_authors[normalized_key]
+                    confidence = 0.9
+                    reason = "命中频道默认作者"
+                    break
+
     _apply_author(config, entry, author, confidence, reason)
     return entry
 
 
 def _build_group_entries(
     config: OrganizeConfig,
-    index: _AuthorIndex,
+    index: Any,
     items: List[Tuple[str, dict]],
 ) -> List[dict]:
     """Apply organizing rules inside a single channel folder."""
+
+    def _get_index(target_root: str) -> _AuthorIndex:
+        if callable(index):
+            return index(target_root)
+        return index
+
     entries: List[dict] = []
+    entry_ctxs: Dict[int, dict] = {}
     for source, meta in items:
-        entry = _build_entry(config, index, source, meta)
+        kind = _file_kind(source)
+        if kind is None:
+            continue
+        channel_folder = _channel_folder(config, source, meta.get("chat_title", ""))
+        ctx = _effective_rule_context(
+            config, channel_folder, meta.get("chat_title", ""), kind
+        )
+        entry = _build_entry(
+            config, _get_index(ctx["target_root"]), source, meta, ctx=ctx
+        )
         if entry is not None:
+            entry_ctxs[id(entry)] = ctx
             entries.append(entry)
 
     for kind in ("video", "audio"):
-        kind_entries = [entry for entry in entries if entry["kind"] == kind]
-        if not any(not entry["author"] for entry in kind_entries):
-            continue
-
-        # 1) Prefix clustering / voting: immune to single outlier files and supports
-        # multiple authors coexisting in the same channel folder.
-        clusters: Dict[str, Tuple[str, List[dict]]] = {}
-        cleaned_stems: List[Tuple[dict, str]] = []
-        for entry in kind_entries:
-            cleaned = _strip_leading_noise(
-                _strip_source_markers(
-                    os.path.splitext(entry["filename"])[0], config.source_markers
-                ),
-                config.source_markers,
-            )
-            cleaned_stems.append((entry, cleaned))
-            prefix = _extract_cluster_prefix(cleaned)
-            if not prefix:
+        # Group cluster-eligible by_author entries by target_root so each root
+        # resolves canonical names against its own isolated author index.
+        root_buckets: Dict[str, List[Tuple[dict, dict]]] = {}
+        for entry in entries:
+            if entry["kind"] != kind:
                 continue
-            key = prefix.casefold()
-            if key not in clusters:
-                clusters[key] = (prefix, [])
-            clusters[key][1].append(entry)
-
-        for representative, members in clusters.values():
-            if len(members) < 2:
+            ctx = entry_ctxs.get(id(entry))
+            if not ctx or ctx["layout"] != "by_author" or "cluster" not in ctx["resolvers"]:
                 continue
-            resolved_author, conf, reason = _resolve_canonical(
-                representative, index, 0.6, "同频道文件夹内前缀聚类"
-            )
-            for member in members:
-                if not member["author"]:
-                    _apply_author(config, member, resolved_author, conf, reason)
+            root_buckets.setdefault(ctx["target_root"], []).append((entry, ctx))
 
-        # 2) Fallback: multi-word shared prefix across still-unresolved entries.
-        still_unresolved = [
-            (entry, stem) for entry, stem in cleaned_stems if not entry["author"]
-        ]
-        if len(still_unresolved) >= 2:
-            shared_author = _shared_author_prefix(
-                [stem for _, stem in still_unresolved]
-            )
-            if shared_author:
-                resolved_author, conf, reason = _resolve_canonical(
-                    shared_author, index, 0.6, "同频道文件夹内文件名共享前缀"
+        for target_root, bucket in root_buckets.items():
+            if not any(not entry["author"] for entry, _ in bucket):
+                continue
+            bucket_index = _get_index(target_root)
+
+            # 1) Prefix clustering / voting: immune to single outlier files and supports
+            # multiple authors coexisting in the same channel folder.
+            clusters: Dict[str, Tuple[str, List[dict]]] = {}
+            cleaned_stems: List[Tuple[dict, str]] = []
+            for entry, ctx in bucket:
+                markers = ctx["source_markers"]
+                cleaned = _strip_leading_noise(
+                    _strip_source_markers(
+                        os.path.splitext(entry["filename"])[0], markers
+                    ),
+                    markers,
                 )
-                for entry, _ in still_unresolved:
-                    _apply_author(config, entry, resolved_author, conf, reason)
+                cleaned_stems.append((entry, cleaned))
+                prefix = _extract_cluster_prefix(cleaned)
+                if not prefix:
+                    continue
+                key = prefix.casefold()
+                if key not in clusters:
+                    clusters[key] = (prefix, [])
+                clusters[key][1].append(entry)
+
+            for representative, members in clusters.values():
+                if len(members) < 2:
+                    continue
+                resolved_author, conf, reason = _resolve_canonical(
+                    representative, bucket_index, 0.6, "同频道文件夹内前缀聚类"
+                )
+                for member in members:
+                    if not member["author"]:
+                        _apply_author(config, member, resolved_author, conf, reason)
+
+            # 2) Fallback: multi-word shared prefix across still-unresolved entries.
+            still_unresolved = [
+                (entry, stem) for entry, stem in cleaned_stems if not entry["author"]
+            ]
+            if len(still_unresolved) >= 2:
+                shared_author = _shared_author_prefix(
+                    [stem for _, stem in still_unresolved]
+                )
+                if shared_author:
+                    resolved_author, conf, reason = _resolve_canonical(
+                        shared_author, bucket_index, 0.6, "同频道文件夹内文件名共享前缀"
+                    )
+                    for entry, _ in still_unresolved:
+                        _apply_author(config, entry, resolved_author, conf, reason)
     return entries
 
 
@@ -1747,11 +2340,33 @@ def _iter_plan_sources(config: OrganizeConfig) -> List[Tuple[str, dict]]:
                 sources[path] = dict(meta)
 
     if config.scan_library_roots:
-        roots = [
-            os.path.join(config.sync_root, config.audio_dir),
-            os.path.join(config.sync_root, config.video_dir),
-            os.path.join(config.sync_root, config.pending_dir),
-        ]
+        roots: List[str] = []
+        seen_roots = set()
+
+        def _add_lib_root(base: str, sub: str) -> None:
+            if not base:
+                return
+            candidate = os.path.join(base, sub) if sub else base
+            key = os.path.normcase(os.path.abspath(candidate))
+            if key not in seen_roots:
+                seen_roots.add(key)
+                roots.append(candidate)
+
+        for target_root in _all_target_roots(config):
+            for sub in _target_root_sub_dirs(config, target_root):
+                if sub:
+                    _add_lib_root(target_root, sub)
+            if config.pending_dir:
+                _add_lib_root(target_root, config.pending_dir)
+
+        for profile in config.channel_profiles or []:
+            if not isinstance(profile, dict):
+                continue
+            p_root = str(profile.get("target_root") or "").strip() or config.sync_root
+            p_pending = str(profile.get("pending_dir") or "").strip()
+            if p_root and p_pending:
+                _add_lib_root(p_root, p_pending)
+
         for root in roots:
             if not os.path.isdir(root):
                 continue
@@ -1799,14 +2414,25 @@ def build_plan(config: Optional[OrganizeConfig] = None) -> dict:
     """Rebuild the organize plan from pending downloads and library roots."""
     global _plan_entries, _plan_generated_at, _plan_dirty
     config = config or _config
-    if not config.enable or not config.sync_root:
+    if not config.enable or not _has_any_target_root(config):
         with _plan_lock:
             _plan_entries = []
             _plan_generated_at = time.time()
             _plan_dirty = False
         return get_plan(config)
 
-    index = _build_author_index(config)
+    index_cache: Dict[str, _AuthorIndex] = {}
+
+    def _index_for_root(target_root: str) -> _AuthorIndex:
+        key = os.path.normcase(os.path.abspath(target_root)) if target_root else ""
+        if key not in index_cache:
+            index_cache[key] = _build_author_index(
+                config,
+                target_root=target_root,
+                sub_dirs=_target_root_sub_dirs(config, target_root),
+            )
+        return index_cache[key]
+
     groups: Dict[str, List[Tuple[str, dict]]] = {}
     for source, meta in _iter_plan_sources(config):
         folder = _channel_folder(config, source, meta.get("chat_title", ""))
@@ -1815,7 +2441,7 @@ def build_plan(config: Optional[OrganizeConfig] = None) -> dict:
     entries: List[dict] = []
     seen = set()
     for folder in sorted(groups):
-        for entry in _build_group_entries(config, index, groups[folder]):
+        for entry in _build_group_entries(config, _index_for_root, groups[folder]):
             if entry["source"] in seen:
                 continue
             seen.add(entry["source"])
@@ -1839,7 +2465,7 @@ def build_plan(config: Optional[OrganizeConfig] = None) -> dict:
 def get_plan(config: Optional[OrganizeConfig] = None, rebuild: bool = True) -> dict:
     """Return the current plan, rebuilding it when pending files changed."""
     config = config or _config
-    if rebuild and _plan_dirty and config.enable and config.sync_root:
+    if rebuild and _plan_dirty and config.enable and _has_any_target_root(config):
         return build_plan(config)
 
     with _plan_lock:
@@ -1859,13 +2485,19 @@ def get_plan(config: Optional[OrganizeConfig] = None, rebuild: bool = True) -> d
         "pending": sum(
             1
             for entry in entries
-            if not entry["author"] and entry["status"] == "planned"
+            if (entry.get("rule_layout") or "by_author") == "by_author"
+            and not entry["author"]
+            and entry["status"] == "planned"
         ),
         "done": sum(1 for entry in entries if entry["status"] == "done"),
         "failed": sum(1 for entry in entries if entry["status"] == "failed"),
     }
     warning_parts: List[str] = []
-    if config.write_audio_tags and MutagenFile is None:
+    any_tag_write = config.write_audio_tags or any(
+        isinstance(r, dict) and r.get("kind") == "audio" and r.get("write_audio_tags") is True
+        for r in (config.media_rules or [])
+    )
+    if any_tag_write and MutagenFile is None:
         warning_parts.append("mutagen 未安装，音频标签不会写入；请执行 pip install mutagen")
     mount_health = check_mount_health(config)
     if not mount_health["ok"] and mount_health["error"]:
@@ -1874,8 +2506,9 @@ def get_plan(config: Optional[OrganizeConfig] = None, rebuild: bool = True) -> d
     warning = "；".join(warning_parts)
 
     return {
-        "enabled": bool(config.enable and config.sync_root),
+        "enabled": bool(config.enable and _has_any_target_root(config)),
         "sync_root": config.sync_root,
+        "target_roots": _all_target_roots(config),
         "generated_at": generated_at,
         "warning": warning,
         "mount_health": mount_health,
@@ -1888,6 +2521,9 @@ def get_plan(config: Optional[OrganizeConfig] = None, rebuild: bool = True) -> d
             "ffmpeg_available": bool(shutil.which("ffmpeg")),
         },
         "known_authors": _known_authors(config, entries),
+        "media_rules": list(config.media_rules or []),
+        "channel_profiles": list(config.channel_profiles or []),
+        "available_channels": list_available_channels(config),
         "entries": entries,
     }
 
@@ -1923,7 +2559,11 @@ def _sha256(path: str) -> str:
 def _backup_base_dir(config: OrganizeConfig) -> str:
     if os.path.isabs(config.backup_dir):
         return config.backup_dir
-    return os.path.join(config.sync_root, config.backup_dir)
+    base_root = config.sync_root
+    if not base_root:
+        roots = _all_target_roots(config)
+        base_root = roots[0] if roots else os.path.abspath(".")
+    return os.path.join(base_root, config.backup_dir)
 
 
 def _backup_root(config: OrganizeConfig) -> str:
@@ -2045,6 +2685,11 @@ def _execute_entry(
         entry["message"] = "源文件不存在"
         return entry
 
+    if not target or entry.get("rule_layout") == "skip":
+        entry["status"] = "skipped"
+        entry["message"] = entry.get("reason") or "规则设置为跳过整理"
+        return entry
+
     if os.path.exists(target):
         if _same_file(source, target):
             entry["status"] = "skipped"
@@ -2146,9 +2791,12 @@ def _execute_entry(
                 )
                 return entry
     note = ""
+    entry_write_tags = entry.get("write_audio_tags")
+    if entry_write_tags is None:
+        entry_write_tags = config.write_audio_tags
     if (
         entry["kind"] == "audio"
-        and config.write_audio_tags
+        and entry_write_tags
         and entry["author"]
         and _file_extension(source) in TAG_WRITABLE_EXTENSIONS
     ):
@@ -2237,10 +2885,10 @@ def execute_plan(
 ) -> dict:
     """Execute planned entries synchronously and return per-entry results."""
     config = config or _config
-    if not config.enable or not config.sync_root:
+    if not config.enable or not _has_any_target_root(config):
         return {
             "ok": False,
-            "message": "整理功能未启用或未配置 sync_root",
+            "message": "整理功能未启用或未配置目标同步库",
             "results": [],
             "plan": get_plan(config, rebuild=False),
         }
@@ -2328,11 +2976,11 @@ def start_execute_plan(
 ) -> dict:
     """Start executing planned entries in a background thread with live progress."""
     config = config or _config
-    if not config.enable or not config.sync_root:
+    if not config.enable or not _has_any_target_root(config):
         return {
             "ok": False,
             "started": False,
-            "message": "整理功能未启用或未配置 sync_root",
+            "message": "整理功能未启用或未配置目标同步库",
             "job": get_execute_status(),
             "plan": get_plan(config, rebuild=False),
         }
@@ -2485,10 +3133,10 @@ def update_entry_author(
 ) -> dict:
     """Manually override an entry's author and optionally persist alias/channel rules."""
     config = config or _config
-    if not config.enable or not config.sync_root:
+    if not config.enable or not _has_any_target_root(config):
         return {
             "ok": False,
-            "message": "整理功能未启用或未配置 sync_root",
+            "message": "整理功能未启用或未配置目标同步库",
             "entry": None,
             "plan": get_plan(config, rebuild=False),
         }
@@ -2516,7 +3164,14 @@ def update_entry_author(
             }
 
         if new_author:
-            _apply_author(config, target_entry, new_author, 1.0, "手动指定作者")
+            _apply_author(
+                config,
+                target_entry,
+                new_author,
+                1.0,
+                "手动指定作者",
+                manual_override=True,
+            )
         else:
             _apply_author(config, target_entry, "", 0.0, "已重置为未整理")
 
@@ -2542,7 +3197,11 @@ def update_entry_author(
                 mini_index.aliases[alias_clean.casefold()] = new_author
 
             for other in _plan_entries:
-                if other is target_entry or other["status"] != "planned":
+                if (
+                    other is target_entry
+                    or other["status"] != "planned"
+                    or (other.get("rule_layout") or "by_author") != "by_author"
+                ):
                     continue
                 if (
                     alias_clean
@@ -2598,10 +3257,10 @@ def bulk_update_entries_author(
 ) -> dict:
     """Batch-assign an author to multiple planned entries and optionally save a pattern rule."""
     config = config or _config
-    if not config.enable or not config.sync_root:
+    if not config.enable or not _has_any_target_root(config):
         return {
             "ok": False,
-            "message": "整理功能未启用或未配置 sync_root",
+            "message": "整理功能未启用或未配置目标同步库",
             "updated": 0,
             "propagated": 0,
             "plan": get_plan(config, rebuild=False),
@@ -2641,7 +3300,14 @@ def bulk_update_entries_author(
         for item in _plan_entries:
             if item["id"] in id_set and item["status"] == "planned":
                 if new_author:
-                    _apply_author(config, item, new_author, 1.0, "批量手动指定作者")
+                    _apply_author(
+                        config,
+                        item,
+                        new_author,
+                        1.0,
+                        "批量手动指定作者",
+                        manual_override=True,
+                    )
                 else:
                     _apply_author(config, item, "", 0.0, "已重置为未整理")
                 updated += 1
@@ -2674,7 +3340,11 @@ def bulk_update_entries_author(
 
         if compiled_pat is not None and new_author:
             for other in _plan_entries:
-                if other["status"] != "planned" or other["author"]:
+                if (
+                    other["status"] != "planned"
+                    or other["author"]
+                    or (other.get("rule_layout") or "by_author") != "by_author"
+                ):
                     continue
                 fname = other.get("filename", "")
                 stem = os.path.splitext(fname)[0]
@@ -2939,6 +3609,9 @@ def get_rules(config: Optional[OrganizeConfig] = None) -> dict:
         "config_channel_authors": dict(config.channel_authors or {}),
         "config_pattern_rules": dict(config.pattern_rules or {}),
         "source_markers": list(config.source_markers or []),
+        "media_rules": list(config.media_rules or []),
+        "channel_profiles": list(config.channel_profiles or []),
+        "available_channels": list_available_channels(config),
     }
 
 
@@ -3039,7 +3712,7 @@ def _format_size(num_bytes: int) -> str:
 def list_backups(config: Optional[OrganizeConfig] = None) -> dict:
     """List backup batches under backup_dir with disk usage and manifest items."""
     config = config or _config
-    if not config.sync_root and not os.path.isabs(config.backup_dir):
+    if not _has_any_target_root(config) and not os.path.isabs(config.backup_dir):
         return {"batches": [], "total_bytes": 0, "total_size": "0 B"}
 
     base = _backup_base_dir(config)
@@ -3266,9 +3939,9 @@ def cleanup_backups(
 def _trusted_canonical_authors(config: OrganizeConfig) -> set:
     """Return lowercased canonical authors that already exist in library dirs or explicit rules."""
     trusted = set()
-    if config.sync_root:
-        for sub_dir in (config.audio_dir, config.video_dir):
-            root = os.path.join(config.sync_root, sub_dir)
+    for target_root in _all_target_roots(config):
+        for sub_dir in _target_root_sub_dirs(config, target_root):
+            root = os.path.join(target_root, sub_dir) if sub_dir else target_root
             if not os.path.isdir(root):
                 continue
             for name in os.listdir(root):
@@ -3292,6 +3965,12 @@ def _trusted_canonical_authors(config: OrganizeConfig) -> set:
             norm = _normalize(canonical).casefold()
             if norm:
                 trusted.add(norm)
+
+    for rule in config.media_rules or []:
+        if isinstance(rule, dict):
+            norm = _normalize(rule.get("fixed_author", "")).casefold()
+            if norm:
+                trusted.add(norm)
     return trusted
 
 
@@ -3304,6 +3983,7 @@ def select_auto_organize_entry_ids(
     By default (``auto_organize_existing_only=True``), entries whose author does
     not match an existing library directory or explicit saved rule are held back
     for manual review to avoid creating spurious folders for untagged media.
+    Deterministic channel/flat rules (``by_channel`` / ``flat``) are always eligible.
     """
     config = config or _config
     min_conf = float(getattr(config, "auto_organize_min_confidence", 0.95))
@@ -3318,10 +3998,14 @@ def select_auto_organize_entry_ids(
             continue
         if entry.get("conflict"):
             continue
+        if float(entry.get("confidence") or 0.0) < min_conf:
+            continue
+        layout = entry.get("rule_layout") or "by_author"
+        if layout in ("by_channel", "flat"):
+            selected.append(entry["id"])
+            continue
         author = _normalize(entry.get("author", ""))
         if not author:
-            continue
-        if float(entry.get("confidence") or 0.0) < min_conf:
             continue
         if existing_only and author.casefold() not in trusted:
             continue
@@ -3381,9 +4065,9 @@ def run_scheduled_maintenance(
         do_cleanup = force_cleanup or bool(config.auto_backup_cleanup_enable)
 
         if do_organize:
-            if not config.enable or not config.sync_root:
+            if not config.enable or not _has_any_target_root(config):
                 overall_ok = False
-                notes.append("整理功能未启用或未配置 sync_root")
+                notes.append("整理功能未启用或未配置目标同步库")
             else:
                 mount_health = check_mount_health(config)
                 if not mount_health["ok"]:
@@ -3394,7 +4078,7 @@ def run_scheduled_maintenance(
                         mount_health["error"],
                         event="mount_blocked",
                         level="error",
-                        cooldown_key=f"mount_blocked:{config.sync_root}",
+                        cooldown_key=f"mount_blocked:{config.sync_root or _all_target_roots(config)[0]}",
                     )
                 else:
                     plan = build_plan(config)
@@ -3441,7 +4125,7 @@ def run_scheduled_maintenance(
             _scheduler_state["last_organize_at"] = now
 
         if do_cleanup:
-            if config.sync_root or os.path.isabs(config.backup_dir):
+            if _has_any_target_root(config) or os.path.isabs(config.backup_dir):
                 clean_res = cleanup_backups(
                     older_than_days=config.auto_backup_retention_days,
                     config=config,
@@ -3504,13 +4188,13 @@ def start_scheduler(poll_seconds: float = 60.0) -> None:
 
                 org_due = (
                     bool(cfg.enable)
-                    and bool(cfg.sync_root)
+                    and _has_any_target_root(cfg)
                     and bool(cfg.auto_organize_enable)
                     and (now - last_org >= max(5, int(cfg.auto_organize_interval_minutes)) * 60)
                 )
                 cleanup_due = (
                     bool(cfg.auto_backup_cleanup_enable)
-                    and (bool(cfg.sync_root) or os.path.isabs(cfg.backup_dir))
+                    and (_has_any_target_root(cfg) or os.path.isabs(cfg.backup_dir))
                     and (now - last_clean >= 6 * 3600)
                 )
                 if org_due or cleanup_due:
