@@ -1,7 +1,9 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
 import type {
+  ChannelProfile,
   ConflictPolicy,
+  MediaRule,
   OrganizeBackupsResponse,
   OrganizeEntry,
   OrganizeExecuteJob,
@@ -11,6 +13,7 @@ import type {
 } from '../api/types'
 import { Icon } from '../components/Icon'
 import { OrganizeBadge } from '../components/Badges'
+import { OrganizeProfilesPanel } from '../components/OrganizeProfilesPanel'
 import { channelColor, fileKind, fileTag } from '../lib/format'
 
 interface Props {
@@ -18,7 +21,7 @@ interface Props {
   onCount: (n: number) => void
 }
 
-type SubView = 'plan' | 'rules' | 'backups'
+type SubView = 'plan' | 'profiles' | 'rules' | 'backups'
 
 function canSelectEntry(entry: OrganizeEntry, conflictPolicy: ConflictPolicy): boolean {
   if (entry.status !== 'planned') return false
@@ -41,6 +44,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   const [planLayout, setPlanLayout] = useState<'list' | 'grid'>('list')
   const [plan, setPlan] = useState<OrganizePlan | null>(null)
   const [folder, setFolder] = useState('all')
+  const [profileFilter, setProfileFilter] = useState('all')
   const [styleFilter, setStyleFilter] = useState('all')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
@@ -86,7 +90,13 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
       setSelected(
         new Set(
           data.entries
-            .filter((e) => e.action === 'move' && e.status === 'planned' && !e.conflict && Boolean(e.author))
+            .filter(
+              (e) =>
+                e.action === 'move' &&
+                e.status === 'planned' &&
+                !e.conflict &&
+                (Boolean(e.author) || e.rule_layout === 'flat' || e.rule_layout === 'by_channel'),
+            )
             .map((e) => e.id),
         ),
       )
@@ -124,7 +134,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
 
   useEffect(() => { loadPlan() }, [loadPlan])
   useEffect(() => {
-    if (view === 'rules') loadRules()
+    if (view === 'rules' || view === 'profiles') loadRules()
     else if (view === 'backups') loadBackups()
   }, [view, loadRules, loadBackups])
 
@@ -171,17 +181,33 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1])
   }, [plan])
 
+  const profileOptions = useMemo(() => {
+    if (!plan) return []
+    const map = new Map<string, string>()
+    for (const p of plan.channel_profiles ?? []) {
+      map.set(p.id, p.name)
+    }
+    for (const e of plan.entries) {
+      if (e.profile_id) map.set(e.profile_id, e.profile_name || e.profile_id)
+    }
+    return Array.from(map.entries())
+  }, [plan])
+
   const filtered = useMemo(() => {
     if (!plan) return []
     return plan.entries.filter((e) => {
       if (folder !== 'all' && (e.channel_folder || '下载根目录') !== folder) return false
-      if (styleFilter === 'unconfirmed') return !e.author && e.status === 'planned'
+      if (profileFilter === '__default__' && e.profile_id) return false
+      if (profileFilter !== 'all' && profileFilter !== '__default__' && e.profile_id !== profileFilter) return false
+      if (styleFilter === 'unconfirmed') {
+        return (e.rule_layout || 'by_author') === 'by_author' && !e.author && e.status === 'planned'
+      }
       if (styleFilter === 'video') return e.kind === 'video'
       if (styleFilter === 'audio') return e.kind === 'audio'
       if (styleFilter.startsWith('style:')) return e.style_group === styleFilter.slice(6)
       return true
     })
-  }, [plan, folder, styleFilter])
+  }, [plan, folder, profileFilter, styleFilter])
 
   const selectable = useMemo(
     () => filtered.filter((e) => canSelectEntry(e, conflictPolicy)),
@@ -357,8 +383,46 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     setBusy(true)
     try {
       if (view === 'plan') await loadPlan(true)
-      else if (view === 'rules') await loadRules()
+      else if (view === 'rules' || view === 'profiles') await loadRules()
       else await loadBackups()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleSaveProfiles(mediaRules: MediaRule[], channelProfiles: ChannelProfile[]): Promise<boolean> {
+    setBusy(true)
+    setToast('')
+    try {
+      const res = await api.saveOrganizeProfiles({
+        media_rules: mediaRules,
+        channel_profiles: channelProfiles,
+      })
+      setToast(res.message)
+      if (res.ok) {
+        setRules(res.rules)
+        setPlan(res.plan)
+        onCount(res.plan.summary.move + res.plan.summary.conflict + res.plan.summary.pending)
+        setSelected(
+          new Set(
+            res.plan.entries
+              .filter(
+                (e) =>
+                  e.action === 'move' &&
+                  e.status === 'planned' &&
+                  !e.conflict &&
+                  (Boolean(e.author) || e.rule_layout === 'flat' || e.rule_layout === 'by_channel'),
+              )
+              .map((e) => e.id),
+          ),
+        )
+        return true
+      }
+      return false
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('保存频道方案与规则失败')
+      return false
     } finally {
       setBusy(false)
     }
@@ -466,11 +530,14 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
         <button className={`subnav__btn ${view === 'plan' ? 'is-active' : ''}`} onClick={() => setView('plan')}>
           01 PLAN // 整理计划 [{plan?.entries.length ?? 0}]
         </button>
+        <button className={`subnav__btn ${view === 'profiles' ? 'is-active' : ''}`} onClick={() => setView('profiles')}>
+          02 PROFILES // 频道方案与规则 [{plan?.channel_profiles?.length ?? rules?.channel_profiles?.length ?? 0}]
+        </button>
         <button className={`subnav__btn ${view === 'rules' ? 'is-active' : ''}`} onClick={() => setView('rules')}>
-          02 RULES // 规则库
+          03 RULES // 别名与模板
         </button>
         <button className={`subnav__btn ${view === 'backups' ? 'is-active' : ''}`} onClick={() => setView('backups')}>
-          03 BACKUPS // 备份与回滚
+          04 BACKUPS // 备份与回滚
         </button>
       </div>
 
@@ -536,6 +603,20 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   <option value="all">全部频道文件夹 ({plan.entries.length})</option>
                   {folders.map((f) => <option key={f} value={f}>{f}</option>)}
                 </select>
+                {profileOptions.length > 0 && (
+                  <select
+                    className="field filter-select"
+                    value={profileFilter}
+                    onChange={(e) => setProfileFilter(e.target.value)}
+                    title="按命中的频道整理方案筛选"
+                  >
+                    <option value="all">全部方案</option>
+                    {profileOptions.map(([pid, pname]) => (
+                      <option key={pid} value={pid}>方案：{pname}</option>
+                    ))}
+                    <option value="__default__">默认规则（未命中方案）</option>
+                  </select>
+                )}
                 <select
                   className="field filter-select"
                   value={styleFilter}
@@ -605,7 +686,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   disabled={busy || selectable.length === 0 || plan?.mount_health?.ok === false}
                   onClick={() => execute(selectable.map((e) => e.id))}
                 >
-                  {busy ? 'EXECUTING…' : folder === 'all' && styleFilter === 'all' ? '执行全部' : '执行当前筛选'}
+                  {busy ? 'EXECUTING…' : folder === 'all' && profileFilter === 'all' && styleFilter === 'all' ? '执行全部' : '执行当前筛选'}
                 </button>
               </div>
 
@@ -717,6 +798,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                 duplicate={entry.duplicate}
                                 action={entry.action}
                                 author={entry.author}
+                                ruleLayout={entry.rule_layout}
                               />
                             </div>
 
@@ -738,6 +820,10 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                       {entry.confidence.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}
                                     </span>
                                   </>
+                                ) : entry.rule_layout && entry.rule_layout !== 'by_author' ? (
+                                  <span className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
+                                    {entry.rule_name || layoutChipLabel(entry.rule_layout)}
+                                  </span>
                                 ) : (
                                   <span className="faint mono" style={{ fontSize: 11 }}>UNCONFIRMED</span>
                                 )}
@@ -835,10 +921,26 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                             </span>
                           </td>
                           <td>
-                            <span className="chan">
-                              <i className="chan__dot" style={{ background: channelColor(entry.channel_folder) }} />
-                              <span className="chan__name">{entry.channel_folder || '下载根目录'}</span>
-                            </span>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <span className="chan">
+                                <i className="chan__dot" style={{ background: channelColor(entry.channel_folder) }} />
+                                <span className="chan__name">{entry.channel_folder || '下载根目录'}</span>
+                              </span>
+                              {entry.profile_name && (
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontSize: 10,
+                                    color: 'var(--accent)',
+                                    opacity: 0.85,
+                                    paddingLeft: 12,
+                                  }}
+                                  title={entry.rule_name ? `方案：${entry.profile_name} · 规则：${entry.rule_name}` : `方案：${entry.profile_name}`}
+                                >
+                                  {entry.profile_name}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td style={{ paddingTop: isEditing ? 8 : undefined, paddingBottom: isEditing ? 8 : undefined }}>
                             {isEditing ? (
@@ -909,6 +1011,18 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                       {entry.confidence.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}
                                     </span>
                                   </>
+                                ) : entry.rule_layout && entry.rule_layout !== 'by_author' ? (
+                                  <span
+                                    className="mono"
+                                    style={{
+                                      fontSize: 11,
+                                      padding: '1px 6px',
+                                      border: '1px solid var(--line)',
+                                      color: entry.rule_layout === 'skip' ? 'var(--text-faint)' : 'var(--accent)',
+                                    }}
+                                  >
+                                    {entry.rule_name || layoutChipLabel(entry.rule_layout)}
+                                  </span>
                                 ) : (
                                   <span className="faint mono" style={{ fontSize: 12 }}>UNCONFIRMED</span>
                                 )}
@@ -929,7 +1043,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                             )}
                           </td>
                           <td>
-                            <span className="path" title={entry.target}>{renderPath(entry)}</span>
+                            <span className="path" title={entry.target || entry.reason}>{renderPath(entry, (plan?.target_roots?.length ?? 0) > 1)}</span>
                           </td>
                           <td title={entry.message || entry.reason}>
                             <OrganizeBadge
@@ -938,6 +1052,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                               duplicate={entry.duplicate}
                               action={entry.action}
                               author={entry.author}
+                              ruleLayout={entry.rule_layout}
                             />
                           </td>
                         </tr>
@@ -950,6 +1065,18 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
             </>
           )}
         </>
+      )}
+
+      {/* ==================== VIEW 2: PROFILES & MEDIA RULES ==================== */}
+      {view === 'profiles' && (
+        <OrganizeProfilesPanel
+          initialRules={rules?.media_rules ?? plan?.media_rules ?? []}
+          initialProfiles={rules?.channel_profiles ?? plan?.channel_profiles ?? []}
+          availableChannels={rules?.available_channels ?? plan?.available_channels ?? []}
+          defaultSyncRoot={plan?.sync_root ?? ''}
+          busy={busy}
+          onSave={handleSaveProfiles}
+        />
       )}
 
       {/* ==================== VIEW 2: RULES ==================== */}
@@ -1353,20 +1480,46 @@ function confStyle(confidence: number): React.CSSProperties {
   return base
 }
 
-function renderPath(entry: OrganizeEntry) {
-  const target = (entry.target || '').replace(/\\/g, '/')
-  const markers = ['/mp3/', '/mp4/', '/未整理/']
-  let idx = -1
-  for (const m of markers) {
-    const i = target.indexOf(m)
-    if (i >= 0) { idx = i; break }
+function layoutChipLabel(layout: string): string {
+  if (layout === 'by_channel') return '按频道归档'
+  if (layout === 'flat') return '平铺归档'
+  if (layout === 'skip') return '规则跳过'
+  return '按作者归档'
+}
+
+function renderPath(entry: OrganizeEntry, showRootPrefix = false) {
+  if (entry.rule_layout === 'skip' || !entry.target) {
+    return <span className="faint mono">SKIP // 规则跳过</span>
   }
-  if (idx >= 0) {
-    const rel = target.slice(idx + 1)
+  const target = (entry.target || '').replace(/\\/g, '/')
+  const rootNorm = (entry.target_root || '').replace(/\\/g, '/').replace(/\/+$/, '')
+  let rel = ''
+  if (rootNorm && target.toLowerCase().startsWith(`${rootNorm.toLowerCase()}/`)) {
+    rel = target.slice(rootNorm.length + 1)
+  } else {
+    const markers = ['/mp3/', '/mp4/', '/未整理/']
+    for (const m of markers) {
+      const i = target.indexOf(m)
+      if (i >= 0) {
+        rel = target.slice(i + 1)
+        break
+      }
+    }
+  }
+  const rootLabel = showRootPrefix && rootNorm ? rootNorm.split('/').filter(Boolean).pop() : ''
+  if (rel) {
     const lastSlash = rel.lastIndexOf('/')
-    const dir = rel.slice(0, lastSlash + 1)
-    const file = rel.slice(lastSlash + 1)
-    return <><b>{dir}</b>{file}</>
+    const dir = lastSlash >= 0 ? rel.slice(0, lastSlash + 1) : ''
+    const file = lastSlash >= 0 ? rel.slice(lastSlash + 1) : rel
+    return (
+      <>
+        {rootLabel && (
+          <span style={{ color: 'var(--accent)', marginRight: 5 }}>[{rootLabel}]</span>
+        )}
+        {dir ? <b>{dir}</b> : null}
+        {file}
+      </>
+    )
   }
   const lastSlash = target.lastIndexOf('/')
   return lastSlash >= 0 ? target.slice(lastSlash + 1) : target

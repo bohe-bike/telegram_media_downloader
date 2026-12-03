@@ -30,6 +30,7 @@ export default defineConfig({
       '/get_organize_rules': 'http://127.0.0.1:5000',
       '/save_organize_rule': 'http://127.0.0.1:5000',
       '/delete_organize_rule': 'http://127.0.0.1:5000',
+      '/save_organize_profiles': 'http://127.0.0.1:5000',
       '/get_organize_backups': 'http://127.0.0.1:5000',
       '/rollback_organize_backup': 'http://127.0.0.1:5000',
       '/cleanup_organize_backups': 'http://127.0.0.1:5000',

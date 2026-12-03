@@ -62,6 +62,51 @@ export interface AuthStatus {
 export type OrganizeStatus = 'planned' | 'done' | 'failed' | 'skipped'
 export type ConflictPolicy = 'skip' | 'rename' | 'dedupe'
 export type VerifyTargetMode = 'sha256' | 'size'
+export type MediaRuleKind = 'audio' | 'video'
+export type MediaRuleLayout = 'by_author' | 'by_channel' | 'flat' | 'skip'
+export type MediaRuleResolver =
+  | 'pattern'
+  | 'tag'
+  | 'sidecar'
+  | 'filename'
+  | 'caption'
+  | 'channel_default'
+  | 'cluster'
+
+export interface MediaRule {
+  id: string
+  name: string
+  kind: MediaRuleKind
+  layout: MediaRuleLayout
+  sub_dir: string | null
+  resolvers: MediaRuleResolver[]
+  write_audio_tags: boolean | null
+  fixed_author: string
+  source_markers: string[]
+}
+
+export interface ChannelProfile {
+  id: string
+  name: string
+  channels: string[]
+  target_root: string
+  pending_dir: string
+  audio_rule: string
+  video_rule: string
+}
+
+export interface SaveOrganizeProfilesPayload {
+  media_rules: MediaRule[]
+  channel_profiles: ChannelProfile[]
+}
+
+export interface SaveOrganizeProfilesResult {
+  ok: boolean
+  persisted?: boolean
+  message: string
+  rules: OrganizeRules
+  plan: OrganizePlan
+}
 
 export interface MountHealth {
   ok: boolean
@@ -88,6 +133,14 @@ export interface OrganizeEntry {
   channel_folder: string
   style_group?: string
   suggested_pattern?: string
+  profile_id?: string
+  profile_name?: string
+  rule_id?: string
+  rule_name?: string
+  rule_layout?: MediaRuleLayout
+  rule_sub_dir?: string | null
+  target_root?: string
+  write_audio_tags?: boolean
   backup: string
   message: string
 }
@@ -104,6 +157,7 @@ export interface OrganizeSummary {
 export interface OrganizePlan {
   enabled: boolean
   sync_root: string
+  target_roots?: string[]
   generated_at: number
   warning: string
   mount_health?: MountHealth
@@ -116,6 +170,9 @@ export interface OrganizePlan {
     ffmpeg_available?: boolean
   }
   known_authors?: string[]
+  media_rules?: MediaRule[]
+  channel_profiles?: ChannelProfile[]
+  available_channels?: string[]
   entries: OrganizeEntry[]
 }
 
@@ -199,6 +256,9 @@ export interface OrganizeRules {
   config_channel_authors: Record<string, string>
   config_pattern_rules?: Record<string, string>
   source_markers: string[]
+  media_rules?: MediaRule[]
+  channel_profiles?: ChannelProfile[]
+  available_channels?: string[]
 }
 
 export interface OrganizeRuleMutationResult {
@@ -366,6 +426,8 @@ export interface AppSettings {
     auto_organize_existing_only: boolean
     auto_backup_cleanup_enable: boolean
     auto_backup_retention_days: number
+    media_rules?: MediaRule[]
+    channel_profiles?: ChannelProfile[]
     scheduler_status?: SchedulerStatus
   }
   cloud_drive: {

@@ -28,12 +28,14 @@ export function OrganizeBadge({
   duplicate,
   action,
   author,
+  ruleLayout,
 }: {
   status: OrganizeStatus
   conflict?: boolean
   duplicate?: boolean
   action?: string
   author?: string
+  ruleLayout?: string
 }) {
   if (conflict && status === 'planned') {
     return (
@@ -43,10 +45,13 @@ export function OrganizeBadge({
       </span>
     )
   }
+  if (status === 'planned' && ruleLayout === 'skip') {
+    return <span className="badge badge--skipped"><i className="dot" />规则跳过</span>
+  }
   if (status === 'planned' && action === 'skip' && !author) {
     return <span className="badge badge--skipped"><i className="dot" />未整理</span>
   }
-  const label = status === 'skipped' ? '未整理' : organizeLabels[status] ?? status
+  const label = status === 'skipped' ? '已跳过' : organizeLabels[status] ?? status
   const cls = status === 'skipped' ? 'skipped' : status
   return <span className={`badge badge--${cls}`}><i className="dot" />{label}</span>
 }

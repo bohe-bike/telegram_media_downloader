@@ -32,6 +32,8 @@ import type {
   OrganizeRuleMutationResult,
   OrganizeRules,
   OrganizeRuleType,
+  SaveOrganizeProfilesPayload,
+  SaveOrganizeProfilesResult,
   SaveSettingsResult,
   StartExecutePayload,
   StartExecuteResult,
@@ -158,6 +160,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ rule_type, key }),
     })
+  },
+  async saveOrganizeProfiles(payload: SaveOrganizeProfilesPayload): Promise<SaveOrganizeProfilesResult> {
+    const res = await fetch('/save_organize_profiles', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as SaveOrganizeProfilesResult
   },
   getOrganizeBackups(): Promise<OrganizeBackupsResponse> {
     return request<OrganizeBackupsResponse>('/get_organize_backups')
