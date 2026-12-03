@@ -288,6 +288,37 @@ organize:
   # pattern_rules:
   #   "^ASMR": CanonicalAuthor
 
+  # --- Per-Channel Multi-Rule Routing (optional; also configurable in Web UI -> Organize -> Profiles) ---
+  # media_rules:                          # Reusable audio/video rule library
+  #   - id: asmr_audio
+  #     name: ASMR Audio (by author + tags)
+  #     kind: audio                       # audio / video
+  #     layout: by_author                 # by_author / by_channel / flat / skip
+  #     sub_dir: mp3                      # "" for target root; omit to inherit audio_dir/video_dir
+  #     write_audio_tags: true            # Audio only; omit to inherit global write_audio_tags
+  #   - id: private_video
+  #     name: Private Video (by channel)
+  #     kind: video
+  #     layout: by_channel
+  #     sub_dir: ""
+  #   - id: skip_audio
+  #     name: Skip Audio
+  #     kind: audio
+  #     layout: skip
+  # channel_profiles:                     # Bind channels to target_root + audio/video rules (exact beats wildcard)
+  #   - id: profile_asmr
+  #     name: ASMR Channels
+  #     channels: ["ASMR_Channel_1", "ASMR_Channel_2"]
+  #     target_root: "/CloudNAS/115/ASMR" # Author indices are isolated per target_root
+  #     audio_rule: asmr_audio
+  #     video_rule: ""
+  #   - id: profile_private
+  #     name: Private Videos
+  #     channels: ["Private_Channel_3", "*Private*"]
+  #     target_root: "/CloudNAS/115/Private"
+  #     audio_rule: skip_audio
+  #     video_rule: private_video
+
   # --- NAS / CD2 Remote Mount Options ---
   remote_mount_mode: false
   verify_target_mode: sha256              # sha256 (local) / size (auto-used in remote_mount_mode)

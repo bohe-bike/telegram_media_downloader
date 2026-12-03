@@ -291,6 +291,37 @@ organize:
   # pattern_rules:                        # 正则命名模板（也可在 Web 规则库管理）
   #   "^ASMR剧情": 正式作者
 
+  # --- 分频道多规则路由（可选；也可在 Web「整理计划 → 频道方案与规则」可视化配置） ---
+  # media_rules:                          # 可复用的音频/视频整理规则库
+  #   - id: asmr_audio
+  #     name: ASMR 音频（按作者+写标签）
+  #     kind: audio                       # audio / video
+  #     layout: by_author                 # by_author / by_channel / flat / skip
+  #     sub_dir: mp3                      # 留空 "" 表示目标根目录，不填则继承全局 audio_dir/video_dir
+  #     write_audio_tags: true            # 仅音频有效；不填则继承全局 write_audio_tags
+  #   - id: private_video
+  #     name: 私密视频（按频道归档）
+  #     kind: video
+  #     layout: by_channel
+  #     sub_dir: ""
+  #   - id: skip_audio
+  #     name: 跳过音频
+  #     kind: audio
+  #     layout: skip
+  # channel_profiles:                     # 频道 → 目标根目录 + 音视频规则绑定（精确匹配优先于通配符）
+  #   - id: profile_asmr
+  #     name: ASMR 频道组
+  #     channels: ["ASMR频道1", "ASMR频道2"]
+  #     target_root: "/CloudNAS/115/ASMR" # 留空则继承全局 sync_root；各目标库作者索引相互隔离
+  #     audio_rule: asmr_audio
+  #     video_rule: ""                    # 留空沿用默认按作者规则
+  #   - id: profile_private
+  #     name: 私密视频组
+  #     channels: ["私密频道3", "*收藏*"]
+  #     target_root: "/CloudNAS/115/Private"
+  #     audio_rule: skip_audio
+  #     video_rule: private_video
+
   # --- NAS / CD2 远程挂载盘适配 ---
   remote_mount_mode: false                # 开启后优化远程 IO 并启用掉挂载检查
   verify_target_mode: sha256              # 校验模式：sha256（本地推荐）/ size（CD2 自动采用）
