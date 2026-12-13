@@ -83,6 +83,9 @@ export interface MediaRule {
   write_audio_tags: boolean | null
   fixed_author: string
   source_markers: string[]
+  channels?: string[]
+  target_root?: string
+  pending_dir?: string
 }
 
 export interface ChannelProfile {
