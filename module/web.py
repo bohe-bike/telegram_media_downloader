@@ -693,6 +693,23 @@ def save_organize_profiles():
                 return jsonify({"ok": False, "message": f"规则 ID 重复：{norm['id']}"}), 400
             seen_rule_ids.add(norm["id"])
             new_rules.append(norm)
+        rule_conflicts = organizer.find_media_rule_channel_conflicts(new_rules)
+        if rule_conflicts:
+            first = rule_conflicts[0]
+            kind_label = "音频" if first["kind"] == "audio" else "视频"
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "message": (
+                            f"频道「{first['channel']}」同时配置在多条{kind_label}规则中"
+                            f"（{first['rule_a_name']} / {first['rule_b_name']}），"
+                            f"同类型规则不可重复绑定同一频道"
+                        ),
+                    }
+                ),
+                400,
+            )
     else:
         new_rules = list(org.media_rules or [])
 

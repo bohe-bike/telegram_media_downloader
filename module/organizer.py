@@ -228,8 +228,11 @@ _EXCLUDED_DIR_NAMES = {
 _DOMAIN_DIR_RE = re.compile(r"\.(?:org|com|net|cn|cc|me|tv|xyz|io)$", re.I)
 _BRACKET_NOISE_HINT_RE = re.compile(
     r"(?:会限|會限|限定|触发音|觸發音|无损|無損|字幕|hires|hi_res|asmr|语音|語音|视频|視頻|"
-    r"剧场|劇場|白巧|黑巧|白丝|黑丝|肉丝|银丝|旗袍|女仆|常服|泳装|足音|按摩|哄睡|助眠|"
-    r"上舰|充电|無廣告|広告なし|崩坏|星穹铁道|胜利女神|碧蓝航线|绝区零)",
+    r"剧场|劇場|剧情|劇情|白巧|黑巧|白丝|黑丝|肉丝|银丝|旗袍|女仆|女僕|常服|泳装|兔女郎|"
+    r"足音|足控|膝枕|按摩|哄睡|助眠|贴贴|貼貼|舔耳|掏耳|口腔音|丝足|絲足|无人声|無人聲|"
+    r"上舰|舰长|艦長|充电|定制|回馈|回饋|养护|養護|手册|手冊|学妹|學妹|女友|"
+    r"侍奉|调教|調教|骑乘|騎乘|双飞|雙飛|"
+    r"無廣告|広告なし|崩坏|星穹铁道|胜利女神|碧蓝航线|绝区零|\bcos\b|cos(?=[0-9a-zA-Z\u4e00-\u9fff]))",
     re.I,
 )
 _TRAD_TO_SIMP_TABLE = str.maketrans(
@@ -329,6 +332,23 @@ def normalize_media_rule(raw: dict) -> Optional[dict]:
     if isinstance(raw.get("source_markers"), list):
         source_markers = [str(m).strip() for m in raw["source_markers"] if str(m).strip()]
 
+    channels: List[str] = []
+    raw_channels = raw.get("channels")
+    if isinstance(raw_channels, str):
+        raw_channels = [
+            line.strip() for line in re.split(r"[\r\n,，]+", raw_channels) if line.strip()
+        ]
+    if isinstance(raw_channels, list):
+        seen_cf = set()
+        for ch in raw_channels:
+            c = str(ch or "").strip()
+            if c and c.casefold() not in seen_cf:
+                seen_cf.add(c.casefold())
+                channels.append(c)
+
+    target_root = str(raw.get("target_root") or "").strip()
+    pending_dir = str(raw.get("pending_dir") or "").strip()
+
     return {
         "id": raw_id,
         "name": name,
@@ -339,7 +359,46 @@ def normalize_media_rule(raw: dict) -> Optional[dict]:
         "write_audio_tags": write_audio_tags,
         "fixed_author": fixed_author,
         "source_markers": source_markers,
+        "channels": channels,
+        "target_root": target_root,
+        "pending_dir": pending_dir,
     }
+
+
+def find_media_rule_channel_conflicts(rules: List[dict]) -> List[dict]:
+    """Detect channels bound to more than one rule of the same media kind.
+
+    Binding the same channel to an ``audio`` rule and a ``video`` rule is valid
+    and does not conflict.
+    """
+    conflicts: List[dict] = []
+    seen: Dict[Tuple[str, str], dict] = {}
+    for rule in rules or []:
+        if not isinstance(rule, dict):
+            continue
+        kind = str(rule.get("kind") or "").strip().lower()
+        if kind not in ("audio", "video"):
+            continue
+        for ch in rule.get("channels") or []:
+            key = _normalize(str(ch or "")).casefold()
+            if not key:
+                continue
+            slot = (kind, key)
+            if slot in seen:
+                prev = seen[slot]
+                conflicts.append(
+                    {
+                        "kind": kind,
+                        "channel": str(ch),
+                        "rule_a_id": prev.get("id", ""),
+                        "rule_a_name": prev.get("name", prev.get("id", "")),
+                        "rule_b_id": rule.get("id", ""),
+                        "rule_b_name": rule.get("name", rule.get("id", "")),
+                    }
+                )
+            else:
+                seen[slot] = rule
+    return conflicts
 
 
 def normalize_channel_profile(raw: dict) -> Optional[dict]:
@@ -545,14 +604,22 @@ def assign_organize_config(config: OrganizeConfig, raw: dict) -> OrganizeConfig:
 
 
 def _all_target_roots(config: OrganizeConfig) -> List[str]:
-    """Return unique non-empty target root paths across global sync_root and channel profiles."""
+    """Return unique non-empty target root paths across global sync_root, media rules and profiles."""
     roots: List[str] = []
     seen = set()
-    candidates = [config.sync_root] + [
-        str(p.get("target_root") or "").strip()
-        for p in (config.channel_profiles or [])
-        if isinstance(p, dict)
-    ]
+    candidates = (
+        [config.sync_root]
+        + [
+            str(r.get("target_root") or "").strip()
+            for r in (config.media_rules or [])
+            if isinstance(r, dict)
+        ]
+        + [
+            str(p.get("target_root") or "").strip()
+            for p in (config.channel_profiles or [])
+            if isinstance(p, dict)
+        ]
+    )
     for candidate in candidates:
         clean = str(candidate or "").strip()
         if not clean:
@@ -607,6 +674,20 @@ def _target_root_sub_dirs(config: OrganizeConfig, target_root: str) -> List[str]
     if target_key and target_key == sync_key:
         _add(config.audio_dir)
         _add(config.video_dir)
+
+    for rule in config.media_rules or []:
+        if not isinstance(rule, dict):
+            continue
+        r_root = str(rule.get("target_root") or "").strip() or (
+            config.sync_root if rule.get("channels") else ""
+        )
+        if not r_root:
+            continue
+        if os.path.normcase(os.path.abspath(r_root)) != target_key:
+            continue
+        if rule.get("layout", "by_author") == "by_author":
+            default_dir = config.audio_dir if rule.get("kind") == "audio" else config.video_dir
+            _add(rule["sub_dir"] if rule.get("sub_dir") is not None else default_dir)
 
     for profile in config.channel_profiles or []:
         if not isinstance(profile, dict):
@@ -686,6 +767,47 @@ def _match_channel_profile(
     return None
 
 
+def _match_media_rule(
+    config: OrganizeConfig,
+    channel_folder: str,
+    chat_title: str,
+    kind: str,
+) -> Optional[dict]:
+    """Match a channel directly against media_rules of the given kind.
+
+    Exact channel matches take priority over wildcard patterns (e.g. ``*``),
+    preserving declaration order within each tier.
+    """
+    rules = [
+        r
+        for r in (config.media_rules or [])
+        if isinstance(r, dict) and r.get("kind") == kind and (r.get("channels") or [])
+    ]
+    if not rules:
+        return None
+    candidates = [c for c in (channel_folder, chat_title) if _normalize(c)]
+
+    # Pass 1: exact matches
+    for rule in rules:
+        for pat in rule.get("channels") or []:
+            if not pat or _is_wildcard_pattern(pat):
+                continue
+            if any(_match_channel_pattern(pat, cand) for cand in candidates):
+                return rule
+
+    # Pass 2: wildcard matches
+    for rule in rules:
+        for pat in rule.get("channels") or []:
+            if not pat or not _is_wildcard_pattern(pat):
+                continue
+            if pat.strip() == "*" or any(
+                _match_channel_pattern(pat, cand) for cand in candidates
+            ):
+                return rule
+
+    return None
+
+
 def _effective_rule_context(
     config: OrganizeConfig,
     channel_folder: str,
@@ -693,19 +815,29 @@ def _effective_rule_context(
     kind: str,
 ) -> dict:
     """Resolve effective target_root, layout, sub_dir, resolvers, and tag policy for an item."""
-    profile = _match_channel_profile(config, channel_folder, chat_title)
-    target_root = (
-        str(profile.get("target_root") or "").strip() if profile else ""
-    ) or config.sync_root
-    pending_dir = (
-        str(profile.get("pending_dir") or "").strip() if profile else ""
-    ) or config.pending_dir
-    rule_id = (
-        str(profile.get("audio_rule" if kind == "audio" else "video_rule") or "").strip()
-        if profile
-        else ""
+    direct_rule = _match_media_rule(config, channel_folder, chat_title, kind)
+    profile = (
+        None
+        if direct_rule is not None
+        else _match_channel_profile(config, channel_folder, chat_title)
     )
-    rule = _find_media_rule(config, rule_id, kind) if rule_id else None
+    if direct_rule is not None:
+        rule: Optional[dict] = direct_rule
+        target_root = str(direct_rule.get("target_root") or "").strip() or config.sync_root
+        pending_dir = str(direct_rule.get("pending_dir") or "").strip() or config.pending_dir
+    else:
+        target_root = (
+            str(profile.get("target_root") or "").strip() if profile else ""
+        ) or config.sync_root
+        pending_dir = (
+            str(profile.get("pending_dir") or "").strip() if profile else ""
+        ) or config.pending_dir
+        rule_id = (
+            str(profile.get("audio_rule" if kind == "audio" else "video_rule") or "").strip()
+            if profile
+            else ""
+        )
+        rule = _find_media_rule(config, rule_id, kind) if rule_id else None
 
     default_sub = config.audio_dir if kind == "audio" else config.video_dir
     layout = str(rule.get("layout") or "by_author") if rule else "by_author"
@@ -737,9 +869,20 @@ def _effective_rule_context(
             if marker and marker not in markers:
                 markers.append(marker)
 
+    resolved_profile_id = (
+        str(profile.get("id") or "")
+        if profile
+        else (str(direct_rule.get("id") or "") if direct_rule else "")
+    )
+    resolved_profile_name = (
+        str(profile.get("name") or "")
+        if profile
+        else (str(direct_rule.get("name") or "") if direct_rule else "")
+    )
+
     return {
-        "profile_id": str(profile.get("id") or "") if profile else "",
-        "profile_name": str(profile.get("name") or "") if profile else "",
+        "profile_id": resolved_profile_id,
+        "profile_name": resolved_profile_name,
         "rule_id": str(rule.get("id") or "") if rule else "",
         "rule_name": str(rule.get("name") or "") if rule else "",
         "layout": layout,
@@ -802,6 +945,11 @@ def list_available_channels(
     for mapping in (config.channel_authors or {}, saved_rules.get("channel_authors", {})):
         for ch in mapping.keys():
             _add(ch)
+
+    for rule in config.media_rules or []:
+        if isinstance(rule, dict):
+            for ch in rule.get("channels") or []:
+                _add(ch)
 
     for profile in config.channel_profiles or []:
         if isinstance(profile, dict):
@@ -1008,7 +1156,13 @@ def _is_excluded_author_dir(name: str, config: OrganizeConfig) -> bool:
     if not raw or raw.startswith(".") or raw.startswith("_"):
         return True
     lowered = _normalize(raw).casefold()
-    if lowered in _EXCLUDED_DIR_NAMES:
+    folded = _sc_fold(raw)
+    if (
+        lowered in _EXCLUDED_DIR_NAMES
+        or lowered in _INVALID_AUTHORS
+        or lowered in _NOISE_TAGS
+        or folded in _NOISE_TAGS
+    ):
         return True
     if config.pending_dir and lowered == _normalize(config.pending_dir).casefold():
         return True
@@ -1074,6 +1228,16 @@ def _strip_leading_noise(stem: str, markers: List[str]) -> str:
             current = updated
             continue
         updated = _LEADING_INDEX_RE.sub("", current, count=1).strip(" -_·.|")
+        if updated != current and updated:
+            current = updated
+            continue
+        updated = re.sub(
+            r"^(?:ku100|3dio)(?:[\s\-–—_·.|]+|(?=[\u4e00-\u9fff]))",
+            "",
+            current,
+            count=1,
+            flags=re.I,
+        ).strip(" -_·.|")
         if updated != current and updated:
             current = updated
             continue
@@ -1487,13 +1651,28 @@ def _match_existing_author(
             if not pat:
                 continue
             name = re.escape(pat)
-            # 1) Start of stem (also supports Author25_9_25 date suffix)
+            # 1) Start of stem (also supports Author25_9_25 date suffix and natural script boundaries)
             if re.match(
                 name + r"(?:$|[\s\-–—_·.|\[【(（]|\d{2,4}[_\-.]\d{1,2})",
                 target_stem,
                 re.I,
             ):
                 return canonical, confidence, reason
+            if not is_latin_only and len(pat) >= 2:
+                # CJK author followed by Latin/digit/Chinese month (e.g. 阮糖honey, 阮糖8月, 阮糖九月, 周童潼ASMR)
+                if re.match(
+                    name + r"(?:[A-Za-z0-9]|[一二三四五六七八九十]+月)",
+                    target_stem,
+                    re.I,
+                ):
+                    return canonical, confidence, reason
+                # 3+ char CJK author directly at start of stem (e.g. 兔儿星黑色qq服, 二见原莉莉子妈妈剧情)
+                if len(pat) >= 3 and re.match(name, target_stem, re.I):
+                    return canonical, confidence, reason
+            elif is_latin_only and len(pat) >= 3:
+                # Latin author immediately followed by CJK title (e.g. Angel闭上眼睛...)
+                if re.match(name + r"[\u4e00-\u9fff]", target_stem, re.I):
+                    return canonical, confidence, reason
             # 2) Inside brackets (exact or prefix like 【黑銀夜烏_Karasu_Ch_】)
             if re.search(
                 r"[\[【(（]\s*" + name + r"(?:[\s_／/|]|[\]】)）])",
@@ -1530,20 +1709,34 @@ def _resolve_filename_author(
     stem = _strip_source_markers(raw_stem, markers)
     cleaned_stem = _strip_leading_noise(stem, markers)
 
-    # 1) R_E_STUDIO template: "ASMR <Author> R_E_STUDIO <Title>" or "Record <Author> R_E_STUDIO ..."
+    # 1) Existing canonical authors / aliases anywhere in filename.
+    # Strip studio watermark token (R_E_STUDIO) before existing-author lookup so
+    # an author folder like "ASMR R" never matches the "ASMR R_" prefix of "ASMR R_E_STUDIO".
     for probe in (stem, cleaned_stem):
-        re_studio = _RE_STUDIO_RE.match(probe)
-        if re_studio:
-            raw_cand = re.sub(r"(?:^|[\s\-_]+)record(?:$|[\s\-_]+)", " ", re_studio.group(1), flags=re.I)
-            candidate = clean_author(raw_cand, markers)
-            if _is_valid_author(candidate):
-                return _resolve_canonical(candidate, index, 0.9, "命中 R_E_STUDIO 模板")
-
-    # 2) Existing canonical authors / aliases anywhere in filename.
-    for probe in (stem, cleaned_stem):
-        matched = _match_existing_author(probe, index)
+        probe_no_studio = re.sub(r"(?:^|[\s\-–—_·.|])r_e_studio(?:$|[\s\-–—_·.|])", " ", probe, flags=re.I).strip(" -_·.|")
+        matched = _match_existing_author(probe_no_studio or probe, index)
         if matched:
             return matched
+
+    # 2) R_E_STUDIO template: "ASMR <Author> R_E_STUDIO <Title>" or "Record <Author> R_E_STUDIO ..."
+    for probe in (cleaned_stem, stem):
+        re_studio = _RE_STUDIO_RE.match(probe)
+        if re_studio:
+            raw_cand = re.sub(
+                r"(?:^|[\s\-_]+)(?:record|asmr)(?:$|[\s\-_]+)",
+                " ",
+                re_studio.group(1),
+                flags=re.I,
+            )
+            raw_cand = _LEADING_INDEX_RE.sub("", raw_cand.strip(), count=1)
+            raw_cand = re.sub(r"[\s\-_]+asmr$", "", raw_cand.strip(), flags=re.I)
+            candidate = clean_author(raw_cand, markers)
+            if (
+                _is_valid_author(candidate)
+                and len(candidate) <= 25
+                and not re.search(r"[,，。！？!?]", candidate)
+            ):
+                return _resolve_canonical(candidate, index, 0.9, "命中 R_E_STUDIO 模板")
 
     # 3) Trailing "——Author" (e.g. "兔女郎&耳边禁区——轩子")
     trailing_dash = _TRAILING_DASH_AUTHOR_RE.search(stem)
@@ -1552,23 +1745,36 @@ def _resolve_filename_author(
         if _is_valid_author(candidate):
             return _resolve_canonical(candidate, index, 0.8, "文件名末尾破折号作者")
 
-    # 4) Trailing bracket "【Author】" or "【Author／Group】" (when not a noise tag)
+    # 4) Trailing bracket "【Author】" or "【Author／Group】" (when not a noise/title tag)
     trailing_br = _TRAILING_BRACKET_RE.search(stem)
     if trailing_br and trailing_br.start() > 0:
         inner_raw = trailing_br.group(1)
-        if not _BRACKET_NOISE_HINT_RE.search(inner_raw):
+        prefix_before = stem[: trailing_br.start()].strip(" -_·.|")
+        looks_like_title_bracket = (
+            bool(_BRACKET_NOISE_HINT_RE.search(inner_raw))
+            or (
+                bool(prefix_before)
+                and " " not in prefix_before
+                and len(prefix_before) <= 20
+                and len(inner_raw) > len(prefix_before)
+            )
+            or (len(inner_raw) >= 10 and bool(re.search(r"[\u4e00-\u9fff]", inner_raw)))
+        )
+        if not looks_like_title_bracket:
             first_part = re.split(r"[／/|]", inner_raw)[0]
             candidate = clean_author(first_part, markers)
             if _is_valid_author(candidate):
                 return _resolve_canonical(candidate, index, 0.8, "文件名末尾括号作者")
 
-    # 5) Scan remaining bracketed blocks and skip noise/cosplay-tag brackets.
+    # 5) Scan remaining bracketed blocks and skip noise/cosplay-tag/title brackets.
     for match in _ANY_BRACKET_RE.finditer(stem):
         remainder = (stem[: match.start()] + " " + stem[match.end() :]).strip(" -_·.|")
         if not remainder:
             continue
         inner_raw = match.group(1)
         if _BRACKET_NOISE_HINT_RE.search(inner_raw):
+            continue
+        if len(inner_raw) >= 10 and re.search(r"[\u4e00-\u9fff]", inner_raw):
             continue
         # Skip cosplay/costume tag brackets in "【白贞德】嗷呜+甜耳+足音" multi-plus templates.
         if match.start() == 0 and remainder.count("+") >= 2:
@@ -1582,7 +1788,24 @@ def _resolve_filename_author(
     if hash_prefix:
         candidate = clean_author(hash_prefix.group(1), markers)
         if _is_valid_author(candidate):
-            return _resolve_canonical(candidate, index, 0.75, "文件名标签作者前缀")
+            resolved, conf, reason = _resolve_canonical(
+                candidate, index, 0.75, "文件名标签作者前缀"
+            )
+            if conf >= 0.9:
+                return resolved, conf, reason
+            # Check wrapped existing author: #其实是椰子啦 -> 椰子, #是甜菜小怡 -> 甜菜小怡, #aki秋水 -> 秋水
+            unwrapped = re.sub(r"^(?:其实是|其實是|是)", "", candidate)
+            unwrapped = re.sub(r"[啦呀喔哦啊]+$", "", unwrapped).strip()
+            if unwrapped and unwrapped != candidate:
+                u_res, u_conf, u_reason = _resolve_canonical(unwrapped, index, 0.0, "")
+                if u_conf >= 0.9:
+                    return u_res, u_conf, f"{u_reason} (标签归一)"
+            cjk_tail = re.match(r"^[A-Za-z0-9_]+([\u4e00-\u9fff]{2,})$", candidate)
+            if cjk_tail:
+                t_res, t_conf, t_reason = _resolve_canonical(cjk_tail.group(1), index, 0.0, "")
+                if t_conf >= 0.9:
+                    return t_res, t_conf, f"{t_reason} (标签归一)"
+            return resolved, conf, reason
 
     # 7) Standard "Author - Title" prefix
     dashed = re.match(r"^(.{1,60}?)\s*[-–—]\s+\S", cleaned_stem)
@@ -2358,6 +2581,14 @@ def _iter_plan_sources(config: OrganizeConfig) -> List[Tuple[str, dict]]:
                     _add_lib_root(target_root, sub)
             if config.pending_dir:
                 _add_lib_root(target_root, config.pending_dir)
+
+        for rule in config.media_rules or []:
+            if not isinstance(rule, dict):
+                continue
+            r_root = str(rule.get("target_root") or "").strip() or config.sync_root
+            r_pending = str(rule.get("pending_dir") or "").strip()
+            if r_root and r_pending:
+                _add_lib_root(r_root, r_pending)
 
         for profile in config.channel_profiles or []:
             if not isinstance(profile, dict):

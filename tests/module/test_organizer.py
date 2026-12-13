@@ -1049,3 +1049,144 @@ class OrganizerTestCase(unittest.TestCase):
         health = organizer.check_mount_health(self.config)
         self.assertFalse(health["ok"])
         self.assertIn("does_not_exist", health["error"])
+
+    def test_direct_channel_binding_on_media_rules_and_conflict_detection(self):
+        self.config.download_root = os.path.join(self.root, "downloads")
+        asmr_root = os.path.join(self.root, "asmr_lib")
+        private_root = os.path.join(self.root, "private_lib")
+        os.makedirs(os.path.join(asmr_root, "mp3", "阮糖"), exist_ok=True)
+        os.makedirs(os.path.join(asmr_root, "mp4", "阮糖"), exist_ok=True)
+        os.makedirs(private_root, exist_ok=True)
+
+        self.config.media_rules = [
+            organizer.normalize_media_rule(
+                {
+                    "id": "asmr_audio",
+                    "name": "ASMR 音频",
+                    "kind": "audio",
+                    "layout": "by_author",
+                    "sub_dir": "mp3",
+                    "target_root": asmr_root,
+                    "channels": ["鲸落ASMR"],
+                }
+            ),
+            organizer.normalize_media_rule(
+                {
+                    "id": "asmr_video",
+                    "name": "ASMR 视频",
+                    "kind": "video",
+                    "layout": "by_author",
+                    "sub_dir": "mp4",
+                    "target_root": asmr_root,
+                    "channels": ["鲸落ASMR"],
+                }
+            ),
+            organizer.normalize_media_rule(
+                {
+                    "id": "private_video",
+                    "name": "私密视频",
+                    "kind": "video",
+                    "layout": "by_channel",
+                    "sub_dir": "",
+                    "target_root": private_root,
+                    "channels": ["私密频道A"],
+                }
+            ),
+        ]
+        # Same channel in audio rule + video rule does NOT conflict
+        self.assertEqual([], organizer.find_media_rule_channel_conflicts(self.config.media_rules))
+
+        # Same channel in two video rules DOES conflict
+        conflicting = list(self.config.media_rules) + [
+            organizer.normalize_media_rule(
+                {
+                    "id": "dup_video",
+                    "name": "重复视频规则",
+                    "kind": "video",
+                    "layout": "flat",
+                    "channels": ["鲸落ASMR"],
+                }
+            )
+        ]
+        conflicts = organizer.find_media_rule_channel_conflicts(conflicting)
+        self.assertEqual(1, len(conflicts))
+        self.assertEqual("video", conflicts[0]["kind"])
+        self.assertEqual("鲸落ASMR", conflicts[0]["channel"])
+
+        asmr_aud = self._touch(os.path.join(self.config.download_root, "鲸落ASMR", "阮糖 - 哄睡.mp3"))
+        asmr_vid = self._touch(
+            os.path.join(self.config.download_root, "鲸落ASMR", "阮糖honey 【皮衣的养护手册cos2b】.mp4")
+        )
+        priv_vid = self._touch(os.path.join(self.config.download_root, "私密频道A", "secret_01.mp4"))
+        organizer.enqueue_downloaded_file(asmr_aud, chat_title="鲸落ASMR")
+        organizer.enqueue_downloaded_file(asmr_vid, chat_title="鲸落ASMR")
+        organizer.enqueue_downloaded_file(priv_vid, chat_title="私密频道A")
+
+        plan = organizer.build_plan(self.config)
+        by_name = {e["filename"]: e for e in plan["entries"]}
+
+        self.assertEqual(
+            os.path.join(asmr_root, "mp3", "阮糖", "阮糖 - 哄睡.mp3"),
+            by_name["阮糖 - 哄睡.mp3"]["target"],
+        )
+        self.assertEqual("asmr_audio", by_name["阮糖 - 哄睡.mp3"]["rule_id"])
+
+        self.assertEqual("阮糖", by_name["阮糖honey 【皮衣的养护手册cos2b】.mp4"]["author"])
+        self.assertEqual(
+            os.path.join(asmr_root, "mp4", "阮糖", "阮糖honey 【皮衣的养护手册cos2b】.mp4"),
+            by_name["阮糖honey 【皮衣的养护手册cos2b】.mp4"]["target"],
+        )
+        self.assertEqual("asmr_video", by_name["阮糖honey 【皮衣的养护手册cos2b】.mp4"]["rule_id"])
+
+        self.assertEqual(
+            os.path.join(private_root, "私密频道A", "secret_01.mp4"),
+            by_name["secret_01.mp4"]["target"],
+        )
+        self.assertEqual("private_video", by_name["secret_01.mp4"]["rule_id"])
+
+    def test_real_world_script_boundary_noise_dir_and_title_brackets(self):
+        for name in (
+            "阮糖",
+            "亭子ww",
+            "菲比啾比",
+            "Puffin",
+            "Soly",
+            "ASMR R",
+            "周童潼",
+            "椰子",
+            "甜菜小怡",
+            "秋水",
+            "枣子姐",
+            "Angel",
+            "温舒蕾",
+            "兔儿星",
+            "Ku100",
+        ):
+            os.makedirs(os.path.join(self.sync_root, "mp4", name), exist_ok=True)
+
+        idx = organizer._build_author_index(self.config)
+        self.assertNotIn("ku100", idx.canonical)
+
+        cases = [
+            ("阮糖honey 【皮衣的养护手册cos2b】.mp4", "阮糖"),
+            ("阮糖honey 【蕾米埃尔cos无人声贴贴】.mp4", "阮糖"),
+            ("阮糖8月 jk学妹的课间嬉弄.mp4", "阮糖"),
+            ("阮糖九月 阮兔兔的特别回馈.mp4", "阮糖"),
+            ("#亭子ww【Ku100】白夜凛音 推荐巨制！.mp4", "亭子ww"),
+            ("3544 - 菲比啾比让你看个够①+②【Ku100】.mp4", "菲比啾比"),
+            ("ASMR    R_E_STUDIO Puffin  小心半夜鬼壓床 p2.mp4", "Puffin"),
+            ("Soly-ASMR      R_E_STUDIO  事前清晨.mp4", "Soly"),
+            ("周童潼_ASMR_R_E_STUDIO_答谢会.mp4", "周童潼"),
+            ("#其实是椰子啦 ku回归掏耳舔耳口腔音.mp4", "椰子"),
+            ("#是甜菜小怡  私人定制 内衣揉胸刮擦.mp4", "甜菜小怡"),
+            ("#ASMR    #aki秋水    纳西妲小视频.mp4", "秋水"),
+            ("KU100枣子姐的腿，唇+限定.mp4", "枣子姐"),
+            ("4245 - Angel闭上眼睛，很快就能睡着.mp4", "Angel"),
+            ("温舒蕾ASMR剧情.mp4", "温舒蕾"),
+            ("兔儿星黑色qq服 .mp4", "兔儿星"),
+        ]
+        for filename, expected in cases:
+            author, _, _ = organizer._resolve_filename_author(
+                filename, idx, self.config.source_markers
+            )
+            self.assertEqual(expected, author, f"Failed for {filename}")
