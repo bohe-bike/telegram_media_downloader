@@ -1584,6 +1584,40 @@ def create_download_task():
     if mode not in ("links", "range"):
         return jsonify({"ok": False, "message": "无效的任务模式（仅支持 links / range）"}), 400
 
+    # Smart fallback: if user pastes YouTube / external video URLs in "01 LINKS",
+    # automatically dispatch them to MeTube instead of rejecting as invalid t.me links.
+    if mode == "links":
+        raw_links = payload.get("links")
+        if isinstance(raw_links, str):
+            link_items = [line.strip() for line in raw_links.splitlines() if line.strip()]
+        elif isinstance(raw_links, list):
+            link_items = [str(x).strip() for x in raw_links if str(x).strip()]
+        else:
+            link_items = []
+        ext_urls: list = []
+        tg_links: list = []
+        for item in link_items:
+            found_ext = metube.extract_external_urls(item)
+            if found_ext and "t.me/" not in item.lower() and "telegram.me/" not in item.lower():
+                ext_urls.extend(found_ext)
+            else:
+                tg_links.append(item)
+        if ext_urls and not tg_links:
+            result = metube.add_downloads(ext_urls)
+            return jsonify({"ok": result["ok"], "message": result["message"], "meta": result}), (
+                200 if result["ok"] else 400
+            )
+        if ext_urls and tg_links and metube.get_config().enable:
+            mt_res = metube.add_downloads(ext_urls)
+            payload = dict(payload)
+            payload["links"] = tg_links
+            if _create_task_handler is not None:
+                ok, msg, meta = _create_task_handler(payload)
+                combined_msg = f"{msg}；{mt_res['message']}"
+                return jsonify({"ok": ok or mt_res["ok"], "message": combined_msg, "meta": meta}), (
+                    200 if (ok or mt_res["ok"]) else 400
+                )
+
     if _create_task_handler is None:
         return (
             jsonify(

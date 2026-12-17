@@ -3,6 +3,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import threading
 import urllib.error
 import urllib.parse
@@ -15,6 +16,51 @@ logger = logging.getLogger(__name__)
 
 VALID_QUALITIES = {"best", "2160", "1440", "1080", "720", "480", "audio"}
 VALID_FORMATS = {"any", "mp4", "mp3", "m4a", "opus", "wav", "flac"}
+_URL_RE = re.compile(r"https?://[^\s<>\"'\]）】]+", re.I)
+_TELEGRAM_HOSTS = {"t.me", "telegram.me", "telegram.dog"}
+_KNOWN_VIDEO_HOST_RE = re.compile(
+    r"(?:^|\.)(?:youtube\.com|youtu\.be|music\.youtube\.com|bilibili\.com|b23\.tv|twitter\.com|x\.com|tiktok\.com|twitch\.tv|vimeo\.com|nicovideo\.jp)$",
+    re.I,
+)
+
+
+def normalize_base_url(url: str) -> str:
+    """Normalize a MeTube base URL, auto-prepending ``http://`` for bare ``host:port``."""
+    clean = str(url or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    if not re.match(r"^https?://", clean, re.I):
+        clean = f"http://{clean}"
+    return clean
+
+
+def extract_external_urls(text: str) -> List[str]:
+    """Extract non-Telegram HTTP(S) URLs from a message body (preserving order)."""
+    if not text:
+        return []
+    urls: List[str] = []
+    seen = set()
+    for match in _URL_RE.finditer(text):
+        raw = match.group(0).rstrip(".,;:!?)）]】。，；：！？")
+        try:
+            host = (urllib.parse.urlparse(raw).hostname or "").strip().lower()
+        except Exception:
+            continue
+        if not host or host in _TELEGRAM_HOSTS or host.endswith(".t.me"):
+            continue
+        if raw not in seen:
+            seen.add(raw)
+            urls.append(raw)
+    return urls
+
+
+def is_known_video_url(url: str) -> bool:
+    """Return True if ``url`` belongs to a common video/audio platform (YouTube, B站, X, etc.)."""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return bool(host and _KNOWN_VIDEO_HOST_RE.search(host))
 
 
 class MeTubeConfig:
@@ -35,7 +81,7 @@ def assign_metube_config(config: MeTubeConfig, raw: dict) -> MeTubeConfig:
     if "enable" in raw:
         config.enable = bool(raw["enable"])
     if raw.get("url") is not None:
-        config.url = str(raw["url"]).strip()
+        config.url = normalize_base_url(str(raw["url"]))
     if raw.get("default_quality") is not None:
         q = str(raw["default_quality"]).strip().lower()
         if q in VALID_QUALITIES:
@@ -132,7 +178,7 @@ def _post_add(base_url: str, payload: dict, timeout: float = 12.0) -> dict:
 def check_connection(config: Optional[MeTubeConfig] = None, timeout: float = 8.0) -> dict:
     """Verify connectivity to the configured MeTube server."""
     cfg = config or get_config()
-    base_url = (cfg.url or "").strip().rstrip("/")
+    base_url = normalize_base_url(cfg.url)
     if not base_url:
         return {"ok": False, "message": "尚未配置 MeTube 服务地址"}
     endpoint = f"{base_url}/history"
@@ -140,7 +186,9 @@ def check_connection(config: Optional[MeTubeConfig] = None, timeout: float = 8.0
     try:
         with _open_url(req, timeout=timeout) as resp:
             if resp.status >= 400:
-                return {"ok": False, "message": f"MeTube 返回异常状态 HTTP {resp.status}"}
+                msg = f"MeTube 返回异常状态 HTTP {resp.status}"
+                web_log.append_log("WARNING", f"MeTube connection check failed ({base_url}): {msg}", "module.metube:check_connection")
+                return {"ok": False, "message": msg}
             raw = resp.read().decode("utf-8", errors="replace").strip()
             queue_len = 0
             if raw:
@@ -152,11 +200,13 @@ def check_connection(config: Optional[MeTubeConfig] = None, timeout: float = 8.0
                     pass
         return {
             "ok": True,
-            "message": f"MeTube 连接正常（当前下载队列 {queue_len} 项）",
+            "message": f"MeTube 连接正常（{base_url}，当前下载队列 {queue_len} 项）",
             "queue": queue_len,
         }
     except Exception as exc:
-        return {"ok": False, "message": f"无法连接 MeTube ({base_url}): {exc}"}
+        msg = f"无法连接 MeTube ({base_url}): {exc}"
+        web_log.append_log("WARNING", msg, "module.metube:check_connection")
+        return {"ok": False, "message": msg}
 
 
 def add_downloads(
@@ -176,7 +226,7 @@ def add_downloads(
             "errors": [],
             "message": "MeTube 联动未启用，请先在「系统设置」中启用并填写 MeTube 地址",
         }
-    base_url = (cfg.url or "").strip().rstrip("/")
+    base_url = normalize_base_url(cfg.url)
     if not base_url:
         return {
             "ok": False,

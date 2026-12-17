@@ -24,6 +24,7 @@ from module.app import (
     TaskType,
     UploadStatus,
 )
+from module import metube
 from module.filter import Filter
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import Language, _t
@@ -241,6 +242,14 @@ class DownloadBot:
             MessageHandler(
                 download_from_link,
                 filters=pyrogram.filters.regex(r"^https://t.me.*")
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                download_from_external_link,
+                filters=pyrogram.filters.text
+                & pyrogram.filters.regex(r"https?://")
                 & pyrogram.filters.user(self.allowed_user_ids),
             )
         )
@@ -860,6 +869,36 @@ async def download_forward_media(
         message.from_user.id,
         f"1. {_t('Direct download, directly forward the message to your robot')}\n\n",
         parse_mode=pyrogram.enums.ParseMode.HTML,
+    )
+
+
+async def download_from_external_link(
+    client: pyrogram.Client, message: pyrogram.types.Message
+):
+    """Dispatch pasted YouTube / external video URLs to MeTube."""
+    text = (message.text or "").strip()
+    if not text or text.startswith("/") or text.startswith("https://t.me"):
+        return
+
+    urls = metube.extract_external_urls(text)
+    if not urls:
+        return
+
+    cfg = metube.get_config()
+    if not cfg.enable:
+        if any(metube.is_known_video_url(u) for u in urls):
+            await client.send_message(
+                message.from_user.id,
+                "MeTube 联动未启用，请先在 Web「系统设置」中启用并填写 MeTube 地址",
+                reply_to_message_id=message.id,
+            )
+        return
+
+    result = await asyncio.to_thread(metube.add_downloads, urls)
+    await client.send_message(
+        message.from_user.id,
+        result.get("message") or ("已推送到 MeTube 下载队列" if result.get("ok") else "推送 MeTube 失败"),
+        reply_to_message_id=message.id,
     )
 
 

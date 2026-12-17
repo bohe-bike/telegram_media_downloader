@@ -95,6 +95,42 @@ class MeTubeTestCase(unittest.TestCase):
         self.assertEqual(0, res["queued"])
         self.assertIn("Unsupported URL", res["message"])
 
+    def test_bare_ip_port_auto_prepends_http_scheme(self):
+        self.assertEqual("http://192.168.1.10:8081", metube.normalize_base_url("192.168.1.10:8081/"))
+        self.assertEqual("https://yt.example.com", metube.normalize_base_url("https://yt.example.com/"))
+
+        cfg = metube.assign_metube_config(
+            metube.MeTubeConfig(),
+            {"enable": True, "url": "192.168.1.10:8081"},
+        )
+        self.assertEqual("http://192.168.1.10:8081", cfg.url)
+        captured = []
+
+        def fake_urlopen(req, timeout=12.0):
+            captured.append(req)
+            return _FakeResponse(200, json.dumps({"done": [], "queue": []}))
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            conn = metube.check_connection(config=cfg)
+        self.assertTrue(conn["ok"])
+        self.assertEqual("http://192.168.1.10:8081/history", captured[0].full_url)
+
+    def test_extract_external_urls_filters_telegram_links(self):
+        text = (
+            "https://t.me/some_channel/123\n"
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ\n"
+            "看这个 https://youtu.be/abc12345678。\n"
+            "https://telegram.me/foo/1"
+        )
+        urls = metube.extract_external_urls(text)
+        self.assertEqual(
+            ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://youtu.be/abc12345678"],
+            urls,
+        )
+        self.assertTrue(metube.is_known_video_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertTrue(metube.is_known_video_url("https://youtu.be/abc12345678"))
+        self.assertFalse(metube.is_known_video_url("https://example.com/page"))
+
 
 if __name__ == "__main__":
     unittest.main()
