@@ -20,6 +20,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
   const [testingNotify, setTestingNotify] = useState(false)
   const [testingMedia, setTestingMedia] = useState(false)
   const [testingMeTube, setTestingMeTube] = useState(false)
+  const [metubeTestResult, setMetubeTestResult] = useState<{ ok: boolean; message: string } | null>(null)
   const [runningAuto, setRunningAuto] = useState(false)
   const [extractingArchives, setExtractingArchives] = useState(false)
   const [toast, setToast] = useState('')
@@ -82,13 +83,19 @@ export function SettingsPage({ onAuthRequired }: Props) {
   async function handleTestMeTube() {
     if (!settings) return
     setTestingMeTube(true)
+    setMetubeTestResult(null)
     setToast('')
     try {
       const res = await api.testMeTube(settings.metube)
+      setMetubeTestResult({ ok: Boolean(res.ok), message: res.message })
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
-      else setToast('MeTube 连接测试失败')
+      else {
+        const msg = 'MeTube 连接测试失败（请检查地址、端口及容器网络连通性）'
+        setMetubeTestResult({ ok: false, message: msg })
+        setToast(msg)
+      }
     } finally {
       setTestingMeTube(false)
     }
@@ -967,13 +974,25 @@ export function SettingsPage({ onAuthRequired }: Props) {
                 </div>
               </div>
 
+              {metubeTestResult && (
+                <div
+                  className={`alert ${metubeTestResult.ok ? 'alert--ok' : 'alert--err'}`}
+                  style={{ marginBottom: 12, fontSize: 12 }}
+                >
+                  {metubeTestResult.message}
+                </div>
+              )}
+
               <div className="form-row">
-                <label>METUBE_URL // MeTube 服务地址（Docker 同网填 http://metube:8081）</label>
+                <label>METUBE_URL // MeTube 服务地址（填 http://NAS_IP:端口 或 http://metube:8081，填裸 IP:端口 会自动补 http://）</label>
                 <input
                   className="field mono"
                   value={settings.metube.url}
-                  onChange={(e) => patchMeTube('url', e.target.value)}
-                  placeholder="http://metube:8081"
+                  onChange={(e) => {
+                    patchMeTube('url', e.target.value)
+                    setMetubeTestResult(null)
+                  }}
+                  placeholder="http://192.168.1.10:8081 或 http://metube:8081"
                 />
               </div>
 
