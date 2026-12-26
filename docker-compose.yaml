@@ -16,8 +16,17 @@ services:
       # - TDL_AES_KEY=1234123412ABCDEF
       # - TDL_AES_IV=ABCDEF1234123412
     volumes:
+      # 统一父卷挂载示例（推荐）：让 TG 下载、MeTube、X 点赞下载与 PeachVault 处于同一挂载点，支持同卷硬链接秒移
+      # 启用前请将 config.yaml 中 save_path / organize / peach / x_likes 路径同步改为 /data/...
+      # - "/vol2/1000/media:/data"
       # 本地下载目录（建议同时也作为整理备份目录，避免备份上传到网盘）
       - "./downloads:/app/downloads"
+
+      # Peach 0.65 只读挂载示例（启用 Peach 点踩同步与馆藏维护时取消注释）
+      # - "/vol1/1000/peach/data/config.toml:/peach/config.toml:ro"
+      # - "/vol1/1000/peach/data/database:/peach/database:ro"
+      # 可选：读取 Peach 资源同步闲置缓存报告
+      # - "/vol1/1000/peach/data/secrets/auth-token:/run/secrets/peach-token:ro"
 
       # NAS + CloudDrive2 (CD2) 挂载示例：
       # 必须使用 :rslave（或 :rshared），否则容器内无法感知宿主机 CD2 挂载内容
@@ -27,7 +36,7 @@ services:
       # Rclone（如使用 rclone 上传网盘时启用）
       # - "$HOME/.config/rclone:/root/.config/rclone"
 
-      # 配置、历史数据库（log/history.db）、整理规则（log/organize_rules.json）与会话持久化
+      # 配置、历史数据库（log/history.db）、Peach 索引与任务库（log/peach/）、X 去重库（log/x_likes/）与会话持久化
       - "./config.yaml:/app/config.yaml"
       - "./data.yaml:/app/data.yaml"
       - "./log:/app/log"
