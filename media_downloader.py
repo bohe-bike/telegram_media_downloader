@@ -10,7 +10,7 @@ import pyrogram
 from loguru import logger
 from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 
-from module import archive, disk_guard, history_store, notifier, organizer, web_log
+from module import archive, disk_guard, history_store, notifier, organizer, tg_auth, web_log
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
 from module.download_stat import (
@@ -547,6 +547,12 @@ _FAILED_RETRY_CACHE: Dict[Tuple[str, int], Tuple[pyrogram.types.Message, TaskNod
 MAX_FAILED_RETRY_CACHE = 500
 _ACTIVE_CLIENT: Optional[pyrogram.Client] = None
 _CLIENT_AUTH_ERROR: str = ""
+_RUNTIME_STATE: dict = {
+    "client": None,
+    "client_started": False,
+    "bot_started": False,
+    "tasks": [],
+}
 _WEB_TASK_SEQ = 10000
 
 
@@ -1813,9 +1819,87 @@ async def stop_server(client: pyrogram.Client):
     await client.stop()
 
 
+def _new_tg_client() -> HookClient:
+    return HookClient(
+        app.application_name,
+        api_id=app.api_id,
+        api_hash=app.api_hash,
+        proxy=app.proxy,
+        workdir=app.session_file_path,
+        start_timeout=app.start_timeout,
+        no_updates=True,
+    )
+
+
+async def _stop_tg_runtime() -> None:
+    """Stop active Telegram client, bot, and background download tasks cleanly."""
+    global _ACTIVE_CLIENT
+    tasks = list(_RUNTIME_STATE.get("tasks") or [])
+    _RUNTIME_STATE["tasks"] = []
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    if _RUNTIME_STATE.get("bot_started"):
+        _RUNTIME_STATE["bot_started"] = False
+        try:
+            await stop_download_bot()
+        except Exception as exc:
+            logger.warning("stop_download_bot warning: {}", exc)
+
+    client = _RUNTIME_STATE.get("client")
+    was_started = bool(_RUNTIME_STATE.get("client_started"))
+    _RUNTIME_STATE["client"] = None
+    _RUNTIME_STATE["client_started"] = False
+    _ACTIVE_CLIENT = None
+    if was_started and client is not None:
+        try:
+            await stop_server(client)
+        except ConnectionError:
+            pass
+        except Exception as exc:
+            logger.warning("stop_server warning: {}", exc)
+
+
+async def _start_tg_runtime():
+    """Start Telegram client, download workers, auto-sync loop, and optional bot."""
+    global _ACTIVE_CLIENT, _CLIENT_AUTH_ERROR
+    client = _new_tg_client()
+    set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
+    _RUNTIME_STATE["client"] = client
+    await start_server(client)
+    _RUNTIME_STATE["client_started"] = True
+    _ACTIVE_CLIENT = client
+    _CLIENT_AUTH_ERROR = ""
+    tg_auth.set_connected(getattr(client, "me", None))
+    logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
+
+    tasks: List[asyncio.Task] = []
+    tasks.append(app.loop.create_task(download_all_chat(client)))
+    tasks.append(app.loop.create_task(_channel_auto_sync_loop(client)))
+    for _ in range(app.max_download_task):
+        tasks.append(app.loop.create_task(worker(client)))
+    _RUNTIME_STATE["tasks"] = tasks
+
+    if app.bot_token:
+        try:
+            await start_download_bot(app, client, add_download_task, download_chat_task)
+            _RUNTIME_STATE["bot_started"] = True
+        except Exception as exc:
+            logger.warning("start_download_bot failed after client start: {}", exc)
+
+    return getattr(client, "me", None)
+
+
 async def _run_web_only_loop():
     """Keep Web UI, organizer, and MeTube bridge alive when Telegram auth is unavailable."""
     while app.is_running and not app.restart_program:
+        if _ACTIVE_CLIENT is not None:
+            # Telegram client was hot-started via Web UI re-login;
+            # transition seamlessly to the standard runtime loop.
+            await run_until_all_task_finish()
+            return
         if (
             app.config_dirty
             and time.time() - app._last_config_flush >= app.config_flush_interval
@@ -1830,77 +1914,43 @@ async def _run_web_only_loop():
 def main():
     """Main function of the downloader."""
     global _ACTIVE_CLIENT, _CLIENT_AUTH_ERROR
-    tasks = []
-    client_started = False
-    bot_started = False
     _CLIENT_AUTH_ERROR = ""
-    client = HookClient(
-        "media_downloader",
-        api_id=app.api_id,
-        api_hash=app.api_hash,
-        proxy=app.proxy,
-        workdir=app.session_file_path,
-        start_timeout=app.start_timeout,
-        no_updates=True,
-    )
     try:
         app.pre_run()
+        tg_auth.configure(
+            app,
+            app.loop,
+            before_replace=_stop_tg_runtime,
+            after_replace=_start_tg_runtime,
+        )
         init_web(app)
 
-        set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
-
         try:
-            app.loop.run_until_complete(start_server(client))
-            client_started = True
+            app.loop.run_until_complete(_start_tg_runtime())
         except pyrogram.errors.Unauthorized as auth_err:
             _CLIENT_AUTH_ERROR = str(auth_err)
+            tg_auth.set_auth_required(str(auth_err))
             logger.error(
                 "Telegram 会话已失效（{}），已进入仅 Web/整理/MeTube 降级模式；"
-                "不会继续重启循环。如需恢复 Telegram 下载，请稍后移走旧的 "
-                "sessions/media_downloader.session 并重新交互登录。",
+                "可在 Web「系统设置 → Telegram 账号会话」中直接重新登录恢复下载。",
                 auth_err,
             )
             web_log.append_log(
                 "ERROR",
-                f"Telegram 会话已失效（{auth_err}），已进入仅 Web/整理/MeTube 降级模式",
+                f"Telegram 会话已失效（{auth_err}），已进入仅 Web/整理/MeTube 降级模式；可在「系统设置」重新登录",
                 "media_downloader:main",
             )
             app.loop.run_until_complete(_run_web_only_loop())
             return
 
-        _ACTIVE_CLIENT = client
-        logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
-
-        download_all_task = app.loop.create_task(download_all_chat(client))
-        tasks.append(app.loop.create_task(_channel_auto_sync_loop(client)))
-        for _ in range(app.max_download_task):
-            task = app.loop.create_task(worker(client))
-            tasks.append(task)
-
-        if app.bot_token:
-            app.loop.run_until_complete(
-                start_download_bot(app, client, add_download_task, download_chat_task)
-            )
-            bot_started = True
         _exec_loop()
     except KeyboardInterrupt:
         logger.info(_t("KeyboardInterrupt"))
     except Exception as e:
         logger.exception("{}", e)
     finally:
-        _ACTIVE_CLIENT = None
         app.is_running = False
-        if bot_started:
-            app.loop.run_until_complete(stop_download_bot())
-        if client_started:
-            try:
-                app.loop.run_until_complete(stop_server(client))
-            except ConnectionError:
-                pass
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            app.loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+        app.loop.run_until_complete(_stop_tg_runtime())
         logger.info(_t("Stopped!"))
         # check_for_updates(app.proxy)
         logger.info(f"{_t('update config')}......")

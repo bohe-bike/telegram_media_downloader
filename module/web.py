@@ -37,6 +37,7 @@ from module import (
     metube,
     notifier,
     organizer,
+    tg_auth,
     web_log,
 )
 from module.app import Application, ChatDownloadConfig
@@ -341,6 +342,7 @@ def get_download_speed():
         download_state="continue" if is_paused else "pause",
         is_paused=is_paused,
         disk=disk_guard.get_disk_status(),
+        tg_auth=tg_auth.get_summary(),
     )
 
 
@@ -1736,6 +1738,52 @@ def metube_add():
         folder=payload.get("folder") if "folder" in payload else None,
     )
     return jsonify(result), (200 if result["ok"] else 400)
+
+
+@_flask_app.route("/tg_auth_status", methods=["GET"])
+@login_required
+def tg_auth_status():
+    """Return current Telegram account session / web re-login state."""
+    return jsonify(tg_auth.get_status())
+
+
+@_flask_app.route("/tg_auth_send_code", methods=["POST"])
+@login_required
+def tg_auth_send_code():
+    """Start web-based Telegram login by requesting a verification code."""
+    payload = request.get_json(silent=True) or {}
+    phone_number = str(payload.get("phone_number") or "").strip()
+    result = tg_auth.send_code(phone_number)
+    return jsonify(result), (200 if result.get("ok") else 400)
+
+
+@_flask_app.route("/tg_auth_sign_in", methods=["POST"])
+@login_required
+def tg_auth_sign_in():
+    """Submit Telegram verification code for the pending web login."""
+    payload = request.get_json(silent=True) or {}
+    code = str(payload.get("code") or "").strip()
+    result = tg_auth.sign_in(code)
+    status_code = 200 if (result.get("ok") or result.get("need_password")) else 400
+    return jsonify(result), status_code
+
+
+@_flask_app.route("/tg_auth_password", methods=["POST"])
+@login_required
+def tg_auth_password():
+    """Submit Telegram 2FA cloud password for the pending web login."""
+    payload = request.get_json(silent=True) or {}
+    password = str(payload.get("password") or "")
+    result = tg_auth.submit_password(password)
+    return jsonify(result), (200 if result.get("ok") else 400)
+
+
+@_flask_app.route("/tg_auth_cancel", methods=["POST"])
+@login_required
+def tg_auth_cancel():
+    """Cancel any pending web-based Telegram login flow."""
+    result = tg_auth.cancel()
+    return jsonify(result), (200 if result.get("ok") else 400)
 
 
 @_flask_app.route("/run_auto_organize_now", methods=["POST"])
