@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from .classifier import (
     IMAGE_EXTS,
+    INBOX,
     VIDEO_CATEGORIES,
     VIDEO_EXTS,
     build_plans,
@@ -30,10 +31,12 @@ from .config import PeachConfig, resolve_mounts
 from .file_index import FileIndex
 from .inbox import (
     VALID_ANIME_SUBCATEGORIES,
+    VALID_CONFLICT_POLICIES,
     VALID_TARGET_MODES,
     VALID_VIEWS,
     _group_key_for_item,
     build_inbox_groups_payload,
+    build_inbox_move_plans,
     extract_inbox_thumbnail,
     resolve_group_item_ids,
     resolve_inbox_item_file,
@@ -303,6 +306,8 @@ class PeachService:
             "organize": self.organize,
             "clean-tags": self.clean_tags,
             "cleanup": self.clean_media,
+            "inbox": self.scan_inbox,
+            "inbox-execute": self.execute_inbox,
         }
         self._initialized = True
 
@@ -1722,67 +1727,316 @@ class PeachService:
         return {"ok": True, "draft": safe}
 
     def preview_inbox(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        target_dir = self._require_library_root()
         safe_view = str((body or {}).get("view") or "dir")
         if safe_view not in VALID_VIEWS:
             safe_view = "dir"
+        raw_policy = str((body or {}).get("conflict_policy") or "skip").strip().lower()
+        safe_policy = raw_policy if raw_policy in VALID_CONFLICT_POLICIES else "skip"
+        allow_conflicts = bool((body or {}).get("allow_conflicts", False))
         version, _, _, items = self.task_store.load_inbox_snapshot()
         draft = self.task_store.get_inbox_draft()
-        selected_item_ids = resolve_selected_item_ids(items, draft)
-        excluded_items = set(str(x) for x in (draft.get("excluded_items") or []))
-        deferred_items = set(str(x) for x in (draft.get("deferred_items") or []))
-        item_overrides = dict(draft.get("item_overrides") or {})
-        base_choice = dict(draft.get("target_choice") or {})
 
-        rows: List[Dict[str, Any]] = []
-        seen_ids: Set[str] = set()
-        companion_total = 0
-        conflict_total = 0
-        digest = hashlib.sha256()
-
-        for it in items:
-            iid = str(it["item_id"])
-            if iid in seen_ids or iid in excluded_items or iid in deferred_items:
-                continue
-            has_override = iid in item_overrides
-            if iid not in selected_item_ids and not has_override:
-                continue
-            seen_ids.add(iid)
-            choice = dict(item_overrides[iid]) if has_override else base_choice
-            dst_rel, reason = suggest_target_rel_path(it, choice)
-            comps = list(it.get("companions") or [])
-            companion_total += len(comps)
-            if it.get("is_conflict"):
-                conflict_total += 1
-            digest.update(
-                f"{iid}\0{it.get('dev')}\0{it.get('ino')}\0{it.get('size')}\0{it.get('mtime_ns')}\0{dst_rel}\0".encode("utf-8")
-            )
-            rows.append({
-                "item_id": iid,
-                "src_rel": f"04_待整理_Inbox/{it.get('rel_path')}",
-                "dst_rel": dst_rel,
-                "reason": reason,
-                "companions": comps,
-                "shared_companions": list(it.get("shared_companions") or []),
-                "is_conflict": bool(it.get("is_conflict")),
-                "conflict_reason": it.get("conflict_reason", ""),
-                "move_mode": "fast",
-            })
-
-        return {
-            "version": version,
-            "preview_id": digest.hexdigest(),
+        _, summary, locked_entries = build_inbox_move_plans(
+            target_dir,
+            items,
+            draft,
+            view=safe_view,
+            conflict_policy=safe_policy,
+            allow_conflicts=allow_conflicts,
+        )
+        summary["version"] = version
+        options = {
             "view": safe_view,
-            "video_count": len(rows),
-            "companion_count": companion_total,
-            "conflict_count": conflict_total,
-            "excluded_count": len(excluded_items),
-            "deferred_count": len(deferred_items),
-            "read_only": True,
-            "execution_enabled": False,
-            "notice": "当前为 P0-A 只读分拣阶段：已生成路径预览，未写入或移动任何媒体文件；确认分组效果后接入 P0-B 执行与回滚。",
-            "items": rows[:300],
-            "truncated": len(rows) > 300,
+            "conflict_policy": safe_policy,
+            "allow_conflicts": allow_conflicts,
         }
+        self.task_store.save_preview(
+            slot="inbox",
+            task_id="",
+            preview_id=summary["preview_id"],
+            scope_key=json.dumps(options, ensure_ascii=False, sort_keys=True),
+            options=options,
+            index_versions=self.file_index.get_root_versions(),
+            rules_version="",
+            summary=summary,
+            items=locked_entries,
+        )
+        return summary
+
+    def execute_inbox(
+        self,
+        body: Dict[str, Any],
+        progress: ScanProgress | None = None,
+        *,
+        task_id: str = "",
+    ) -> Dict[str, Any]:
+        progress = progress or ScanProgress()
+        target_dir = self._require_library_root()
+        lib_root = target_dir.resolve()
+        preview_id = str((body or {}).get("preview_id") or "").strip()
+        if not preview_id:
+            raise ValueError("请先生成待整理移动预览后再执行")
+
+        existing_exec = self.task_store.get_inbox_execution(preview_id)
+        if existing_exec is not None:
+            if existing_exec.get("status") == "failed":
+                return {
+                    "already_executed": True,
+                    "preview_id": preview_id,
+                    "task_id": existing_exec.get("task_id", ""),
+                    "status": "failed",
+                    "error": "该预览上次执行异常中断，请先刷新并检查回滚记录后重新预览",
+                }
+            return {
+                "already_executed": True,
+                "reused": existing_exec.get("status") == "running",
+                "preview_id": preview_id,
+                "task_id": existing_exec.get("task_id", ""),
+                "status": existing_exec.get("status", ""),
+                "result": existing_exec.get("result"),
+            }
+
+        saved = self.task_store.get_preview("inbox", include_items=True)
+        if saved is None or saved.get("stale") or saved.get("preview_id") != preview_id:
+            raise PreviewChanged("待整理预览已过期或发生变化，请重新预览")
+
+        locked_entries = list(saved.get("items") or [])
+        if not locked_entries:
+            raise ValueError("当前预览没有可执行的视频")
+
+        claimed, race_exec = self.task_store.claim_inbox_execution(preview_id, task_id)
+        if not claimed:
+            return {
+                "already_executed": True,
+                "reused": bool(race_exec and race_exec.get("status") == "running"),
+                "preview_id": preview_id,
+                "task_id": race_exec.get("task_id", "") if race_exec else "",
+                "status": race_exec.get("status", "") if race_exec else "",
+                "result": race_exec.get("result") if race_exec else None,
+            }
+
+        try:
+            plans: List[MovePlan] = []
+            group_records: List[Dict[str, Any]] = []
+            reserved_dsts: Set[Path] = set()
+            skipped_groups = 0
+            verify_errors: List[str] = []
+
+            for entry in locked_entries:
+                iid = str(entry.get("item_id") or "")
+                rel_path = str(entry.get("rel_path") or "")
+                dst_rel = str(entry.get("dst_rel") or "").replace("\\", "/").strip("/")
+                category = str(entry.get("category") or "")
+                if not iid or not rel_path or not dst_rel or category not in VIDEO_CATEGORIES or category == INBOX:
+                    skipped_groups += 1
+                    group_records.append({"item_id": iid, "status": "skipped", "reason": "锁定条目路径非法"})
+                    continue
+                try:
+                    video_src = resolve_inbox_item_file(lib_root, {"rel_path": rel_path})
+                    v_st = video_src.stat(follow_symlinks=False)
+                except (OSError, ValueError) as exc:
+                    skipped_groups += 1
+                    msg = f"{rel_path}: 源文件不可用（{exc}）"
+                    verify_errors.append(msg)
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": msg})
+                    continue
+
+                if (
+                    str(v_st.st_dev) != str(entry.get("dev") or "")
+                    or str(v_st.st_ino) != str(entry.get("ino") or "")
+                    or int(v_st.st_size) != int(entry.get("size") or 0)
+                    or int(v_st.st_mtime_ns) != int(entry.get("mtime_ns") or 0)
+                ):
+                    skipped_groups += 1
+                    msg = f"{rel_path}: 执行前检测到文件身份变化，已跳过"
+                    verify_errors.append(msg)
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": msg})
+                    continue
+
+                video_dst = lib_root / dst_rel
+                if not video_dst.parent.resolve().is_relative_to(lib_root):
+                    skipped_groups += 1
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": "目标路径超出媒体库范围"})
+                    continue
+
+                comp_tuples: List[Tuple[Path, Path, int, int]] = []
+                comp_err = ""
+                for cp_entry in (entry.get("companions") or []):
+                    cp_rel = str(cp_entry.get("rel_path") or "")
+                    cp_dst_rel = str(cp_entry.get("dst_rel") or "").replace("\\", "/").strip("/")
+                    try:
+                        cp_src = resolve_inbox_item_file(lib_root, {"rel_path": cp_rel})
+                        cp_st = cp_src.stat(follow_symlinks=False)
+                    except (OSError, ValueError) as exc:
+                        comp_err = f"配套文件不可用（{cp_rel}）: {exc}"
+                        break
+                    if (
+                        str(cp_st.st_dev) != str(cp_entry.get("dev") or "")
+                        or str(cp_st.st_ino) != str(cp_entry.get("ino") or "")
+                        or int(cp_st.st_size) != int(cp_entry.get("size") or 0)
+                        or int(cp_st.st_mtime_ns) != int(cp_entry.get("mtime_ns") or 0)
+                    ):
+                        comp_err = f"配套文件身份变化（{cp_rel}），已整组跳过"
+                        break
+                    cp_dst = lib_root / cp_dst_rel
+                    if not cp_dst.parent.resolve().is_relative_to(lib_root):
+                        comp_err = f"配套目标路径越界（{cp_dst_rel}）"
+                        break
+                    comp_tuples.append((cp_src, cp_dst, int(cp_st.st_size), int(cp_st.st_mtime_ns)))
+
+                if comp_err:
+                    skipped_groups += 1
+                    verify_errors.append(f"{rel_path}: {comp_err}")
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": comp_err})
+                    continue
+
+                group_dsts = [video_dst, *(d for _, d, _, _ in comp_tuples)]
+                if any(d in reserved_dsts or os.path.lexists(d) for d in group_dsts):
+                    skipped_groups += 1
+                    msg = f"{rel_path}: 执行前目标出现同名文件，已整组跳过"
+                    verify_errors.append(msg)
+                    group_records.append({"item_id": iid, "status": "skipped", "reason": msg})
+                    continue
+
+                reserved_dsts.update(group_dsts)
+                src_hint = entry.get("source_hint") if isinstance(entry.get("source_hint"), dict) else {}
+                reason = str(entry.get("reason") or "待整理工作台人工归档")
+                detected_code = str(entry.get("detected_code") or "")
+                g_key = str(video_src)
+                plans.append(MovePlan(
+                    src=video_src,
+                    dst=video_dst,
+                    category=category,
+                    reason=reason,
+                    detected_code=detected_code,
+                    status="PLANNED",
+                    size=int(v_st.st_size),
+                    mtime_ns=int(v_st.st_mtime_ns),
+                    video_group=g_key,
+                    manual_override=True,
+                    source_origin="inbox",
+                    source_hint=src_hint,
+                ))
+                for cp_src, cp_dst, cp_size, cp_mtime in comp_tuples:
+                    plans.append(MovePlan(
+                        src=cp_src,
+                        dst=cp_dst,
+                        category=category,
+                        reason="随主视频整组移动",
+                        detected_code=detected_code,
+                        status="PLANNED",
+                        size=cp_size,
+                        mtime_ns=cp_mtime,
+                        video_group=g_key,
+                        manual_override=True,
+                        source_origin="inbox",
+                        source_hint=src_hint,
+                    ))
+                group_records.append({
+                    "item_id": iid,
+                    "src": str(video_src),
+                    "dst": str(video_dst),
+                    "dst_rel": dst_rel,
+                    "status": "pending",
+                })
+
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            undo_path = self.data_dir / f"undo_log_codes_{ts}.csv"
+            progress.stage = "移动待整理文件"
+            moved = 0
+            failed = 0
+            exec_errors: List[str] = []
+            if plans:
+                moved, failed, exec_errors, _ = execute_plans(
+                    plans,
+                    undo_path,
+                    cleanup_empty_subdirs=False,
+                    protected_roots=[lib_root / INBOX],
+                    progress=progress,
+                    file_index=self.file_index,
+                    task_store=self.task_store,
+                    task_id=task_id,
+                    batch_origin="inbox",
+                )
+            stopped_early = progress.is_cancelled()
+
+            moved_item_ids: List[str] = []
+            succeeded_groups = 0
+            failed_groups = 0
+            for gr in group_records:
+                if gr["status"] != "pending":
+                    continue
+                src_p = Path(gr["src"])
+                dst_p = Path(gr["dst"])
+                if not src_p.exists() and dst_p.exists():
+                    gr["status"] = "succeeded"
+                    moved_item_ids.append(str(gr["item_id"]))
+                    succeeded_groups += 1
+                elif stopped_early and src_p.exists():
+                    gr["status"] = "skipped"
+                    gr["reason"] = "已按取消请求安全停止，保留在原位置"
+                    skipped_groups += 1
+                else:
+                    gr["status"] = "failed"
+                    failed_groups += 1
+
+            # 从待整理快照和草稿中移除已移出条目，避免再次误勾选
+            if moved_item_ids:
+                moved_set = set(moved_item_ids)
+                self.task_store.remove_inbox_items(moved_item_ids)
+                cur_draft = self.task_store.get_inbox_draft()
+                cur_draft["selected_items"] = [x for x in (cur_draft.get("selected_items") or []) if str(x) not in moved_set]
+                cur_draft["excluded_items"] = [x for x in (cur_draft.get("excluded_items") or []) if str(x) not in moved_set]
+                cur_draft["deferred_items"] = [x for x in (cur_draft.get("deferred_items") or []) if str(x) not in moved_set]
+                ov = dict(cur_draft.get("item_overrides") or {})
+                for mid in moved_set:
+                    ov.pop(mid, None)
+                cur_draft["item_overrides"] = ov
+                if not cur_draft["selected_items"]:
+                    cur_draft["selected_groups"] = []
+                self.task_store.save_inbox_draft(cur_draft)
+
+            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "inbox"])
+            all_errors = verify_errors + exec_errors
+            resp: Dict[str, Any] = {
+                "mode": "EXECUTE",
+                "preview_id": preview_id,
+                "origin": "inbox",
+                "moved": moved,
+                "failed": failed,
+                "succeeded_groups": succeeded_groups,
+                "skipped_groups": skipped_groups,
+                "failed_groups": failed_groups,
+                "planned": len(plans),
+                "undo_log": str(undo_path) if moved > 0 else "",
+                "undo_log_name": undo_path.name if moved > 0 else "",
+                "fast_moves": progress.fast_moves,
+                "copy_moves": progress.copy_moves,
+                "archived_bytes": progress.archived_bytes,
+                "copied_bytes": progress.copied_bytes,
+                "errors": all_errors[:50],
+                "groups": group_records[:300],
+            }
+            if stopped_early:
+                resp["stopped_early"] = True
+                resp["unprocessed"] = max(0, len(group_records) - succeeded_groups - failed_groups)
+
+            final_status = "cancelled" if stopped_early else "completed"
+            self.task_store.update_inbox_execution(
+                preview_id,
+                status=final_status,
+                undo_log_name=undo_path.name if moved > 0 else "",
+                result=resp,
+            )
+            self.record_log(
+                f"[待整理执行] 成功 {succeeded_groups} 组（{moved} 个文件），跳过 {skipped_groups} 组，失败 {failed_groups} 组"
+                + ("（已按请求提前停止）" if stopped_early else "")
+            )
+            return resp
+        except Exception:
+            self.task_store.update_inbox_execution(preview_id, status="failed")
+            raise
 
     def get_inbox_item_video_path(self, item_id: str) -> Path:
         target_dir = self._require_library_root()

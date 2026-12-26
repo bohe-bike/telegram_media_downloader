@@ -22,8 +22,13 @@ from module.peach.inbox import (
     suggest_target_rel_path,
 )
 from module.peach.routes import SCAN_ACTION_METHODS, dispatch_scan_action
-from module.peach.service import PeachService
-from module.peach.transfer import ScanProgress
+from module.peach.service import PeachService, PreviewChanged
+from module.peach.transfer import (
+    ScanProgress,
+    reconcile_interrupted_moves,
+    reconcile_interrupted_undos,
+    review_archived_codes,
+)
 
 
 def _touch(path: Path, data: bytes = b"video-data") -> Path:
@@ -287,9 +292,10 @@ class PeachInboxTests(unittest.TestCase):
                 self.assertEqual(gp["counts"]["excluded"], 1, f"view={v}")
                 pv = svc2.preview_inbox({"view": v})
                 self.assertEqual(pv["video_count"], 17, f"view={v}")
+                self.assertEqual(pv["planned_video_count"], 17, f"view={v}")
                 self.assertEqual(pv["companion_count"], 17, f"view={v}")
-                self.assertTrue(pv["read_only"])
-                self.assertFalse(pv["execution_enabled"])
+                self.assertFalse(pv["read_only"])
+                self.assertTrue(pv["execution_enabled"])
                 preview_ids.add(pv["preview_id"])
             self.assertEqual(len(preview_ids), 1)
 
@@ -379,6 +385,330 @@ class PeachInboxTests(unittest.TestCase):
                 self.assertEqual(t1, (fake_jpg, "image/jpeg"))
                 self.assertEqual(t2, (fake_jpg, "image/jpeg"))
                 self.assertEqual(run_mock.call_count, 1)
+
+    def test_p0b_execute_frozen_override_metadata_and_undo_to_inbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            for idx in range(1, 19):
+                _touch(inbox / "mixed_src" / f"@alice {idx:02d}.mp4", f"vid-{idx}".encode("utf-8"))
+                _touch(inbox / "mixed_src" / f"@alice {idx:02d}.zh.srt", f"srt-{idx}".encode("utf-8"))
+                _touch(inbox / "mixed_src" / f"@alice {idx:02d}-poster.jpg", f"img-{idx}".encode("utf-8"))
+                _touch(inbox / "mixed_src" / f"@alice {idx:02d}.nfo", f"<movie><title>T{idx}</title></movie>".encode("utf-8"))
+
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+
+            # 给第 2 部预设一条旧 archive_metadata（验证保留来源并升级 manual_override，回滚后恢复原 manual_override=False）
+            prior_video = (inbox / "mixed_src" / "@alice 02.mp4").resolve()
+            pst = prior_video.stat()
+            svc.task_store.record_archive_metadata(
+                current_path=str(prior_video),
+                original_path=str(base / "tg_dl" / "@alice 02.mp4"),
+                source_tag="tg",
+                channel_folder="chanA",
+                source_name="@orig",
+                extra_hint="legacy caption",
+                detected_code="",
+                category=INBOX,
+                reason="old reason",
+                manual_override=False,
+                dst_dev=str(pst.st_dev),
+                dst_ino=str(pst.st_ino),
+                dst_size=int(pst.st_size),
+                dst_mtime_ns=int(pst.st_mtime_ns),
+            )
+
+            acc_groups = svc.get_inbox_groups(view="account")["groups"]
+            gkey = acc_groups[0]["group_key"]
+            items = svc.get_inbox_items(view="account", group_key=gkey, offset=0, limit=50)["items"]
+            by_name = {it["filename"]: it for it in items}
+            excluded_id = by_name["@alice 01.mp4"]["item_id"]
+            override_id = by_name["@alice 03.mp4"]["item_id"]
+
+            svc.save_inbox_draft({
+                "selected_groups": [gkey],
+                "excluded_items": [excluded_id],
+                "item_overrides": {
+                    override_id: {
+                        "category": ANIMATION,
+                        "mode": "keep_collection",
+                        "subcategory": "MMD",
+                        "folder_name": "manual_mmd",
+                    }
+                },
+                "target_choice": {
+                    "category": SOCIAL,
+                    "mode": "split_by_account",
+                    "source": "",
+                    "subcategory": "",
+                    "folder_name": "",
+                },
+            })
+            pv = svc.preview_inbox({"view": "account", "conflict_policy": "skip"})
+            self.assertEqual(pv["planned_video_count"], 17)
+            self.assertEqual(pv["companion_count"], 51)
+            self.assertTrue(pv["execution_enabled"])
+
+            # 预览后新增第 19 部，执行冻结预览不得卷入第 19 部或被排除的第 1 部
+            new_19 = _touch(inbox / "mixed_src" / "@alice 19.mp4", b"vid-19")
+            res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="exec-1")
+            self.assertEqual(res["succeeded_groups"], 17)
+            self.assertEqual(res["moved"], 68)
+            self.assertEqual(res["failed_groups"], 0)
+            self.assertTrue(res["undo_log_name"].startswith("undo_log_codes_"))
+            self.assertTrue((inbox / "mixed_src" / "@alice 01.mp4").exists())
+            self.assertTrue(new_19.exists())
+            self.assertTrue((inbox / "mixed_src").is_dir())
+
+            # 重复提交同 preview_id 返回 already_executed，不会再次移动
+            dup_res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="exec-2")
+            self.assertTrue(dup_res["already_executed"])
+
+            # 验证默认未知平台落入 其他来源，且单片覆盖进入 03_动漫_3D/MMD/manual_mmd
+            moved_02 = (lib / SOCIAL / UNKNOWN_PLATFORM_DIR / "@alice" / "@alice 02.mp4").resolve()
+            moved_03 = (lib / ANIMATION / "MMD" / "manual_mmd" / "@alice 03.mp4").resolve()
+            moved_04 = (lib / SOCIAL / UNKNOWN_PLATFORM_DIR / "@alice" / "@alice 04.mp4").resolve()
+            self.assertTrue(moved_02.exists())
+            self.assertTrue(moved_02.with_name("@alice 02.zh.srt").exists())
+            self.assertTrue(moved_03.exists())
+            self.assertTrue(moved_04.exists())
+
+            # 验证旧元数据保留来源并标 manual_override=True，原无记录项新建并标 manual_override=True
+            meta_02 = svc.task_store.get_archive_metadata(str(moved_02))
+            self.assertIsNotNone(meta_02)
+            self.assertTrue(meta_02["manual_override"])
+            self.assertEqual(meta_02["source_tag"], "tg")
+            self.assertEqual(meta_02["channel_folder"], "chanA")
+            self.assertEqual(meta_02["source_name"], "@orig")
+            self.assertEqual(meta_02["extra_hint"], "legacy caption")
+
+            meta_04 = svc.task_store.get_archive_metadata(str(moved_04))
+            self.assertIsNotNone(meta_04)
+            self.assertTrue(meta_04["manual_override"])
+
+            # 再次归档复核不会推翻人工决定
+            review_plans = review_archived_codes(
+                svc.data_dir,
+                svc._fallback_source_root(),
+                lib,
+                ScanProgress(),
+                task_store=svc.task_store,
+            )
+            review_srcs = {p.src.resolve() for p in review_plans}
+            self.assertNotIn(moved_02, review_srcs)
+            self.assertNotIn(moved_03, review_srcs)
+            self.assertNotIn(moved_04, review_srcs)
+
+            # 回滚列表标记来源为 inbox
+            undo_info = svc.get_undo_logs()
+            log_name = res["undo_log_name"]
+            self.assertIn(log_name, undo_info["logs"])
+            self.assertEqual(undo_info["statuses"][log_name]["origin"], "inbox")
+
+            # 执行回滚：全部 17 部 + 配套回到原 04_待整理_Inbox（未注册 04 为外部下载根）
+            self.assertNotIn(inbox.resolve(), svc.allowed_rollback_roots())
+            undo_res = svc.run_undo_log(log_name)
+            self.assertEqual(undo_res["failed"], 0)
+            self.assertEqual(undo_res["restored"], 68)
+            self.assertEqual(undo_res["status"], "completed")
+            self.assertTrue(prior_video.exists())
+            self.assertTrue((inbox / "mixed_src" / "@alice 03.nfo").exists())
+
+            # 回滚后：原有 metadata 恢复为 manual_override=False 且保留来源；新建 metadata 被清理
+            restored_02 = svc.task_store.get_archive_metadata(str(prior_video))
+            self.assertIsNotNone(restored_02)
+            self.assertFalse(restored_02["manual_override"])
+            self.assertEqual(restored_02["source_tag"], "tg")
+            self.assertEqual(restored_02["extra_hint"], "legacy caption")
+            self.assertIsNone(svc.task_store.get_archive_metadata(str((inbox / "mixed_src" / "@alice 04.mp4").resolve())))
+
+    def test_p0b_conflict_skip_rename_and_shared_companions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            # 构造目标同名冲突 + 复合后缀旁车
+            _touch(inbox / "cdir" / "dup.mp4", b"new-video")
+            _touch(inbox / "cdir" / "dup.zh.srt", b"new-srt")
+            _touch(inbox / "cdir" / "dup.nfo", b"<new/>")
+            _touch(inbox / "cdir" / "dup-poster.jpg", b"new-img")
+            old_vid = _touch(lib / SOCIAL / UNKNOWN_PLATFORM_DIR / "cdir" / "dup.mp4", b"old-video")
+            old_nfo = _touch(lib / SOCIAL / UNKNOWN_PLATFORM_DIR / "cdir" / "dup.nfo", b"<old/>")
+
+            # 共用旁车冲突组
+            _touch(inbox / "amb" / "same.mp4", b"v1")
+            _touch(inbox / "amb" / "same.mkv", b"v2")
+            _touch(inbox / "amb" / "same.nfo", b"<shared/>")
+
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            svc.save_inbox_draft({
+                "selected_groups": ["dir::cdir", "dir::amb"],
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "", "subcategory": "", "folder_name": ""},
+            })
+
+            # 1) 默认 skip + allow_conflicts=False：两类都不移动
+            pv_skip = svc.preview_inbox({"view": "dir", "conflict_policy": "skip", "allow_conflicts": False})
+            self.assertEqual(pv_skip["planned_video_count"], 0)
+            self.assertFalse(pv_skip["execution_enabled"])
+
+            # 2) rename + allow_conflicts=False：dup 整组同后缀改名为 _1，amb 仍保留为 REVIEW
+            pv_ren = svc.preview_inbox({"view": "dir", "conflict_policy": "rename", "allow_conflicts": False})
+            self.assertEqual(pv_ren["planned_video_count"], 1)
+            self.assertEqual(pv_ren["skipped_video_count"], 2)
+            res_ren = svc.execute_inbox({"preview_id": pv_ren["preview_id"]}, ScanProgress(), task_id="ren-1")
+            self.assertEqual(res_ren["succeeded_groups"], 1)
+            self.assertEqual(old_vid.read_bytes(), b"old-video")
+            self.assertEqual(old_nfo.read_bytes(), b"<old/>")
+            dst_dir = lib / SOCIAL / UNKNOWN_PLATFORM_DIR / "cdir"
+            self.assertEqual((dst_dir / "dup_1.mp4").read_bytes(), b"new-video")
+            self.assertEqual((dst_dir / "dup_1.zh.srt").read_bytes(), b"new-srt")
+            self.assertEqual((dst_dir / "dup_1.nfo").read_bytes(), b"<new/>")
+            self.assertEqual((dst_dir / "dup_1-poster.jpg").read_bytes(), b"new-img")
+            self.assertTrue((inbox / "amb" / "same.mp4").exists())
+            self.assertTrue((inbox / "amb" / "same.nfo").exists())
+
+            # 回滚 rename 组，恢复原名且不覆盖目标旧文件
+            u_res = svc.run_undo_log(res_ren["undo_log_name"])
+            self.assertEqual(u_res["failed"], 0)
+            self.assertEqual(u_res["restored"], 4)
+            self.assertEqual((inbox / "cdir" / "dup.mp4").read_bytes(), b"new-video")
+            self.assertEqual((inbox / "cdir" / "dup.zh.srt").read_bytes(), b"new-srt")
+            self.assertEqual(old_vid.read_bytes(), b"old-video")
+
+            # 3) allow_conflicts=True 处理 amb：主视频移出，共用旁车 same.nfo 留在 04 不被抢占
+            svc.scan_inbox({}, ScanProgress())
+            svc.save_inbox_draft({"selected_groups": ["dir::amb"]})
+            pv_amb = svc.preview_inbox({"view": "dir", "conflict_policy": "skip", "allow_conflicts": True})
+            self.assertEqual(pv_amb["planned_video_count"], 2)
+            self.assertEqual(pv_amb["companion_count"], 0)
+            res_amb = svc.execute_inbox({"preview_id": pv_amb["preview_id"]}, ScanProgress(), task_id="amb-1")
+            self.assertEqual(res_amb["succeeded_groups"], 2)
+            self.assertTrue((inbox / "amb" / "same.nfo").exists())
+
+    def test_p0b_crash_recovery_swapped_file_and_cancel_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            _touch(inbox / "g1" / "one.mp4", b"one")
+            _touch(inbox / "g1" / "one.nfo", b"<one/>")
+            _touch(inbox / "g2" / "two.mp4", b"two")
+            _touch(inbox / "g2" / "two.nfo", b"<two/>")
+
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            svc.save_inbox_draft({
+                "selected_groups": ["dir::g1", "dir::g2"],
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "", "subcategory": "", "folder_name": ""},
+            })
+            pv = svc.preview_inbox({"view": "dir"})
+
+            # 预览后替换 g2 文件内容，验证执行前身份校验跳过被替换组而不影响 g1
+            _touch(inbox / "g2" / "two.mp4", b"two-replaced-different")
+            res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="swap-1")
+            self.assertEqual(res["succeeded_groups"], 1)
+            self.assertEqual(res["skipped_groups"], 1)
+            self.assertTrue((inbox / "g2" / "two.mp4").exists())
+            self.assertTrue((lib / SOCIAL / UNKNOWN_PLATFORM_DIR / "g1" / "one.mp4").exists())
+
+            # 模拟待整理正向移动中断（已 published，未写 CSV/metadata），验证重启恢复补齐 manual_override=True
+            crash_src = _touch(inbox / "g3" / "crash.mp4", b"crash")
+            crash_dst = lib / SOCIAL / UNKNOWN_PLATFORM_DIR / "g3" / "crash.mp4"
+            crash_dst.parent.mkdir(parents=True, exist_ok=True)
+            s_st = crash_src.stat()
+            os.replace(crash_src, crash_dst)
+            d_st = crash_dst.stat()
+            crash_log = svc.data_dir / "undo_log_codes_20261226_235959_000001.csv"
+            crash_log.parent.mkdir(parents=True, exist_ok=True)
+            svc.task_store.journal_intent(
+                "crash-task", 1,
+                src=str(crash_src), dst=str(crash_dst),
+                src_dev=str(s_st.st_dev), src_ino=str(s_st.st_ino),
+                src_size=int(s_st.st_size), src_mtime_ns=int(s_st.st_mtime_ns),
+                undo_log=str(crash_log), group_key="fwd-crash",
+                meta={
+                    "detected_code": "",
+                    "category": SOCIAL,
+                    "reason": "inbox manual",
+                    "is_code_review": True,
+                    "manual_override": True,
+                    "source_origin": "inbox",
+                    "create_if_missing": True,
+                    "had_prev_meta": True,
+                    "prev_meta": None,
+                },
+            )
+            svc.task_store.journal_update(
+                "crash-task", 1,
+                stage="published", move_mode="fast",
+                dst_dev=str(d_st.st_dev), dst_ino=str(d_st.st_ino),
+                dst_size=int(d_st.st_size), dst_mtime_ns=int(d_st.st_mtime_ns),
+            )
+            reconcile_interrupted_moves(svc.task_store, svc.file_index)
+            reconcile_interrupted_undos(svc.data_dir, svc.task_store, svc.file_index)
+            crash_meta = svc.task_store.get_archive_metadata(str(crash_dst.resolve()))
+            self.assertIsNotNone(crash_meta)
+            self.assertTrue(crash_meta["manual_override"])
+            u_crash = svc.run_undo_log(crash_log.name)
+            self.assertEqual(u_crash["restored"], 1)
+            self.assertEqual(u_crash["failed"], 0)
+            self.assertIsNone(svc.task_store.get_archive_metadata(str(crash_src.resolve())))
+
+            # 验证失效预览不可执行
+            with self.assertRaises(PreviewChanged):
+                svc.execute_inbox({"preview_id": "inbox-stale-id"}, ScanProgress(), task_id="stale-1")
+
+    def test_p0b_cancel_finishes_current_group_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            _touch(inbox / "c1" / "a.mp4", b"a")
+            _touch(inbox / "c1" / "a.nfo", b"<a/>")
+            _touch(inbox / "c2" / "b.mp4", b"b")
+            _touch(inbox / "c2" / "b.nfo", b"<b/>")
+
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            svc.save_inbox_draft({
+                "selected_groups": ["dir::c1", "dir::c2"],
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "", "subcategory": "", "folder_name": ""},
+            })
+            pv = svc.preview_inbox({"view": "dir"})
+
+            import threading
+            cancel_ev = threading.Event()
+            prog = ScanProgress(cancel_event=cancel_ev)
+            orig_touch = prog.touch
+
+            def _cancel_after_first_move(copied_delta: int = 0) -> None:
+                orig_touch(copied_delta)
+                if prog.succeeded_files >= 2:
+                    cancel_ev.set()
+
+            prog.touch = _cancel_after_first_move  # type: ignore[method-assign]
+            res = svc.execute_inbox({"preview_id": pv["preview_id"]}, prog, task_id="cancel-1")
+            self.assertTrue(res.get("stopped_early"))
+            self.assertEqual(res["succeeded_groups"], 1)
+            self.assertEqual(res["moved"], 2)
+            # 第二组保持完整未拆散
+            self.assertTrue((inbox / "c2" / "b.mp4").exists())
+            self.assertTrue((inbox / "c2" / "b.nfo").exists())
+            # 可回滚第一组
+            u_res = svc.run_undo_log(res["undo_log_name"])
+            self.assertEqual(u_res["restored"], 2)
+            self.assertEqual(u_res["failed"], 0)
 
 
 if __name__ == "__main__":

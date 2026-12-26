@@ -33,7 +33,9 @@ import type {
   OrganizeRules,
   OrganizeRuleType,
   PeachCategory,
+  PeachInboxConflictPolicy,
   PeachInboxDraft,
+  PeachInboxExecuteResponse,
   PeachInboxGroupsResponse,
   PeachInboxItemsResponse,
   PeachInboxPreviewResponse,
@@ -585,7 +587,7 @@ export const api = {
     if (!res.ok) throw new Error(data?.error || '保存规则失败')
     return data
   },
-  // ---- Peach 待整理工作台（P0-A 只读） ----
+  // ---- Peach 待整理工作台（P0-B 手动批量整理） ----
   async scanPeachInbox(force_recheck = false): Promise<PeachTaskStarted> {
     const res = await fetch('/api/peach/inbox/scan', {
       method: 'POST',
@@ -640,18 +642,35 @@ export const api = {
     if (!res.ok) throw new Error(data?.error || '保存草稿失败')
     return data
   },
-  async previewPeachInbox(view: PeachInboxView): Promise<PeachInboxPreviewResponse> {
+  async previewPeachInbox(
+    view: PeachInboxView,
+    conflict_policy: PeachInboxConflictPolicy = 'skip',
+    allow_conflicts = false,
+  ): Promise<PeachInboxPreviewResponse> {
     const res = await fetch('/api/peach/inbox/preview', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ view }),
+      body: JSON.stringify({ view, conflict_policy, allow_conflicts }),
     })
     const contentType = res.headers.get('content-type') || ''
     if (contentType.includes('text/html')) throw new AuthRequiredError()
     const data = await res.json()
-    if (!res.ok) throw new Error(data?.error || '生成只读预览失败')
+    if (!res.ok) throw new Error(data?.error || '生成移动预览失败')
     return data as PeachInboxPreviewResponse
+  },
+  async executePeachInbox(preview_id: string): Promise<PeachInboxExecuteResponse> {
+    const res = await fetch('/api/peach/inbox/execute', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preview_id, background: true, execute: true }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json()
+    if (!res.ok) throw new Error(data?.error || '启动待整理执行失败')
+    return data as PeachInboxExecuteResponse
   },
   peachInboxThumbnailUrl(itemId: string, slot = 0): string {
     return `/api/peach/inbox/items/${encodeURIComponent(itemId)}/thumbnail?slot=${slot}`

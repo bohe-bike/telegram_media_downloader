@@ -32,6 +32,7 @@ SCAN_ACTION_METHODS: Dict[str, str] = {
     "clean-tags": "clean_tags",
     "cleanup": "clean_media",
     "inbox": "scan_inbox",
+    "inbox-execute": "execute_inbox",
 }
 
 _auth_checker: Optional[Callable[[], bool]] = None
@@ -421,11 +422,36 @@ if HAS_FLASK:
     @peach_bp.route("/inbox/execute", methods=["POST"])
     @_json_errors
     def inbox_execute() -> Any:
-        _read_json_body()
-        return jsonify({
-            "error": "当前为 P0-A 只读分拣阶段，尚未启用媒体移动；请先核对分组效果后进入 P0-B。",
-            "execution_enabled": False,
-        }), 501
+        body = _read_json_body()
+        svc = get_service()
+        preview_id = str(body.get("preview_id") or "").strip()
+        if not preview_id:
+            return jsonify({"error": "请先生成待整理移动预览后再执行"}), 400
+        existing = svc.task_store.get_inbox_execution(preview_id)
+        if existing is not None:
+            if existing.get("status") == "running":
+                return jsonify({
+                    "task_id": existing.get("task_id", ""),
+                    "reused": True,
+                    "already_executed": True,
+                }), 202
+            if existing.get("status") == "failed":
+                return jsonify({
+                    "already_executed": True,
+                    "task_id": existing.get("task_id", ""),
+                    "status": "failed",
+                    "error": "该预览上次执行异常中断，请先刷新并检查回滚记录后重新预览",
+                }), 409
+            return jsonify({
+                "already_executed": True,
+                "task_id": existing.get("task_id", ""),
+                "status": existing.get("status", ""),
+                "result": existing.get("result"),
+            }), 200
+        payload_body = dict(body)
+        payload_body["execute"] = True
+        payload, code = dispatch_scan_action(svc, "inbox-execute", payload_body)
+        return jsonify(payload), code
 else:  # pragma: no cover - 无 Flask 环境
     peach_bp = None  # type: ignore[assignment]
 

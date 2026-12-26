@@ -38,7 +38,7 @@ from .classifier import (
     index_companions,
     video_type,
 )
-from .transfer import ScanProgress
+from .transfer import MovePlan, ScanProgress, TargetNames
 
 UNKNOWN_PLATFORM_DIR = "其他来源"
 LOOSE_ROOT_LABEL = "根目录散件"
@@ -46,6 +46,7 @@ LOOSE_ROOT_LABEL = "根目录散件"
 VALID_VIEWS = ("dir", "account", "collection", "actor", "loose")
 VALID_TARGET_MODES = ("keep_collection", "split_by_account", "direct")
 VALID_ANIME_SUBCATEGORIES = ("", "MMD", "3D", "2D", "游戏动画")
+VALID_CONFLICT_POLICIES = ("skip", "rename")
 
 _IGNORE_DIR_NAMES = {"@eadir", ".peach-tidy-trash", "$recycle.bin", "system volume information"}
 
@@ -450,8 +451,14 @@ def scan_inbox(
                 collection_key = normalize_collection_name(video.stem)
 
             conflict_reasons: List[str] = []
-            if vt.review:
-                conflict_reasons.append(vt.reason or "存在多番号或分类冲突")
+            vt_reason = str(vt.reason or "")
+            if vt.review and (
+                "多个番号" in vt_reason
+                or "冲突" in vt_reason
+                or "待核对" in vt_reason
+                or (vt_reason and "缺少明确的类型线索" not in vt_reason)
+            ):
+                conflict_reasons.append(vt_reason or "存在多番号或分类冲突")
             if len(accounts) > 1:
                 conflict_reasons.append("检测到多个候选 @账号")
             if stem_counts[video.stem.lower()] > 1:
@@ -785,6 +792,349 @@ def build_inbox_groups_payload(
         "draft": draft_data,
         "unknown_platform_dir": UNKNOWN_PLATFORM_DIR,
     }
+
+
+def _companion_suffix(video_stem: str, comp_name: str) -> str:
+    if comp_name.lower().startswith(video_stem.lower()):
+        return comp_name[len(video_stem) :]
+    return Path(comp_name).suffix
+
+
+def _estimate_move_mode(src_dev: int, dst_parent: Path, library_root: Path) -> str:
+    probe = dst_parent
+    lib_res = library_root.resolve()
+    while probe != lib_res and not probe.exists():
+        parent = probe.parent
+        if parent == probe:
+            probe = lib_res
+            break
+        probe = parent
+    try:
+        return "fast" if int(probe.stat().st_dev) == int(src_dev) else "copy"
+    except OSError:
+        return "fast"
+
+
+def build_inbox_move_plans(
+    library_root: Path,
+    items: List[Dict[str, Any]],
+    draft: Dict[str, Any],
+    *,
+    view: str = "dir",
+    conflict_policy: str = "skip",
+    allow_conflicts: bool = False,
+    frozen_item_ids: Optional[List[str]] = None,
+    locked_dst_rels: Optional[Dict[str, str]] = None,
+) -> Tuple[List[MovePlan], Dict[str, Any], List[Dict[str, Any]]]:
+    """根据当前草稿（或已锁定的预览成员）生成安全的 ``MovePlan`` 列表与预览汇总。"""
+    lib_root = library_root.resolve()
+    inbox_root = (lib_root / INBOX).resolve()
+    safe_view = view if view in VALID_VIEWS else "dir"
+    safe_policy = conflict_policy if conflict_policy in VALID_CONFLICT_POLICIES else "skip"
+
+    selected_item_ids = (
+        {str(x) for x in frozen_item_ids if x}
+        if frozen_item_ids is not None
+        else resolve_selected_item_ids(items, draft)
+    )
+    excluded_items = set(str(x) for x in (draft.get("excluded_items") or []))
+    deferred_items = set(str(x) for x in (draft.get("deferred_items") or []))
+    item_overrides = dict(draft.get("item_overrides") or {})
+    base_choice = dict(draft.get("target_choice") or {})
+
+    namer = TargetNames()
+    plans: List[MovePlan] = []
+    preview_rows: List[Dict[str, Any]] = []
+    locked_entries: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    digest = hashlib.sha256()
+    companion_total = 0
+    conflict_total = 0
+    planned_videos = 0
+    skipped_videos = 0
+    fast_videos = 0
+    copy_videos = 0
+    copy_files = 0
+    copy_bytes = 0
+
+    for it in items:
+        iid = str(it["item_id"])
+        if iid in seen_ids:
+            continue
+        has_override = iid in item_overrides
+        if frozen_item_ids is not None:
+            if iid not in selected_item_ids:
+                continue
+        else:
+            if iid in excluded_items or iid in deferred_items:
+                continue
+            if iid not in selected_item_ids and not has_override:
+                continue
+        seen_ids.add(iid)
+
+        choice = dict(item_overrides[iid]) if has_override else base_choice
+        if locked_dst_rels and iid in locked_dst_rels:
+            dst_rel = str(locked_dst_rels[iid]).replace("\\", "/").strip("/")
+            reason = "已锁定预览目标路径"
+        else:
+            dst_rel, reason = suggest_target_rel_path(it, choice)
+
+        is_conflict = bool(it.get("is_conflict"))
+        conflict_reason = str(it.get("conflict_reason") or "")
+        comps_rel = list(it.get("companions") or [])
+        shared_comps_rel = list(it.get("shared_companions") or [])
+        if is_conflict:
+            conflict_total += 1
+
+        src_rel = f"{INBOX}/{it.get('rel_path')}"
+        base_row: Dict[str, Any] = {
+            "item_id": iid,
+            "src_rel": src_rel,
+            "dst_rel": dst_rel,
+            "reason": reason,
+            "companions": comps_rel,
+            "shared_companions": shared_comps_rel,
+            "is_conflict": is_conflict,
+            "conflict_reason": conflict_reason,
+            "move_mode": "fast",
+            "status": "SKIPPED",
+            "size_bytes": int(it.get("size") or 0),
+            "total_bytes": int(it.get("size") or 0),
+            "renamed": False,
+            "override_applied": has_override,
+        }
+
+        if dst_rel.startswith(f"{INBOX}/") or dst_rel == INBOX:
+            base_row["status"] = "SKIPPED"
+            base_row["reason"] = "目标仍为 04_待整理_Inbox，未产生移动"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        if is_conflict and not allow_conflicts:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = f"存在冲突或共用旁车，已默认原位保留：{conflict_reason or '待人工核对'}"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        try:
+            video_path = resolve_inbox_item_file(lib_root, it)
+            v_st = video_path.stat(follow_symlinks=False)
+        except (OSError, ValueError) as exc:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = f"源文件不可用或越界：{exc}"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        if (
+            str(v_st.st_dev) != str(it.get("dev") or "")
+            or str(v_st.st_ino) != str(it.get("ino") or "")
+            or int(v_st.st_size) != int(it.get("size") or 0)
+            or int(v_st.st_mtime_ns) != int(it.get("mtime_ns") or 0)
+        ):
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = "文件自上次扫描后已变化，请重新「检查变化」后再预览"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        # 校验专属旁车文件（共用/归属不明旁车绝不抢占移动）
+        comp_paths: List[Path] = []
+        comp_stats: List[os.stat_result] = []
+        comp_err = ""
+        for cp_rel in comps_rel:
+            try:
+                cp_path = resolve_inbox_item_file(lib_root, {"rel_path": cp_rel})
+                cp_st = cp_path.stat(follow_symlinks=False)
+                comp_paths.append(cp_path)
+                comp_stats.append(cp_st)
+            except (OSError, ValueError) as exc:
+                comp_err = f"配套文件不可用（{Path(cp_rel).name}）：{exc}"
+                break
+        if comp_err:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = comp_err
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        raw_dst = (lib_root / dst_rel)
+        try:
+            dst_resolved_parent = raw_dst.parent.resolve()
+        except OSError as exc:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = f"目标路径异常：{exc}"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+        if not dst_resolved_parent.is_relative_to(lib_root):
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = "目标路径超出媒体库范围"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+        target_cat = dst_rel.split("/", 1)[0]
+        if target_cat not in VIDEO_CATEGORIES or target_cat == INBOX:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = f"非法目标大类：{target_cat}"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        comp_suffixes = [_companion_suffix(video_path.stem, cp.name) for cp in comp_paths]
+        cand_video_dst = lib_root / dst_rel
+        cand_comp_dsts = [
+            cand_video_dst.with_name(f"{cand_video_dst.stem}{sfx}") for sfx in comp_suffixes
+        ]
+        group_dsts = [cand_video_dst, *cand_comp_dsts]
+        has_collision = any(
+            g in namer.reserved or (namer._dir_exists(g.parent) and os.path.lexists(g))
+            for g in group_dsts
+        )
+        renamed = False
+        if has_collision:
+            if safe_policy == "rename":
+                final_video_dst, final_comp_dsts = namer.reserve_group(cand_video_dst, comp_suffixes)
+                renamed = final_video_dst != cand_video_dst
+            else:
+                base_row["status"] = "SKIPPED"
+                base_row["reason"] = "目标位置已存在同名文件（已按默认策略整组跳过）"
+                skipped_videos += 1
+                preview_rows.append(base_row)
+                continue
+        else:
+            namer.reserved.update(group_dsts)
+            final_video_dst = cand_video_dst
+            final_comp_dsts = cand_comp_dsts
+
+        final_dst_rel = str(final_video_dst.relative_to(lib_root)).replace("\\", "/")
+        move_mode = _estimate_move_mode(int(v_st.st_dev), final_video_dst.parent, lib_root)
+        group_total_bytes = int(v_st.st_size) + sum(int(s.st_size) for s in comp_stats)
+        if move_mode == "copy":
+            copy_videos += 1
+            copy_files += 1 + len(comp_paths)
+            copy_bytes += group_total_bytes
+        else:
+            fast_videos += 1
+        planned_videos += 1
+        companion_total += len(comp_paths)
+
+        src_hint_raw = it.get("source_hint") if isinstance(it.get("source_hint"), dict) else {}
+        src_hint_clean = {
+            "source_tag": str(src_hint_raw.get("source_tag") or ""),
+            "channel_folder": str(src_hint_raw.get("channel_folder") or ""),
+            "source_name": str(src_hint_raw.get("source_name") or ""),
+            "extra_hint": str(src_hint_raw.get("extra_hint") or ""),
+        }
+        detected_code = str(it.get("detected_code") or "")
+        group_key = str(video_path)
+        plan_reason = f"{reason}（重名已整组加后缀保留）" if renamed else reason
+        plans.append(MovePlan(
+            src=video_path,
+            dst=final_video_dst,
+            category=target_cat,
+            reason=plan_reason,
+            detected_code=detected_code,
+            status="PLANNED",
+            size=int(v_st.st_size),
+            mtime_ns=int(v_st.st_mtime_ns),
+            video_group=group_key,
+            manual_override=True,
+            source_origin="inbox",
+            source_hint=src_hint_clean,
+        ))
+        for cp_path, cp_st, cp_dst in zip(comp_paths, comp_stats, final_comp_dsts):
+            plans.append(MovePlan(
+                src=cp_path,
+                dst=cp_dst,
+                category=target_cat,
+                reason="随主视频整组移动" + ("（同后缀改名）" if renamed else ""),
+                detected_code=detected_code,
+                status="PLANNED",
+                size=int(cp_st.st_size),
+                mtime_ns=int(cp_st.st_mtime_ns),
+                video_group=group_key,
+                manual_override=True,
+                source_origin="inbox",
+                source_hint=src_hint_clean,
+            ))
+
+        comp_sig = "|".join(
+            f"{str(cp.relative_to(inbox_root)).replace(os.sep, '/')}:{s.st_dev}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}"
+            for cp, s in zip(comp_paths, comp_stats)
+        )
+        digest.update(
+            f"{iid}\0{v_st.st_dev}\0{v_st.st_ino}\0{v_st.st_size}\0{v_st.st_mtime_ns}\0"
+            f"{comp_sig}\0{final_dst_rel}\0{safe_policy}\0".encode("utf-8")
+        )
+        base_row.update({
+            "dst_rel": final_dst_rel,
+            "reason": plan_reason,
+            "move_mode": move_mode,
+            "status": "PLANNED",
+            "total_bytes": group_total_bytes,
+            "renamed": renamed,
+        })
+        preview_rows.append(base_row)
+        locked_entries.append({
+            "item_id": iid,
+            "rel_path": str(it.get("rel_path") or ""),
+            "dst_rel": final_dst_rel,
+            "dev": str(v_st.st_dev),
+            "ino": str(v_st.st_ino),
+            "size": int(v_st.st_size),
+            "mtime_ns": int(v_st.st_mtime_ns),
+            "companions": [
+                {
+                    "rel_path": str(cp.relative_to(inbox_root)).replace("\\", "/"),
+                    "dst_rel": str(cp_dst.relative_to(lib_root)).replace("\\", "/"),
+                    "dev": str(s.st_dev),
+                    "ino": str(s.st_ino),
+                    "size": int(s.st_size),
+                    "mtime_ns": int(s.st_mtime_ns),
+                }
+                for cp, s, cp_dst in zip(comp_paths, comp_stats, final_comp_dsts)
+            ],
+            "category": target_cat,
+            "reason": plan_reason,
+            "detected_code": detected_code,
+            "source_hint": src_hint_clean,
+        })
+
+    # 将 conflict_policy、allow_conflicts 和锁定项数量纳入 preview_id
+    digest.update(f"policy={safe_policy};allow_conflicts={int(bool(allow_conflicts))};n={len(locked_entries)}".encode("utf-8"))
+    preview_id = f"inbox-{digest.hexdigest()}"
+    summary: Dict[str, Any] = {
+        "preview_id": preview_id,
+        "view": safe_view,
+        "conflict_policy": safe_policy,
+        "allow_conflicts": bool(allow_conflicts),
+        "video_count": len(preview_rows),
+        "planned_video_count": planned_videos,
+        "skipped_video_count": skipped_videos,
+        "companion_count": companion_total,
+        "conflict_count": conflict_total,
+        "excluded_count": len(excluded_items),
+        "deferred_count": len(deferred_items),
+        "fast_videos": fast_videos,
+        "copy_videos": copy_videos,
+        "copy_files": copy_files,
+        "copy_bytes": copy_bytes,
+        "read_only": False,
+        "execution_enabled": planned_videos > 0,
+        "notice": (
+            f"已锁定 {planned_videos} 部主视频（配套 {companion_total} 个）；"
+            + (f"预计跨卷复制 {copy_files} 个文件。" if copy_files > 0 else "预计全部同卷快速移动。")
+            + "确认后执行移动，可在「回滚记录」中整批恢复。"
+            if planned_videos > 0
+            else "当前没有可直接移动的视频（请检查冲突项、重名策略或筛选范围）。"
+        ),
+        "items": preview_rows[:300],
+        "truncated": len(preview_rows) > 300,
+    }
+    return plans, summary, locked_entries
 
 
 def suggest_target_rel_path(item: Dict[str, Any], choice: Dict[str, Any]) -> Tuple[str, str]:

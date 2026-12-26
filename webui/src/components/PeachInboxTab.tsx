@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
 import type {
+  PeachInboxConflictPolicy,
   PeachInboxDraft,
   PeachInboxGroup,
   PeachInboxGroupsResponse,
@@ -16,7 +17,7 @@ interface Props {
   privacyMode: boolean
   busy: boolean
   refreshTick: number
-  onScanStarted: (taskId: string, reused?: boolean) => void
+  onScanStarted: (taskId: string, reused?: boolean, kind?: 'inbox' | 'inbox-execute') => void
   onNotice: (kind: 'info' | 'success' | 'warning' | 'danger', message: string) => void
   onAuthRequired: () => void
 }
@@ -101,6 +102,9 @@ export function PeachInboxTab({
   const [videoPreviewId, setVideoPreviewId] = useState<string>('')
   const [previewResult, setPreviewResult] = useState<PeachInboxPreviewResponse | null>(null)
   const [loadingPreview, setLoadingPreview] = useState(false)
+  const [executing, setExecuting] = useState(false)
+  const [conflictPolicy, setConflictPolicy] = useState<PeachInboxConflictPolicy>('skip')
+  const [allowConflicts, setAllowConflicts] = useState(false)
   const [sourceInput, setSourceInput] = useState('')
   const [folderInput, setFolderInput] = useState('')
 
@@ -240,13 +244,13 @@ export function PeachInboxTab({
     void persistDraft({
       deferred_items: Array.from(nextDeferred),
     })
-    onNotice('info', '已将当前展开页中选中的项加入暂缓（P0-A 只记录状态，不移动文件）')
+    onNotice('info', '已将当前展开页中选中的项加入暂缓（仅记录状态，不移动文件）')
   }
 
   const handleScan = async (forceFull: boolean) => {
     try {
       const started = await api.scanPeachInbox(forceFull)
-      onScanStarted(started.task_id, started.reused)
+      onScanStarted(started.task_id, started.reused, 'inbox')
     } catch (err) {
       handleErr(err, '启动待整理扫描失败')
     }
@@ -255,12 +259,38 @@ export function PeachInboxTab({
   const handlePreview = async () => {
     setLoadingPreview(true)
     try {
-      const res = await api.previewPeachInbox(view)
+      const res = await api.previewPeachInbox(view, conflictPolicy, allowConflicts)
       setPreviewResult(res)
     } catch (err) {
-      handleErr(err, '生成只读预览失败')
+      handleErr(err, '生成移动预览失败')
     } finally {
       setLoadingPreview(false)
+    }
+  }
+
+  const handleExecute = async () => {
+    if (!previewResult || !previewResult.execution_enabled) return
+    const planned = previewResult.planned_video_count ?? previewResult.video_count
+    if (planned <= 0) return
+    const policyLabel = conflictPolicy === 'rename' ? '重名时整组同后缀改名保留' : '重名时整组跳过'
+    const ok = window.confirm(
+      `确认移动 ${planned} 部主视频及 ${previewResult.companion_count} 个配套文件吗？\n冲突策略：${policyLabel}\n执行后可在「回滚记录」中整批恢复。`,
+    )
+    if (!ok) return
+    setExecuting(true)
+    try {
+      const res = await api.executePeachInbox(previewResult.preview_id)
+      setPreviewResult(null)
+      if (res.task_id && (!res.already_executed || res.reused)) {
+        onScanStarted(res.task_id, Boolean(res.reused), 'inbox-execute')
+      } else if (res.already_executed) {
+        onNotice('info', res.error || '该预览批次已执行完成，已刷新当前列表')
+        await loadGroups()
+      }
+    } catch (err) {
+      handleErr(err, '启动待整理执行失败')
+    } finally {
+      setExecuting(false)
     }
   }
 
@@ -282,8 +312,8 @@ export function PeachInboxTab({
       {/* 顶部概览与操作条 */}
       <section className="card" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <span className="badge badge--retrying">P0-A 只读分拣</span>
-          <span style={{ fontSize: 13, fontWeight: 600 }}>仅枚举 04_待整理_Inbox（未执行移动前媒体目录零写入）</span>
+          <span className="badge badge--planned">P0-B 手动批量整理</span>
+          <span style={{ fontSize: 13, fontWeight: 600 }}>仅处理 04_待整理_Inbox（先预览确认，执行后支持整批回滚）</span>
           <span className="muted mono" style={{ fontSize: 12 }}>
             更新：{formatTime(data?.updated_at)}
           </span>
@@ -603,7 +633,7 @@ export function PeachInboxTab({
 
         {/* 右侧：目标去向与路径示例 */}
         <aside className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12, position: 'sticky', top: 14 }}>
-          <div style={{ fontWeight: 600, fontSize: 14 }}>指定去向（只读草稿）</div>
+          <div style={{ fontWeight: 600, fontSize: 14 }}>指定去向（草稿）</div>
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
             <span className="muted">目标大类</span>
@@ -687,6 +717,33 @@ export function PeachInboxTab({
               {privacyMode ? MASK_TEXT : exampleTargetPath(draft.target_choice, data?.unknown_platform_dir || '其他来源')}
             </code>
           </div>
+
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+            <span className="muted">目标重名处理</span>
+            <select
+              value={conflictPolicy}
+              onChange={(e) => {
+                setConflictPolicy(e.target.value as PeachInboxConflictPolicy)
+                setPreviewResult(null)
+              }}
+            >
+              <option value="skip">整组跳过（默认，不覆盖）</option>
+              <option value="rename">整组同后缀改名保留</option>
+            </select>
+          </label>
+
+          <label className="check-line" style={{ fontSize: 12 }}>
+            <input
+              type="checkbox"
+              className="rowcheck"
+              checked={allowConflicts}
+              onChange={(e) => {
+                setAllowConflicts(e.target.checked)
+                setPreviewResult(null)
+              }}
+            />
+            允许一并处理冲突项（不抢占共用旁车）
+          </label>
         </aside>
       </div>
 
@@ -705,11 +762,11 @@ export function PeachInboxTab({
         </button>
         <button type="button" className="btn btn--primary btn--sm" disabled={loadingPreview || counts.selected === 0} onClick={() => void handlePreview()}>
           <Icon name="arrow-right" size={14} />
-          {loadingPreview ? '生成中…' : '生成只读预览'}
+          {loadingPreview ? '生成中…' : '生成移动预览'}
         </button>
       </footer>
 
-      {/* 只读路径预览弹窗 */}
+      {/* 移动预览与确认弹窗 */}
       {previewResult && (
         <div
           style={{
@@ -718,12 +775,19 @@ export function PeachInboxTab({
           }}
           onClick={() => setPreviewResult(null)}
         >
-          <div className="card" style={{ width: 'min(920px, 100%)', maxHeight: '82vh', display: 'flex', flexDirection: 'column', gap: 12, padding: 18 }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span className="badge badge--retrying">只读预览 · 未移动文件</span>
-              <span style={{ fontWeight: 600 }}>
-                主视频 {previewResult.video_count} 部 · 配套文件 {previewResult.companion_count} 个 · 冲突 {previewResult.conflict_count}
+          <div className="card" style={{ width: 'min(940px, 100%)', maxHeight: '84vh', display: 'flex', flexDirection: 'column', gap: 12, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span className={previewResult.execution_enabled ? 'badge badge--planned' : 'badge badge--retrying'}>
+                {previewResult.execution_enabled ? '移动预览 · 待确认' : '当前无可移动项'}
               </span>
+              <span style={{ fontWeight: 600 }}>
+                待移动 {previewResult.planned_video_count ?? previewResult.video_count} 部 · 跳过 {previewResult.skipped_video_count ?? 0} · 配套 {previewResult.companion_count} 个 · 冲突 {previewResult.conflict_count}
+              </span>
+              {(previewResult.copy_files || 0) > 0 && (
+                <span className="badge badge--conflict">
+                  预计复制 {previewResult.copy_files} 文件（{formatSize(previewResult.copy_bytes || 0)}）
+                </span>
+              )}
               <div style={{ flex: 1 }} />
               <button type="button" className="btn btn--ghost btn--sm" onClick={() => setPreviewResult(null)}>
                 <Icon name="x" size={15} />
@@ -731,21 +795,59 @@ export function PeachInboxTab({
             </div>
             <div className="muted" style={{ fontSize: 12 }}>{previewResult.notice}</div>
             <div style={{ overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {previewResult.items.map((row) => (
-                <div key={row.item_id} style={{ fontSize: 12, padding: '8px 10px', borderRadius: 6, background: 'var(--surface-2)', display: 'flex', flexDirection: 'column', gap: 2 }}>
-                  <div className="mono" style={{ wordBreak: 'break-all' }}>
-                    {privacyMode ? MASK_TEXT : `${row.src_rel} → ${row.dst_rel}`}
+              {previewResult.items.map((row) => {
+                const st = row.status || 'PLANNED'
+                const badgeClass =
+                  st === 'PLANNED'
+                    ? (row.renamed ? 'badge badge--retrying' : 'badge badge--planned')
+                    : st === 'REVIEW'
+                      ? 'badge badge--conflict'
+                      : 'badge badge--skipped'
+                const badgeText =
+                  st === 'PLANNED'
+                    ? (row.renamed ? '改名保留' : (row.move_mode === 'copy' ? '复制' : '快速移动'))
+                    : st === 'REVIEW'
+                      ? '冲突保留'
+                      : '跳过'
+                return (
+                  <div key={row.item_id} style={{ fontSize: 12, padding: '8px 10px', borderRadius: 6, background: 'var(--surface-2)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className={badgeClass}>{badgeText}</span>
+                      {row.override_applied && <span className="badge badge--queued">单片覆盖</span>}
+                      <span className="mono" style={{ wordBreak: 'break-all', flex: 1 }}>
+                        {privacyMode ? MASK_TEXT : `${row.src_rel} → ${row.dst_rel}`}
+                      </span>
+                    </div>
+                    <div className="muted">
+                      {row.reason} · 旁车 {row.companions.length}
+                      {row.shared_companions.length > 0 ? ` · 共用旁车 ${row.shared_companions.length}（不移动）` : ''}
+                      {row.is_conflict && !privacyMode ? ` · 冲突：${row.conflict_reason}` : ''}
+                    </div>
                   </div>
-                  <div className="muted">
-                    {row.reason} · 旁车 {row.companions.length}
-                    {row.shared_companions.length > 0 ? ` · 共用旁车 ${row.shared_companions.length}` : ''}
-                    {row.is_conflict && !privacyMode ? ` · 冲突：${row.conflict_reason}` : ''}
-                  </div>
-                </div>
-              ))}
+                )
+              })}
               {previewResult.truncated && (
                 <div className="muted" style={{ fontSize: 12, textAlign: 'center' }}>仅展示前 300 条明细。</div>
               )}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingTop: 10, borderTop: '1px solid var(--line-soft)', flexWrap: 'wrap' }}>
+              <span className="muted" style={{ fontSize: 12 }}>
+                策略：{conflictPolicy === 'rename' ? '重名整组同后缀改名' : '重名整组跳过'} · 冻结清单仅移动当前预览成员
+              </span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn btn--sm" onClick={() => setPreviewResult(null)}>
+                  返回调整
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  disabled={executing || busy || !previewResult.execution_enabled || (previewResult.planned_video_count ?? 0) <= 0}
+                  onClick={() => void handleExecute()}
+                >
+                  <Icon name="play" size={13} />
+                  {executing ? '提交中…' : `确认并执行移动（${previewResult.planned_video_count ?? 0} 部）`}
+                </button>
+              </div>
             </div>
           </div>
         </div>

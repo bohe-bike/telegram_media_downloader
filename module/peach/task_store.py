@@ -161,6 +161,7 @@ class TaskStore:
                     stage TEXT NOT NULL,
                     is_video INTEGER NOT NULL DEFAULT 0,
                     code_review INTEGER NOT NULL DEFAULT 0,
+                    prev_meta_json TEXT NOT NULL DEFAULT '',
                     error TEXT NOT NULL DEFAULT '',
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (undo_log_name, group_key, item_seq)
@@ -177,6 +178,7 @@ class TaskStore:
                 ("dst_ino", "TEXT NOT NULL DEFAULT ''"),
                 ("dst_size", "INTEGER NOT NULL DEFAULT 0"),
                 ("dst_mtime_ns", "INTEGER NOT NULL DEFAULT 0"),
+                ("prev_meta_json", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if cname not in ucols:
                     conn.execute(f"ALTER TABLE undo_journal ADD COLUMN {cname} {cdef}")
@@ -192,11 +194,15 @@ class TaskStore:
                     needs_review_rows_json TEXT NOT NULL DEFAULT '[]',
                     restored INTEGER NOT NULL DEFAULT 0,
                     failed INTEGER NOT NULL DEFAULT 0,
+                    origin TEXT NOT NULL DEFAULT '',
                     undone_at REAL,
                     updated_at REAL NOT NULL
                 )
                 """
             )
+            ubcols = {r["name"] for r in conn.execute("PRAGMA table_info(undo_batches)").fetchall()}
+            if "origin" not in ubcols:
+                conn.execute("ALTER TABLE undo_batches ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS root_identities (
@@ -293,6 +299,19 @@ class TaskStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_items_parent ON inbox_items(parent_rel)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inbox_executions (
+                    preview_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    undo_log_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    result_json TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS inbox_draft (
@@ -724,7 +743,7 @@ class TaskStore:
         with self._lock, closing(self._connect()) as conn:
             row = conn.execute(
                 """
-                SELECT dst_dev, dst_ino, src_size, src_mtime_ns, move_mode
+                SELECT dst_dev, dst_ino, src_size, src_mtime_ns, move_mode, meta_json
                   FROM move_journal
                  WHERE undo_log = ? AND dst = ? AND src = ? AND dst_dev != '' AND dst_ino != ''
                  ORDER BY updated_at DESC
@@ -737,7 +756,7 @@ class TaskStore:
 
             row = conn.execute(
                 f"""
-                SELECT dst_dev, dst_ino, src_size, src_mtime_ns, move_mode
+                SELECT dst_dev, dst_ino, src_size, src_mtime_ns, move_mode, meta_json
                   FROM move_journal
                  WHERE undo_log_name = ?
                    AND dst IN ({dst_ph})
@@ -849,9 +868,14 @@ class TaskStore:
                     "SELECT * FROM archive_metadata WHERE current_path = ?",
                     (move_old_path,),
                 ).fetchone()
+                meta = archive_meta or {}
                 if row:
                     conn.execute("DELETE FROM archive_metadata WHERE current_path = ?", (move_old_path,))
-                    meta = archive_meta or {}
+                    manual_val = (
+                        (1 if meta["manual_override"] else 0)
+                        if "manual_override" in meta and meta["manual_override"] is not None
+                        else row["manual_override"]
+                    )
                     conn.execute(
                         """
                         INSERT INTO archive_metadata(
@@ -886,11 +910,54 @@ class TaskStore:
                             meta.get("detected_code", row["detected_code"]),
                             meta.get("category", row["category"]),
                             meta.get("reason", row["reason"]),
-                            row["manual_override"],
+                            manual_val,
                             str(dst_dev) if dst_dev else row["dst_dev"],
                             str(dst_ino) if dst_ino else row["dst_ino"],
                             row["dst_size"] if dst_size is None else int(dst_size),
                             row["dst_mtime_ns"] if dst_mtime_ns is None else int(dst_mtime_ns),
+                            now,
+                        ),
+                    )
+                elif meta.get("create_if_missing"):
+                    conn.execute(
+                        """
+                        INSERT INTO archive_metadata(
+                            current_path, original_path, source_tag, channel_folder, source_name,
+                            extra_hint, detected_code, category, reason, manual_override,
+                            dst_dev, dst_ino, dst_size, dst_mtime_ns, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(current_path) DO UPDATE SET
+                            original_path = excluded.original_path,
+                            source_tag = excluded.source_tag,
+                            channel_folder = excluded.channel_folder,
+                            source_name = excluded.source_name,
+                            extra_hint = excluded.extra_hint,
+                            detected_code = excluded.detected_code,
+                            category = excluded.category,
+                            reason = excluded.reason,
+                            manual_override = excluded.manual_override,
+                            dst_dev = excluded.dst_dev,
+                            dst_ino = excluded.dst_ino,
+                            dst_size = excluded.dst_size,
+                            dst_mtime_ns = excluded.dst_mtime_ns,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            move_new_path,
+                            str(meta.get("original_path") or move_old_path),
+                            str(meta.get("source_tag") or ""),
+                            str(meta.get("channel_folder") or ""),
+                            str(meta.get("source_name") or ""),
+                            str(meta.get("extra_hint") or ""),
+                            str(meta.get("detected_code") or ""),
+                            str(meta.get("category") or ""),
+                            str(meta.get("reason") or ""),
+                            1 if meta.get("manual_override") else 0,
+                            str(dst_dev),
+                            str(dst_ino),
+                            int(dst_size or 0),
+                            int(dst_mtime_ns or 0),
                             now,
                         ),
                     )
@@ -1096,6 +1163,7 @@ class TaskStore:
         restored: int,
         failed: int,
         undone_at: Optional[float] = None,
+        origin: Optional[str] = None,
     ) -> None:
         now = time.time()
         with self._lock, closing(self._connect()) as conn, conn:
@@ -1104,9 +1172,9 @@ class TaskStore:
                 INSERT INTO undo_batches(
                     undo_log_name, status, completed, restored_rows_json,
                     missing_rows_json, needs_review_rows_json, restored, failed,
-                    undone_at, updated_at
+                    origin, undone_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(undo_log_name) DO UPDATE SET
                     status = excluded.status,
                     completed = excluded.completed,
@@ -1115,6 +1183,7 @@ class TaskStore:
                     needs_review_rows_json = excluded.needs_review_rows_json,
                     restored = excluded.restored,
                     failed = excluded.failed,
+                    origin = CASE WHEN excluded.origin != '' THEN excluded.origin ELSE undo_batches.origin END,
                     undone_at = excluded.undone_at,
                     updated_at = excluded.updated_at
                 """,
@@ -1127,6 +1196,7 @@ class TaskStore:
                     json.dumps(needs_review_rows, ensure_ascii=False),
                     int(restored),
                     int(failed),
+                    str(origin or ""),
                     undone_at,
                     now,
                 ),
@@ -1148,6 +1218,7 @@ class TaskStore:
             "needs_review_rows": json.loads(row["needs_review_rows_json"] or "[]"),
             "restored": int(row["restored"]),
             "failed": int(row["failed"]),
+            "origin": str(row["origin"] or "") if "origin" in row.keys() else "",
             "undone_at": row["undone_at"],
             "updated_at": row["updated_at"],
         }
@@ -1201,9 +1272,9 @@ class TaskStore:
                     INSERT INTO undo_journal(
                         undo_log_name, group_key, item_seq, row_key, src_cur, dst_orig,
                         src_dev, src_ino, src_size, src_mtime_ns,
-                        stage, is_video, code_review, error, updated_at
+                        stage, is_video, code_review, prev_meta_json, error, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, '', ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?, '', ?)
                     """,
                     (
                         undo_log_name,
@@ -1218,6 +1289,7 @@ class TaskStore:
                         int(item.get("src_mtime_ns") or 0),
                         1 if item.get("is_video") else 0,
                         1 if item.get("code_review") else 0,
+                        str(item.get("prev_meta_json") or ""),
                         now,
                     ),
                 )
@@ -1608,6 +1680,18 @@ class TaskStore:
                 ),
             )
 
+    def get_archive_metadata(self, current_path: str) -> Optional[Dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM archive_metadata WHERE current_path = ?",
+                (current_path,),
+            ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["manual_override"] = bool(data.get("manual_override"))
+        return data
+
     def delete_archive_metadata(self, current_path: str) -> None:
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM archive_metadata WHERE current_path = ?", (current_path,))
@@ -1751,3 +1835,102 @@ class TaskStore:
                 (version, json.dumps(clean, ensure_ascii=False), now),
             )
         return clean
+
+    def remove_inbox_items(self, item_ids: List[str]) -> None:
+        if not item_ids:
+            return
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            placeholders = ",".join("?" for _ in item_ids)
+            conn.execute(f"DELETE FROM inbox_items WHERE item_id IN ({placeholders})", [str(x) for x in item_ids])
+            meta_row = conn.execute("SELECT value_json FROM inbox_meta WHERE key = 'snapshot'").fetchone()
+            if meta_row:
+                try:
+                    meta = json.loads(meta_row["value_json"] or "{}")
+                    stats = dict(meta.get("stats") or {})
+                    total_now = conn.execute("SELECT COUNT(*) FROM inbox_items").fetchone()[0]
+                    loose_now = conn.execute("SELECT COUNT(*) FROM inbox_items WHERE parent_rel = '.'").fetchone()[0]
+                    stats["total_videos"] = int(total_now)
+                    stats["loose_videos"] = int(loose_now)
+                    meta["stats"] = stats
+                    meta["updated_at"] = now
+                    conn.execute(
+                        "UPDATE inbox_meta SET value_json = ?, updated_at = ? WHERE key = 'snapshot'",
+                        (json.dumps(meta, ensure_ascii=False), now),
+                    )
+                except ValueError:
+                    pass
+
+    def claim_inbox_execution(self, preview_id: str, task_id: str) -> tuple:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO inbox_executions(
+                    preview_id, task_id, undo_log_name, status, result_json, created_at, updated_at
+                )
+                VALUES (?, ?, '', 'running', '', ?, ?)
+                """,
+                (str(preview_id), str(task_id), now, now),
+            )
+            if cur.rowcount == 1:
+                return True, None
+            row = conn.execute(
+                "SELECT * FROM inbox_executions WHERE preview_id = ?",
+                (str(preview_id),),
+            ).fetchone()
+            if not row:
+                return False, None
+            data = dict(row)
+            if data.get("result_json"):
+                try:
+                    data["result"] = json.loads(data["result_json"])
+                except ValueError:
+                    data["result"] = None
+            return False, data
+
+    def update_inbox_execution(
+        self,
+        preview_id: str,
+        *,
+        status: str,
+        undo_log_name: str = "",
+        result: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                UPDATE inbox_executions
+                   SET status = ?,
+                       undo_log_name = CASE WHEN ? != '' THEN ? ELSE undo_log_name END,
+                       result_json = CASE WHEN ? IS NOT NULL THEN ? ELSE result_json END,
+                       updated_at = ?
+                 WHERE preview_id = ?
+                """,
+                (
+                    str(status),
+                    str(undo_log_name),
+                    str(undo_log_name),
+                    "" if result is None else "1",
+                    json.dumps(result, ensure_ascii=False) if result is not None else "",
+                    now,
+                    str(preview_id),
+                ),
+            )
+
+    def get_inbox_execution(self, preview_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM inbox_executions WHERE preview_id = ?",
+                (str(preview_id),),
+            ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        if data.get("result_json"):
+            try:
+                data["result"] = json.loads(data["result_json"])
+            except ValueError:
+                data["result"] = None
+        return data

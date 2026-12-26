@@ -747,6 +747,7 @@ export type PeachUndoBatchLifecycle =
 export interface PeachUndoBatchStatus {
   status?: PeachUndoBatchLifecycle | string
   completed?: boolean
+  origin?: string
   restored?: number
   failed?: number
   restored_rows?: string[]
@@ -1155,6 +1156,8 @@ export interface PeachInboxItemsResponse {
   items: PeachInboxItem[]
 }
 
+export type PeachInboxConflictPolicy = 'skip' | 'rename'
+
 export interface PeachInboxPreviewItem {
   item_id: string
   src_rel: string
@@ -1165,20 +1168,42 @@ export interface PeachInboxPreviewItem {
   is_conflict: boolean
   conflict_reason: string
   move_mode: string
+  status?: 'PLANNED' | 'SKIPPED' | 'REVIEW' | string
+  size_bytes?: number
+  total_bytes?: number
+  renamed?: boolean
+  override_applied?: boolean
 }
 
 export interface PeachInboxPreviewResponse {
   version: number
   preview_id: string
   view: PeachInboxView
+  conflict_policy?: PeachInboxConflictPolicy
+  allow_conflicts?: boolean
   video_count: number
+  planned_video_count?: number
+  skipped_video_count?: number
   companion_count: number
   conflict_count: number
   excluded_count: number
   deferred_count: number
+  fast_videos?: number
+  copy_videos?: number
+  copy_files?: number
+  copy_bytes?: number
   read_only: boolean
   execution_enabled: boolean
   notice: string
   items: PeachInboxPreviewItem[]
   truncated: boolean
+}
+
+export interface PeachInboxExecuteResponse {
+  task_id?: string
+  reused?: boolean
+  already_executed?: boolean
+  status?: string
+  result?: Record<string, any>
+  error?: string
 }

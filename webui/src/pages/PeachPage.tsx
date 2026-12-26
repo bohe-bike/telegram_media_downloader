@@ -71,6 +71,7 @@ const ORGANIZE_CATEGORIES: Array<{ key: string; label: string; desc: string }> =
 
 const KIND_LABELS: Record<string, string> = {
   inbox: '待整理分组',
+  'inbox-execute': '待整理执行',
   organize: '归档整理',
   cleanup: '媒体清理',
   'clean-tags': '标签清洗',
@@ -95,7 +96,7 @@ function readInitialPrivacy(): boolean {
 }
 
 function kindToTab(kind?: string): PeachTab {
-  if (kind === 'inbox') return 'inbox'
+  if (kind === 'inbox' || kind === 'inbox-execute') return 'inbox'
   if (kind === 'organize') return 'organize'
   if (kind === 'cleanup') return 'cleanup'
   if (kind === 'clean-tags') return 'tags'
@@ -652,6 +653,18 @@ export function PeachPage({ onAuthRequired }: Props) {
         } else if (kind === 'inbox') {
           setInboxRefreshTick((t) => t + 1)
           setNotice({ kind: 'success', message: '待整理分组扫描完成' })
+        } else if (kind === 'inbox-execute') {
+          markAllPreviewsStale()
+          setInboxRefreshTick((t) => t + 1)
+          void loadUndoLogs()
+          const okG = asNum(resData.succeeded_groups)
+          const skG = asNum(resData.skipped_groups)
+          const flG = asNum(resData.failed_groups)
+          const mv = asNum(resData.moved)
+          setNotice({
+            kind: resData.stopped_early || flG > 0 ? 'warning' : 'success',
+            message: `待整理执行完成：成功 ${okG} 组（${mv} 个文件），跳过 ${skG} 组，失败 ${flG} 组${resData.stopped_early ? '（已按请求安全停止）' : ''}`,
+          })
         } else {
           const slot: PreviewSlot | null =
             kind === 'organize'
@@ -693,6 +706,10 @@ export function PeachPage({ onAuthRequired }: Props) {
           })
         }
       } else if (snap.status === 'cancelled') {
+        if (kind === 'inbox-execute') {
+          setInboxRefreshTick((t) => t + 1)
+          void loadUndoLogs()
+        }
         setNotice({ kind: 'warning', message: `${label}已取消` })
       } else if (snap.status === 'failed' || snap.status === 'interrupted') {
         setNotice({
@@ -3168,6 +3185,7 @@ export function PeachPage({ onAuthRequired }: Props) {
               {undoLogs.map((name) => {
                 const isCodeReview = name.startsWith('undo_log_codes_')
                 const batchInfo = undoStatuses[name]
+                const isInboxBatch = batchInfo?.origin === 'inbox'
                 const batchStatus = batchInfo?.status || (batchInfo?.completed ? 'completed' : 'ready')
                 const statusLabelMap: Record<string, string> = {
                   running: '执行中',
@@ -3199,8 +3217,8 @@ export function PeachPage({ onAuthRequired }: Props) {
                 return (
                   <tr key={name}>
                     <td>
-                      <span className={isCodeReview ? 'badge badge--planned' : 'badge badge--queued'}>
-                        {isCodeReview ? '归档复核' : '普通整理'}
+                      <span className={isInboxBatch ? 'badge badge--downloading' : isCodeReview ? 'badge badge--planned' : 'badge badge--queued'}>
+                        {isInboxBatch ? '待整理工作台' : isCodeReview ? '归档复核' : '普通整理'}
                       </span>
                     </td>
                     <td>
@@ -3333,17 +3351,30 @@ export function PeachPage({ onAuthRequired }: Props) {
           privacyMode={privacyMode}
           busy={activeTask?.status === 'running' || startingAction}
           refreshTick={inboxRefreshTick}
-          onScanStarted={(taskId, reused) => {
+          onScanStarted={(taskId, reused, kind = 'inbox') => {
+            const isExecKind = kind === 'inbox-execute'
             setCancelRequested(false)
             setActiveTask({
               id: taskId,
-              kind: 'inbox',
-              execute: false,
+              kind,
+              execute: isExecKind,
               status: 'running',
-              progress: { stage: '扫描待整理目录', directories: 0, files: 0, bytes_read: 0, cache_hits: 0 },
+              progress: {
+                stage: isExecKind ? '移动待整理文件' : '扫描待整理目录',
+                directories: 0,
+                files: 0,
+                bytes_read: 0,
+                cache_hits: 0,
+              },
               elapsed: 0,
             })
-            setNotice({ kind: 'info', message: reused ? '已有相同扫描正在运行，已接管进度' : '已启动待整理只读分组扫描' })
+            if (isExecKind) markAllPreviewsStale()
+            setNotice({
+              kind: 'info',
+              message: reused
+                ? '已有相同任务正在运行，已接管进度'
+                : (isExecKind ? '已启动待整理批量移动任务' : '已启动待整理只读分组扫描'),
+            })
           }}
           onNotice={(kind, message) => setNotice({ kind, message })}
           onAuthRequired={onAuthRequired}

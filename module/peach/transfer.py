@@ -137,6 +137,9 @@ class MovePlan:
     mtime_ns: int = 0
     review: bool = False
     video_group: str = ""
+    manual_override: bool = False
+    source_origin: str = ""
+    source_hint: Optional[Dict[str, str]] = None
 
 
 def file_sha256(
@@ -297,7 +300,86 @@ def derive_undo_batch_status(undo_log_path: Path, task_store: Any = None) -> Dic
     return base
 
 
-def _persist_undo_batch_state(undo_log_path: Path, state: Dict[str, Any], task_store: Any = None) -> None:
+def _extract_prev_meta_snapshot(raw_meta_json: str) -> str:
+    text = str(raw_meta_json or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return ""
+    if not isinstance(parsed, dict) or not parsed.get("had_prev_meta"):
+        return ""
+    return json.dumps(
+        {"has_snapshot": True, "prev_meta": parsed.get("prev_meta")},
+        ensure_ascii=False,
+    )
+
+
+def _restore_archive_metadata_snapshot(
+    task_store: Any,
+    cur: Path,
+    orig: Path,
+    raw_prev_meta_json: str,
+    *,
+    code_review: bool,
+) -> None:
+    """回滚时恢复移动前的 archive_metadata（含 manual_override 标记）；若原无记录则删除新建记录。"""
+    text = str(raw_prev_meta_json or "").strip()
+    if text:
+        try:
+            snap = json.loads(text)
+        except ValueError:
+            snap = None
+        if isinstance(snap, dict) and snap.get("has_snapshot"):
+            prev_meta = snap.get("prev_meta")
+            if isinstance(prev_meta, dict):
+                o_dev, o_ino, o_size, o_mtime = _stat_identity(orig)
+                if hasattr(task_store, "delete_archive_metadata"):
+                    task_store.delete_archive_metadata(str(cur))
+                task_store.record_archive_metadata(
+                    current_path=str(orig),
+                    original_path=str(prev_meta.get("original_path") or ""),
+                    source_tag=str(prev_meta.get("source_tag") or ""),
+                    channel_folder=str(prev_meta.get("channel_folder") or ""),
+                    source_name=str(prev_meta.get("source_name") or ""),
+                    extra_hint=str(prev_meta.get("extra_hint") or ""),
+                    detected_code=str(prev_meta.get("detected_code") or ""),
+                    category=str(prev_meta.get("category") or ""),
+                    reason=str(prev_meta.get("reason") or ""),
+                    manual_override=bool(prev_meta.get("manual_override")),
+                    dst_dev=o_dev,
+                    dst_ino=o_ino,
+                    dst_size=o_size,
+                    dst_mtime_ns=o_mtime,
+                )
+            else:
+                task_store.delete_archive_metadata(str(cur))
+            return
+
+    if code_review:
+        o_dev, o_ino, o_size, o_mtime = _stat_identity(orig)
+        task_store.move_archive_metadata(
+            str(cur),
+            str(orig),
+            dst_dev=o_dev,
+            dst_ino=o_ino,
+            dst_size=o_size,
+            dst_mtime_ns=o_mtime,
+        )
+    else:
+        task_store.delete_archive_metadata(str(cur))
+
+
+def _persist_undo_batch_state(
+    undo_log_path: Path,
+    state: Dict[str, Any],
+    task_store: Any = None,
+    *,
+    origin: Optional[str] = None,
+) -> None:
+    if origin:
+        state["origin"] = origin
     if task_store is not None and hasattr(task_store, "upsert_undo_batch"):
         try:
             task_store.upsert_undo_batch(
@@ -310,6 +392,7 @@ def _persist_undo_batch_state(undo_log_path: Path, state: Dict[str, Any], task_s
                 restored=int(state.get("restored") or 0),
                 failed=int(state.get("failed") or 0),
                 undone_at=state.get("undone_at"),
+                origin=origin if origin is not None else (str(state.get("origin") or "") or None),
             )
         except Exception:
             pass
@@ -325,6 +408,7 @@ def mark_undo_batch_status(
     *,
     extra: Optional[Dict[str, Any]] = None,
     task_store: Any = None,
+    origin: Optional[str] = None,
 ) -> None:
     """更新整理批次生命周期状态（SQLite 权威写入 + JSON 缓存刷新）。"""
     state = derive_undo_batch_status(undo_log_path, task_store)
@@ -336,7 +420,7 @@ def mark_undo_batch_status(
         state["completed"] = True
     if extra:
         state.update(extra)
-    _persist_undo_batch_state(undo_log_path, state, task_store)
+    _persist_undo_batch_state(undo_log_path, state, task_store, origin=origin)
 
 
 def read_undo_batch_status(undo_log_path: Path, task_store: Any = None) -> Dict[str, Any]:
@@ -863,6 +947,7 @@ def execute_plans(
     task_store: Any = None,
     task_id: str = "",
     undo_append: bool = False,
+    batch_origin: str = "",
 ) -> Tuple[int, int, List[str], int]:
     moved = 0
     failed = 0
@@ -915,8 +1000,16 @@ def execute_plans(
         else:
             plan_groups.append([p])
 
+    effective_origin = batch_origin or (
+        "inbox" if any(p.source_origin == "inbox" for p in planned_list) else ""
+    )
     if not undo_append:
-        mark_undo_batch_status(undo_log_path, "running", task_store=task_store)
+        mark_undo_batch_status(
+            undo_log_path,
+            "running",
+            task_store=task_store,
+            origin=effective_origin or None,
+        )
     try:
         with undo_log_path.open(open_mode, newline="", encoding=open_encoding) as f:
             writer = csv.writer(f)
@@ -944,16 +1037,30 @@ def execute_plans(
                         break
                     if task_store is not None:
                         try:
-                            item_meta = (
-                                {
+                            item_meta = None
+                            if p.src.suffix.lower() in VIDEO_EXTS:
+                                prev_meta = None
+                                if is_code_review and hasattr(task_store, "get_archive_metadata"):
+                                    try:
+                                        prev_meta = task_store.get_archive_metadata(str(p.src))
+                                    except Exception:
+                                        prev_meta = None
+                                src_hint = p.source_hint if isinstance(p.source_hint, dict) else {}
+                                item_meta = {
                                     "detected_code": p.detected_code,
                                     "category": p.category,
                                     "reason": p.reason,
                                     "is_code_review": is_code_review,
+                                    "manual_override": bool(p.manual_override),
+                                    "source_origin": p.source_origin,
+                                    "create_if_missing": bool(p.manual_override or p.source_origin == "inbox"),
+                                    "source_tag": str(src_hint.get("source_tag") or ""),
+                                    "channel_folder": str(src_hint.get("channel_folder") or ""),
+                                    "source_name": str(src_hint.get("source_name") or ""),
+                                    "extra_hint": str(src_hint.get("extra_hint") or ""),
+                                    "had_prev_meta": is_code_review,
+                                    "prev_meta": prev_meta,
                                 }
-                                if p.src.suffix.lower() in VIDEO_EXTS
-                                else None
-                            )
                             task_store.journal_intent(
                                 effective_task_id, cur_seq,
                                 src=str(p.src), dst=str(p.dst),
@@ -1128,13 +1235,24 @@ def execute_plans(
                         try:
                             if hasattr(task_store, "commit_journal_and_metadata") and g_has:
                                 if is_vid and is_code_review:
+                                    meta_payload: Dict[str, Any] = {
+                                        "detected_code": p.detected_code,
+                                        "category": p.category,
+                                        "reason": p.reason,
+                                    }
+                                    if p.manual_override or p.source_origin == "inbox":
+                                        src_hint = p.source_hint if isinstance(p.source_hint, dict) else {}
+                                        meta_payload.update({
+                                            "manual_override": bool(p.manual_override),
+                                            "create_if_missing": True,
+                                            "source_tag": str(src_hint.get("source_tag") or ""),
+                                            "channel_folder": str(src_hint.get("channel_folder") or ""),
+                                            "source_name": str(src_hint.get("source_name") or ""),
+                                            "extra_hint": str(src_hint.get("extra_hint") or ""),
+                                        })
                                     task_store.commit_journal_and_metadata(
                                         effective_task_id, g_seq,
-                                        archive_meta={
-                                            "detected_code": p.detected_code,
-                                            "category": p.category,
-                                            "reason": p.reason,
-                                        },
+                                        archive_meta=meta_payload,
                                         move_old_path=str(p.src),
                                         move_new_path=str(p.dst),
                                         dst_dev=dst_dev,
@@ -1200,9 +1318,9 @@ def execute_plans(
                 except Exception:
                     incomplete_mj = {}
             if incomplete_mj:
-                mark_undo_batch_status(undo_log_path, "needs_review", task_store=task_store)
+                mark_undo_batch_status(undo_log_path, "needs_review", task_store=task_store, origin=effective_origin or None)
             elif moved > 0:
-                mark_undo_batch_status(undo_log_path, "ready", task_store=task_store)
+                mark_undo_batch_status(undo_log_path, "ready", task_store=task_store, origin=effective_origin or None)
             else:
                 try:
                     _undo_state_path(undo_log_path).unlink(missing_ok=True)
@@ -1477,13 +1595,23 @@ def reconcile_interrupted_moves(task_store: Any, file_index: Any = None) -> Dict
                             meta_data = None
                     if hasattr(task_store, "commit_journal_and_metadata"):
                         if meta_data and meta_data.get("is_code_review"):
+                            rec_meta: Dict[str, Any] = {
+                                "detected_code": meta_data.get("detected_code"),
+                                "category": meta_data.get("category"),
+                                "reason": meta_data.get("reason"),
+                            }
+                            if meta_data.get("create_if_missing") or meta_data.get("manual_override") or meta_data.get("source_origin") == "inbox":
+                                rec_meta.update({
+                                    "create_if_missing": True,
+                                    "manual_override": bool(meta_data.get("manual_override")),
+                                    "source_tag": str(meta_data.get("source_tag") or ""),
+                                    "channel_folder": str(meta_data.get("channel_folder") or ""),
+                                    "source_name": str(meta_data.get("source_name") or ""),
+                                    "extra_hint": str(meta_data.get("extra_hint") or ""),
+                                })
                             task_store.commit_journal_and_metadata(
                                 task_id, seq,
-                                archive_meta={
-                                    "detected_code": meta_data.get("detected_code"),
-                                    "category": meta_data.get("category"),
-                                    "reason": meta_data.get("reason"),
-                                },
+                                archive_meta=rec_meta,
                                 move_old_path=str(src),
                                 move_new_path=str(dst),
                                 dst_dev=str(dst_st.st_dev),
@@ -2046,14 +2174,13 @@ def reconcile_interrupted_undos(
                         pass
                 if it.get("is_video"):
                     try:
-                        if it.get("code_review"):
-                            od, oi, osz, om = _stat_identity(Path(it["dst_orig"]))
-                            task_store.move_archive_metadata(
-                                it["src_cur"], it["dst_orig"],
-                                dst_dev=od, dst_ino=oi, dst_size=osz, dst_mtime_ns=om,
-                            )
-                        else:
-                            task_store.delete_archive_metadata(it["src_cur"])
+                        _restore_archive_metadata_snapshot(
+                            task_store,
+                            Path(it["src_cur"]),
+                            Path(it["dst_orig"]),
+                            str(it.get("prev_meta_json") or ""),
+                            code_review=bool(it.get("code_review")),
+                        )
                     except Exception:
                         pass
             _persist_undo_batch_state(undo_log_path, state, task_store)
@@ -2233,6 +2360,7 @@ def run_undo(
             group_missing: List[str] = []
             group_errors: List[Tuple[str, str]] = []
             group_plans: List[Tuple[str, Path, Path, Tuple[str, str, int, int]]] = []
+            prev_meta_snapshots: Dict[str, str] = {}
             extra_moves: List[Tuple[Path, Path, Tuple[str, str, int, int]]] = []
             extra_seen: Set[Path] = set()
             group_cur_paths: Set[Path] = {item[4] for item in group}
@@ -2420,6 +2548,24 @@ def run_undo(
                                     ))
 
                     group_plans.append((row_key, cur, orig, verified_cur_id))
+                    if (
+                        code_review
+                        and cur.suffix.lower() in VIDEO_EXTS
+                        and task_store is not None
+                        and hasattr(task_store, "lookup_journal_identity")
+                    ):
+                        try:
+                            j_row = task_store.lookup_journal_identity(
+                                str(undo_log_path),
+                                str(cur),
+                                str(orig),
+                                raw_dst=str(raw_cur),
+                                raw_src=str(raw_orig),
+                            )
+                            if j_row and j_row.get("meta_json"):
+                                prev_meta_snapshots[row_key] = _extract_prev_meta_snapshot(str(j_row["meta_json"]))
+                        except Exception:
+                            pass
                 except Exception as exc:
                     group_errors.append((row_key, f"{cur} -> {orig}: {exc}"))
 
@@ -2457,6 +2603,7 @@ def run_undo(
                             "src_mtime_ns": src_id[3],
                             "is_video": cur.suffix.lower() in VIDEO_EXTS,
                             "code_review": code_review,
+                            "prev_meta_json": prev_meta_snapshots.get(rk or "", ""),
                         }
                         for rk, cur, orig, src_id in all_group_moves
                     ],
@@ -2610,18 +2757,13 @@ def run_undo(
                         pass
                 if rk is not None and task_store is not None and cur.suffix.lower() in VIDEO_EXTS:
                     try:
-                        if code_review:
-                            o_dev, o_ino, o_size, o_mtime = _stat_identity(orig)
-                            task_store.move_archive_metadata(
-                                str(cur),
-                                str(orig),
-                                dst_dev=o_dev,
-                                dst_ino=o_ino,
-                                dst_size=o_size,
-                                dst_mtime_ns=o_mtime,
-                            )
-                        else:
-                            task_store.delete_archive_metadata(str(cur))
+                        _restore_archive_metadata_snapshot(
+                            task_store,
+                            cur,
+                            orig,
+                            prev_meta_snapshots.get(rk, ""),
+                            code_review=code_review,
+                        )
                     except Exception:
                         pass
     finally:
