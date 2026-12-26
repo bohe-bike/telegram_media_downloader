@@ -695,18 +695,50 @@ class _IntegrationMixin:
         dst_nfo = dst_vid.with_suffix(".nfo")
         log_path = Path(exec_res["results"][0]["backup"])
 
-        # 模拟回滚途中 NFO 已移回下载目录、视频仍在媒体库时进程被强杀
+        # 模拟回滚途中 NFO 已移回下载目录、视频仍在媒体库时进程被强杀（持久化真实源/目标身份）
+        vid_st = dst_vid.stat(follow_symlinks=False)
+        nfo_src_st = dst_nfo.stat(follow_symlinks=False)
         os.replace(dst_nfo, nfo)
+        nfo_dst_st = nfo.stat(follow_symlinks=False)
         self.svc.task_store.record_undo_group_plan(
             log_path.name,
             "g-1",
             [
-                {"row_key": "1", "src_cur": str(dst_nfo), "dst_orig": str(nfo), "is_video": False, "code_review": False},
-                {"row_key": "0", "src_cur": str(dst_vid), "dst_orig": str(vid), "is_video": True, "code_review": False},
+                {
+                    "row_key": "1",
+                    "src_cur": str(dst_nfo),
+                    "dst_orig": str(nfo),
+                    "src_dev": str(nfo_src_st.st_dev),
+                    "src_ino": str(nfo_src_st.st_ino),
+                    "src_size": int(nfo_src_st.st_size),
+                    "src_mtime_ns": int(nfo_src_st.st_mtime_ns),
+                    "is_video": False,
+                    "code_review": False,
+                },
+                {
+                    "row_key": "0",
+                    "src_cur": str(dst_vid),
+                    "dst_orig": str(vid),
+                    "src_dev": str(vid_st.st_dev),
+                    "src_ino": str(vid_st.st_ino),
+                    "src_size": int(vid_st.st_size),
+                    "src_mtime_ns": int(vid_st.st_mtime_ns),
+                    "is_video": True,
+                    "code_review": False,
+                },
             ],
         )
-        self.svc.task_store.update_undo_item_stage(log_path.name, "g-1", 0, "moved")
-        mark_undo_batch_status(log_path, "undoing")
+        self.svc.task_store.update_undo_item_stage(
+            log_path.name,
+            "g-1",
+            0,
+            "moved",
+            dst_dev=str(nfo_dst_st.st_dev),
+            dst_ino=str(nfo_dst_st.st_ino),
+            dst_size=int(nfo_dst_st.st_size),
+            dst_mtime_ns=int(nfo_dst_st.st_mtime_ns),
+        )
+        mark_undo_batch_status(log_path, "undoing", task_store=self.svc.task_store)
 
         res = self.svc.startup()
         self.assertEqual(res["reconciled_undos"]["reverted"], 1)

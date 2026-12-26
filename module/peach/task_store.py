@@ -100,6 +100,9 @@ class TaskStore:
                     stage TEXT NOT NULL,
                     undo_log TEXT NOT NULL DEFAULT '',
                     undo_log_name TEXT NOT NULL DEFAULT '',
+                    group_key TEXT NOT NULL DEFAULT '',
+                    dst_size INTEGER NOT NULL DEFAULT 0,
+                    dst_mtime_ns INTEGER NOT NULL DEFAULT 0,
                     error TEXT NOT NULL DEFAULT '',
                     meta_json TEXT NOT NULL DEFAULT '',
                     updated_at REAL NOT NULL,
@@ -112,6 +115,12 @@ class TaskStore:
                 conn.execute("ALTER TABLE move_journal ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''")
             if "undo_log_name" not in cols:
                 conn.execute("ALTER TABLE move_journal ADD COLUMN undo_log_name TEXT NOT NULL DEFAULT ''")
+            if "group_key" not in cols:
+                conn.execute("ALTER TABLE move_journal ADD COLUMN group_key TEXT NOT NULL DEFAULT ''")
+            if "dst_size" not in cols:
+                conn.execute("ALTER TABLE move_journal ADD COLUMN dst_size INTEGER NOT NULL DEFAULT 0")
+            if "dst_mtime_ns" not in cols:
+                conn.execute("ALTER TABLE move_journal ADD COLUMN dst_mtime_ns INTEGER NOT NULL DEFAULT 0")
             # 回填旧库的日志文件名索引列（同时兼容 POSIX 与 Windows 路径）
             missing_names = conn.execute(
                 "SELECT task_id, seq, undo_log FROM move_journal WHERE undo_log != '' AND undo_log_name = ''"
@@ -130,6 +139,9 @@ class TaskStore:
                 "CREATE INDEX IF NOT EXISTS idx_move_journal_lookup ON move_journal(undo_log_name, dst, src, updated_at DESC)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_move_journal_group ON move_journal(undo_log_name, group_key)"
+            )
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS undo_journal (
                     undo_log_name TEXT NOT NULL,
@@ -138,6 +150,14 @@ class TaskStore:
                     row_key TEXT NOT NULL DEFAULT '',
                     src_cur TEXT NOT NULL,
                     dst_orig TEXT NOT NULL,
+                    src_dev TEXT NOT NULL DEFAULT '',
+                    src_ino TEXT NOT NULL DEFAULT '',
+                    src_size INTEGER NOT NULL DEFAULT 0,
+                    src_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    dst_dev TEXT NOT NULL DEFAULT '',
+                    dst_ino TEXT NOT NULL DEFAULT '',
+                    dst_size INTEGER NOT NULL DEFAULT 0,
+                    dst_mtime_ns INTEGER NOT NULL DEFAULT 0,
                     stage TEXT NOT NULL,
                     is_video INTEGER NOT NULL DEFAULT 0,
                     code_review INTEGER NOT NULL DEFAULT 0,
@@ -147,7 +167,47 @@ class TaskStore:
                 )
                 """
             )
+            ucols = {r["name"] for r in conn.execute("PRAGMA table_info(undo_journal)").fetchall()}
+            for cname, cdef in (
+                ("src_dev", "TEXT NOT NULL DEFAULT ''"),
+                ("src_ino", "TEXT NOT NULL DEFAULT ''"),
+                ("src_size", "INTEGER NOT NULL DEFAULT 0"),
+                ("src_mtime_ns", "INTEGER NOT NULL DEFAULT 0"),
+                ("dst_dev", "TEXT NOT NULL DEFAULT ''"),
+                ("dst_ino", "TEXT NOT NULL DEFAULT ''"),
+                ("dst_size", "INTEGER NOT NULL DEFAULT 0"),
+                ("dst_mtime_ns", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if cname not in ucols:
+                    conn.execute(f"ALTER TABLE undo_journal ADD COLUMN {cname} {cdef}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_undo_journal_stage ON undo_journal(stage)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS undo_batches (
+                    undo_log_name TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    restored_rows_json TEXT NOT NULL DEFAULT '[]',
+                    missing_rows_json TEXT NOT NULL DEFAULT '[]',
+                    needs_review_rows_json TEXT NOT NULL DEFAULT '[]',
+                    restored INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0,
+                    undone_at REAL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS root_identities (
+                    root_path TEXT PRIMARY KEY,
+                    dev TEXT NOT NULL,
+                    ino TEXT NOT NULL,
+                    sentinel TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS file_mutations (
@@ -495,6 +555,7 @@ class TaskStore:
         src_size: int,
         src_mtime_ns: int,
         undo_log: str,
+        group_key: str = "",
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         now = time.time()
@@ -505,19 +566,20 @@ class TaskStore:
                 """
                 INSERT INTO move_journal(
                     task_id, seq, src, dst, src_dev, src_ino, src_size, src_mtime_ns,
-                    stage, undo_log, undo_log_name, meta_json, updated_at
+                    stage, undo_log, undo_log_name, group_key, meta_json, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id, seq) DO UPDATE SET
                     stage = 'intent',
                     error = '',
                     undo_log_name = excluded.undo_log_name,
+                    group_key = CASE WHEN excluded.group_key != '' THEN excluded.group_key ELSE move_journal.group_key END,
                     meta_json = CASE WHEN excluded.meta_json != '' THEN excluded.meta_json ELSE move_journal.meta_json END,
                     updated_at = excluded.updated_at
                 """,
                 (
                     task_id, seq, src, dst, src_dev, src_ino, src_size, src_mtime_ns,
-                    undo_log, undo_log_name, meta_json, now,
+                    undo_log, undo_log_name, group_key, meta_json, now,
                 ),
             )
 
@@ -530,6 +592,8 @@ class TaskStore:
         temp_path: Optional[str] = None,
         dst_dev: Optional[str] = None,
         dst_ino: Optional[str] = None,
+        dst_size: Optional[int] = None,
+        dst_mtime_ns: Optional[int] = None,
         move_mode: Optional[str] = None,
         error: Optional[str] = None,
     ) -> None:
@@ -545,6 +609,12 @@ class TaskStore:
         if dst_ino is not None:
             sets.append("dst_ino = ?")
             vals.append(dst_ino)
+        if dst_size is not None:
+            sets.append("dst_size = ?")
+            vals.append(int(dst_size))
+        if dst_mtime_ns is not None:
+            sets.append("dst_mtime_ns = ?")
+            vals.append(int(dst_mtime_ns))
         if move_mode is not None:
             sets.append("move_mode = ?")
             vals.append(move_mode)
@@ -818,6 +888,169 @@ class TaskStore:
                     ),
                 )
 
+    def list_incomplete_journal_dsts(self) -> Set[str]:
+        """列出尚处于未提交/待核对阶段的目标路径，防止归档复核在恢复前误改分类。"""
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT dst FROM move_journal
+                 WHERE stage IN ('intent', 'copying', 'published', 'both_exist_matched', 'manual_review')
+                """
+            ).fetchall()
+        return {str(r["dst"]) for r in rows if r["dst"]}
+
+    def list_incomplete_journal_groups(self) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
+        """按 (undo_log_name, group_key) 聚合包含未完成事务的整个正向移动文件组。"""
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM move_journal
+                 WHERE (undo_log_name, group_key) IN (
+                     SELECT DISTINCT undo_log_name, group_key
+                       FROM move_journal
+                      WHERE group_key != ''
+                        AND stage IN ('intent', 'copying', 'published', 'both_exist_matched', 'manual_review')
+                 )
+                 ORDER BY undo_log_name, group_key, seq ASC
+                """
+            ).fetchall()
+        groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for r in rows:
+            groups.setdefault((str(r["undo_log_name"]), str(r["group_key"])), []).append(dict(r))
+        return groups
+
+    def record_root_identity(
+        self,
+        root_path: str,
+        *,
+        dev: str,
+        ino: str,
+        sentinel: str = "",
+    ) -> None:
+        now = time.time()
+        norm = str(Path(root_path).resolve())
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO root_identities(root_path, dev, ino, sentinel, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(root_path) DO UPDATE SET
+                    dev = excluded.dev,
+                    ino = excluded.ino,
+                    sentinel = CASE WHEN excluded.sentinel != '' THEN excluded.sentinel ELSE root_identities.sentinel END,
+                    updated_at = excluded.updated_at
+                """,
+                (norm, str(dev), str(ino), sentinel, now),
+            )
+
+    def get_root_identity(self, root_path: str) -> Optional[Dict[str, Any]]:
+        norm = str(Path(root_path).resolve())
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM root_identities WHERE root_path = ?",
+                (norm,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_undo_batch(
+        self,
+        undo_log_name: str,
+        *,
+        status: str,
+        completed: bool,
+        restored_rows: List[str],
+        missing_rows: List[str],
+        needs_review_rows: List[str],
+        restored: int,
+        failed: int,
+        undone_at: Optional[float] = None,
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO undo_batches(
+                    undo_log_name, status, completed, restored_rows_json,
+                    missing_rows_json, needs_review_rows_json, restored, failed,
+                    undone_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(undo_log_name) DO UPDATE SET
+                    status = excluded.status,
+                    completed = excluded.completed,
+                    restored_rows_json = excluded.restored_rows_json,
+                    missing_rows_json = excluded.missing_rows_json,
+                    needs_review_rows_json = excluded.needs_review_rows_json,
+                    restored = excluded.restored,
+                    failed = excluded.failed,
+                    undone_at = excluded.undone_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    undo_log_name,
+                    status,
+                    1 if completed else 0,
+                    json.dumps(restored_rows, ensure_ascii=False),
+                    json.dumps(missing_rows, ensure_ascii=False),
+                    json.dumps(needs_review_rows, ensure_ascii=False),
+                    int(restored),
+                    int(failed),
+                    undone_at,
+                    now,
+                ),
+            )
+
+    def get_undo_batch(self, undo_log_name: str) -> Optional[Dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM undo_batches WHERE undo_log_name = ?",
+                (undo_log_name,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "status": str(row["status"]),
+            "completed": bool(row["completed"]),
+            "restored_rows": json.loads(row["restored_rows_json"] or "[]"),
+            "missing_rows": json.loads(row["missing_rows_json"] or "[]"),
+            "needs_review_rows": json.loads(row["needs_review_rows_json"] or "[]"),
+            "restored": int(row["restored"]),
+            "failed": int(row["failed"]),
+            "undone_at": row["undone_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_undo_batch_names(self) -> List[str]:
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute("SELECT undo_log_name FROM undo_batches").fetchall()
+        return [str(r["undo_log_name"]) for r in rows]
+
+    def delete_undo_batch(self, undo_log_name: str) -> None:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM undo_batches WHERE undo_log_name = ?", (undo_log_name,))
+
+    def get_committed_undo_row_keys(self, undo_log_name: str) -> List[str]:
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT row_key FROM undo_journal
+                 WHERE undo_log_name = ? AND stage = 'committed' AND row_key != ''
+                """,
+                (undo_log_name,),
+            ).fetchall()
+        return sorted({str(r["row_key"]) for r in rows}, key=int)
+
+    def list_incomplete_undo_groups_for_log(self, undo_log_name: str) -> int:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(DISTINCT group_key) AS cnt FROM undo_journal
+                 WHERE undo_log_name = ? AND stage IN ('planned', 'moved')
+                """,
+                (undo_log_name,),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
     def record_undo_group_plan(
         self,
         undo_log_name: str,
@@ -835,9 +1068,10 @@ class TaskStore:
                     """
                     INSERT INTO undo_journal(
                         undo_log_name, group_key, item_seq, row_key, src_cur, dst_orig,
+                        src_dev, src_ino, src_size, src_mtime_ns,
                         stage, is_video, code_review, error, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, 'planned', ?, ?, '', ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, '', ?)
                     """,
                     (
                         undo_log_name,
@@ -846,6 +1080,10 @@ class TaskStore:
                         str(item.get("row_key") or ""),
                         str(item["src_cur"]),
                         str(item["dst_orig"]),
+                        str(item.get("src_dev") or ""),
+                        str(item.get("src_ino") or ""),
+                        int(item.get("src_size") or 0),
+                        int(item.get("src_mtime_ns") or 0),
                         1 if item.get("is_video") else 0,
                         1 if item.get("code_review") else 0,
                         now,
@@ -859,16 +1097,36 @@ class TaskStore:
         item_seq: int,
         stage: str,
         error: str = "",
+        *,
+        dst_dev: str = "",
+        dst_ino: str = "",
+        dst_size: Optional[int] = None,
+        dst_mtime_ns: Optional[int] = None,
     ) -> None:
         now = time.time()
+        sets = ["stage = ?", "error = ?", "updated_at = ?"]
+        vals: List[Any] = [stage, error, now]
+        if dst_dev:
+            sets.append("dst_dev = ?")
+            vals.append(str(dst_dev))
+        if dst_ino:
+            sets.append("dst_ino = ?")
+            vals.append(str(dst_ino))
+        if dst_size is not None:
+            sets.append("dst_size = ?")
+            vals.append(int(dst_size))
+        if dst_mtime_ns is not None:
+            sets.append("dst_mtime_ns = ?")
+            vals.append(int(dst_mtime_ns))
+        vals.extend([undo_log_name, group_key, item_seq])
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
-                """
+                f"""
                 UPDATE undo_journal
-                   SET stage = ?, error = ?, updated_at = ?
+                   SET {', '.join(sets)}
                  WHERE undo_log_name = ? AND group_key = ? AND item_seq = ?
                 """,
-                (stage, error, now, undo_log_name, group_key, item_seq),
+                vals,
             )
 
     def finalize_undo_group(
@@ -877,7 +1135,11 @@ class TaskStore:
         group_key: str,
         stage: str,
         error: str = "",
+        *,
+        row_keys: Optional[List[str]] = None,
+        total_csv_rows: Optional[int] = None,
     ) -> None:
+        """在同一 SQLite 事务内提交 undo_journal 组状态与 undo_batches 权威批次状态。"""
         now = time.time()
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
@@ -888,6 +1150,82 @@ class TaskStore:
                 """,
                 (stage, error, now, undo_log_name, group_key),
             )
+            if stage == "committed":
+                if row_keys is None:
+                    rrows = conn.execute(
+                        "SELECT DISTINCT row_key FROM undo_journal WHERE undo_log_name = ? AND group_key = ? AND row_key != ''",
+                        (undo_log_name, group_key),
+                    ).fetchall()
+                    add_keys = {str(r["row_key"]) for r in rrows}
+                else:
+                    add_keys = {str(k) for k in row_keys if str(k)}
+                existing = conn.execute(
+                    "SELECT * FROM undo_batches WHERE undo_log_name = ?",
+                    (undo_log_name,),
+                ).fetchone()
+                prev_keys = set(json.loads(existing["restored_rows_json"] or "[]")) if existing else set()
+                prev_missing = set(json.loads(existing["missing_rows_json"] or "[]")) if existing else set()
+                prev_review = set(json.loads(existing["needs_review_rows_json"] or "[]")) if existing else set()
+                merged_keys = sorted(prev_keys | add_keys, key=int)
+                new_missing = sorted(prev_missing - add_keys, key=int)
+                new_review = sorted(prev_review - add_keys, key=int)
+                incomplete_mj = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM move_journal
+                     WHERE undo_log_name = ?
+                       AND stage IN ('intent', 'copying', 'published', 'both_exist_matched', 'manual_review')
+                    """,
+                    (undo_log_name,),
+                ).fetchone()["cnt"]
+                incomplete_uj = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM undo_journal
+                     WHERE undo_log_name = ? AND stage IN ('planned', 'moved')
+                    """,
+                    (undo_log_name,),
+                ).fetchone()["cnt"]
+                is_done = (
+                    total_csv_rows is not None
+                    and total_csv_rows > 0
+                    and len(merged_keys) >= total_csv_rows
+                    and incomplete_mj == 0
+                    and incomplete_uj == 0
+                    and not new_missing
+                    and not new_review
+                )
+                batch_status = "completed" if is_done else (existing["status"] if existing else "undoing")
+                conn.execute(
+                    """
+                    INSERT INTO undo_batches(
+                        undo_log_name, status, completed, restored_rows_json,
+                        missing_rows_json, needs_review_rows_json, restored, failed,
+                        undone_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(undo_log_name) DO UPDATE SET
+                        status = excluded.status,
+                        completed = excluded.completed,
+                        restored_rows_json = excluded.restored_rows_json,
+                        missing_rows_json = excluded.missing_rows_json,
+                        needs_review_rows_json = excluded.needs_review_rows_json,
+                        restored = excluded.restored,
+                        failed = excluded.failed,
+                        undone_at = excluded.undone_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        undo_log_name,
+                        batch_status,
+                        1 if is_done else 0,
+                        json.dumps(merged_keys, ensure_ascii=False),
+                        json.dumps(new_missing, ensure_ascii=False),
+                        json.dumps(new_review, ensure_ascii=False),
+                        len(merged_keys),
+                        int(existing["failed"]) if existing else 0,
+                        now,
+                        now,
+                    ),
+                )
 
     def list_incomplete_undo_groups(self) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
         with self._lock, closing(self._connect()) as conn:

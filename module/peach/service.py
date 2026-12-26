@@ -1365,8 +1365,7 @@ class PeachService:
         ) if self.data_dir.exists() else []
         statuses: Dict[str, Dict[str, Any]] = {}
         for name in logs:
-            state = read_undo_batch_status(self.data_dir / name)
-            statuses[name] = state
+            statuses[name] = read_undo_batch_status(self.data_dir / name, task_store=self.task_store)
         return {"logs": logs, "statuses": statuses}
 
     def run_undo_log(self, log_name: str) -> Dict[str, Any]:
@@ -1377,7 +1376,7 @@ class PeachService:
         with self.task_lock:
             self.latest_preview_path.unlink(missing_ok=True)
             log_path = self.data_dir / safe_name
-            before_state = read_undo_batch_status(log_path)
+            before_state = read_undo_batch_status(log_path, task_store=self.task_store)
             before_status = str(before_state.get("status") or "")
             if before_status == "running":
                 return {
@@ -1398,7 +1397,7 @@ class PeachService:
                 allowed_source_roots=self.allowed_rollback_roots(),
                 task_store=self.task_store,
             )
-            after_state = read_undo_batch_status(log_path)
+            after_state = read_undo_batch_status(log_path, task_store=self.task_store)
             self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance"])
             self.record_log(f"[撤销回滚] {safe_name}: 恢复 {restored} 个，失败 {failed} 个")
             out: Dict[str, Any] = {
@@ -1407,7 +1406,7 @@ class PeachService:
                 "status": after_state.get("status", ""),
                 "errors": errors[:50],
             }
-            if was_completed:
+            if was_completed and after_state.get("status") == "completed":
                 out["already_undone"] = True
             return out
 

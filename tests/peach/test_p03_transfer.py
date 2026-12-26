@@ -129,8 +129,8 @@ class P03TransferTests(unittest.TestCase):
         dst1 = self.library / "03_动漫_3D" / "c1.mp4"
         dst1.write_bytes(b"1111")
         st1 = dst1.stat()
-        self.store.journal_intent("t1", 1, src=str(src1), dst=str(dst1), src_dev="0", src_ino="0", src_size=4, src_mtime_ns=0, undo_log=str(undo_csv))
-        self.store.journal_update("t1", 1, stage="published", dst_dev=str(st1.st_dev), dst_ino=str(st1.st_ino), move_mode="copy")
+        self.store.journal_intent("t1", 1, src=str(src1), dst=str(dst1), src_dev="0", src_ino="0", src_size=4, src_mtime_ns=st1.st_mtime_ns, undo_log=str(undo_csv))
+        self.store.journal_update("t1", 1, stage="published", dst_dev=str(st1.st_dev), dst_ino=str(st1.st_ino), dst_size=4, dst_mtime_ns=st1.st_mtime_ns, move_mode="copy")
 
         src2 = self.sources / "3D" / "c2.mp4"
         dst2 = self.library / "03_动漫_3D" / "c2.mp4"

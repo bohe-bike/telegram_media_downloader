@@ -374,6 +374,7 @@ def build_plans(
                     reason=reason,
                     detected_code=code,
                     review=review,
+                    video_group=str(vid),
                 ))
 
                 for comp, comp_dst in zip(sidecars, comp_dsts):
@@ -384,6 +385,7 @@ def build_plans(
                         category=category,
                         reason=f"配套文件 ({vid.name})",
                         detected_code=code or "",
+                        video_group=str(vid),
                     ))
 
             remaining_images = [img for img in images if img not in claimed_files]

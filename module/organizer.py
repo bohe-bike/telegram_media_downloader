@@ -4215,7 +4215,7 @@ def _execute_peach_entry(
             )
             return entry
 
-        # 先持久化整组移动意图日志（主视频含分类依据），再执行移动
+        # 先持久化整组移动意图日志（统一 group_key，主视频含分类依据），再执行移动
         archive_meta_payload = (
             {
                 "source_tag": str(entry.get("peach_source_tag") or ""),
@@ -4231,8 +4231,28 @@ def _execute_peach_entry(
             else None
         )
         seq = svc.task_store.next_journal_seq(journal_task_id)
+        forward_group_key = f"fwd-{journal_task_id}-{seq}"
         group_journal_rows: List[Tuple[int, Path, Path, MovePlan, Optional[Dict[str, Any]]]] = []
         try:
+            # 记录来源根目录卷身份（选择最长匹配根目录，与回滚侧 _owning_allowed_root 保持一致）
+            src_resolved = src_path.resolve()
+            matched_roots = []
+            for r_root in svc.allowed_rollback_roots():
+                try:
+                    src_resolved.relative_to(r_root)
+                    matched_roots.append(r_root)
+                except ValueError:
+                    continue
+            if matched_roots:
+                owning_root = max(matched_roots, key=lambda r: len(r.parts))
+                if owning_root.is_dir():
+                    try:
+                        rst = owning_root.stat(follow_symlinks=False)
+                        svc.task_store.record_root_identity(
+                            str(owning_root), dev=str(rst.st_dev), ino=str(rst.st_ino)
+                        )
+                    except OSError:
+                        pass
             svc.task_store.journal_intent(
                 journal_task_id,
                 seq,
@@ -4243,6 +4263,7 @@ def _execute_peach_entry(
                 src_size=int(before_st.st_size),
                 src_mtime_ns=int(before_st.st_mtime_ns),
                 undo_log=str(undo_log_path),
+                group_key=forward_group_key,
                 meta=archive_meta_payload,
             )
             group_journal_rows.append((seq, src_path, dst_path, expected_plan, archive_meta_payload))
@@ -4258,6 +4279,7 @@ def _execute_peach_entry(
                     src_size=int(comp_st.st_size),
                     src_mtime_ns=int(comp_st.st_mtime_ns),
                     undo_log=str(undo_log_path),
+                    group_key=forward_group_key,
                 )
                 group_journal_rows.append((comp_seq, comp_src, comp_dst, comp_expected, None))
         except Exception as exc:
@@ -4360,6 +4382,7 @@ def _execute_peach_entry(
             )
             return entry
 
+        commit_errors: List[str] = []
         for row_seq, m_src, m_dst, _, meta_payload in group_journal_rows:
             d_dev, d_ino, d_size, d_mtime = row_stats[row_seq]
             try:
@@ -4378,12 +4401,23 @@ def _execute_peach_entry(
                     )
                 else:
                     svc.task_store.commit_journal_and_metadata(journal_task_id, row_seq)
-            except Exception:
-                pass
+            except Exception as exc:
+                # 严禁静默吞掉数据库提交异常：保留 published 日志并明确报错，阻止错误复核
+                commit_errors.append(f"{m_dst.name}: {exc}")
+                continue
             try:
                 svc.file_index.record_move(m_src, m_dst)
             except Exception:
                 pass
+
+        if commit_errors:
+            entry["backup"] = str(undo_log_path)
+            entry["status"] = "failed"
+            entry["message"] = (
+                f"文件已移动至 {target}，但分类元数据/事务提交失败（已保留恢复日志，请重启或核对恢复）："
+                f"{'，'.join(commit_errors[:3])}"
+            )
+            return entry
 
         moved_companions = len(companion_plans)
         companion_errors: List[str] = []
@@ -4670,11 +4704,13 @@ def _begin_peach_batch(selected: List[dict], backup_root: str) -> Optional[Path]
     if undo_log_path is None:
         return None
     try:
+        from module.peach.service import get_service
         from module.peach.transfer import mark_undo_batch_status
 
         mark_undo_batch_status(
             undo_log_path,
             "running",
+            task_store=get_service().task_store,
             extra={"batch_id": os.path.basename(backup_root)},
         )
     except Exception:
@@ -4686,13 +4722,19 @@ def _finish_peach_batch(undo_log_path: Optional[Path]) -> None:
     if undo_log_path is None:
         return
     try:
+        from module.peach.service import get_service
         from module.peach.transfer import mark_undo_batch_status
 
-        if undo_log_path.is_file() and undo_log_path.stat().st_size > 0:
-            mark_undo_batch_status(undo_log_path, "ready")
+        svc = get_service()
+        incomplete = svc.task_store.journal_incomplete_counts_for_undo_log(str(undo_log_path))
+        if incomplete:
+            mark_undo_batch_status(undo_log_path, "needs_review", task_store=svc.task_store)
+        elif undo_log_path.is_file() and undo_log_path.stat().st_size > 0:
+            mark_undo_batch_status(undo_log_path, "ready", task_store=svc.task_store)
         else:
             state_path = undo_log_path.with_name(f"{undo_log_path.name}.state.json")
             state_path.unlink(missing_ok=True)
+            svc.task_store.delete_undo_batch(undo_log_path.name)
     except Exception:
         pass
 

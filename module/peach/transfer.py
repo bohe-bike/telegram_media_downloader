@@ -226,14 +226,100 @@ def _save_undo_state(undo_log_path: Path, state: Dict[str, Any]) -> None:
     os.replace(tmp_path, state_path)
 
 
+def _count_csv_rows(undo_log_path: Path) -> int:
+    if not undo_log_path.is_file() or undo_log_path.stat().st_size == 0:
+        return 0
+    try:
+        with undo_log_path.open("r", newline="", encoding="utf-8-sig") as f:
+            return sum(1 for _ in csv.DictReader(f))
+    except OSError:
+        return 0
+
+
+def derive_undo_batch_status(undo_log_path: Path, task_store: Any = None) -> Dict[str, Any]:
+    """以 SQLite（undo_batches + undo_journal + move_journal）为权威来源推导批次状态，JSON 仅作缓存。"""
+    cache_state = _load_undo_state(undo_log_path)
+    if task_store is None or not hasattr(task_store, "get_undo_batch"):
+        return cache_state
+
+    log_name = undo_log_path.name
+    db_batch = task_store.get_undo_batch(log_name)
+    committed_keys = (
+        task_store.get_committed_undo_row_keys(log_name)
+        if hasattr(task_store, "get_committed_undo_row_keys")
+        else []
+    )
+    incomplete_mj = (
+        task_store.journal_incomplete_counts_for_undo_log(str(undo_log_path))
+        if hasattr(task_store, "journal_incomplete_counts_for_undo_log")
+        else {}
+    )
+    incomplete_uj = (
+        task_store.list_incomplete_undo_groups_for_log(log_name)
+        if hasattr(task_store, "list_incomplete_undo_groups_for_log")
+        else 0
+    )
+
+    if db_batch is None and not committed_keys and not incomplete_mj and not incomplete_uj:
+        return cache_state
+
+    base = dict(cache_state)
+    if db_batch is not None:
+        base.update(db_batch)
+    restored_set = {str(x) for x in base.get("restored_rows") or []} | {str(x) for x in committed_keys}
+    base["restored_rows"] = sorted(restored_set, key=int)
+    base["restored"] = max(int(base.get("restored") or 0), len(base["restored_rows"]))
+    total_rows = _count_csv_rows(undo_log_path)
+
+    if base.get("status") == "running":
+        base["completed"] = False
+    elif incomplete_mj or incomplete_uj:
+        base["status"] = "needs_review"
+        base["completed"] = False
+    elif total_rows > 0 and len(base["restored_rows"]) >= total_rows and not base.get("missing_rows") and not base.get("needs_review_rows"):
+        base["status"] = "completed"
+        base["completed"] = True
+    elif total_rows > 0 and len(base["restored_rows"]) < total_rows and (base.get("completed") or base.get("status") == "completed"):
+        # 若此前误标已完成但 CSV 随后补齐了新行，立即撤销过期完成结论
+        base["status"] = "ready"
+        base["completed"] = False
+    elif base.get("status") == "undoing":
+        base["status"] = "ready"
+        base["completed"] = False
+    return base
+
+
+def _persist_undo_batch_state(undo_log_path: Path, state: Dict[str, Any], task_store: Any = None) -> None:
+    if task_store is not None and hasattr(task_store, "upsert_undo_batch"):
+        try:
+            task_store.upsert_undo_batch(
+                undo_log_path.name,
+                status=str(state.get("status") or "ready"),
+                completed=bool(state.get("completed")),
+                restored_rows=[str(x) for x in state.get("restored_rows") or []],
+                missing_rows=[str(x) for x in state.get("missing_rows") or []],
+                needs_review_rows=[str(x) for x in state.get("needs_review_rows") or []],
+                restored=int(state.get("restored") or 0),
+                failed=int(state.get("failed") or 0),
+                undone_at=state.get("undone_at"),
+            )
+        except Exception:
+            pass
+    try:
+        _save_undo_state(undo_log_path, state)
+    except OSError:
+        pass
+
+
 def mark_undo_batch_status(
     undo_log_path: Path,
     status: str,
     *,
     extra: Optional[Dict[str, Any]] = None,
+    task_store: Any = None,
 ) -> None:
-    """更新整理批次生命周期状态（running / ready / undoing / completed / waiting_retry / needs_review）。"""
-    state = _load_undo_state(undo_log_path)
+    """更新整理批次生命周期状态（SQLite 权威写入 + JSON 缓存刷新）。"""
+    state = derive_undo_batch_status(undo_log_path, task_store)
     state["status"] = status
     state["updated_at"] = time.time()
     if status in {"running", "ready", "waiting_retry", "needs_review"}:
@@ -242,50 +328,79 @@ def mark_undo_batch_status(
         state["completed"] = True
     if extra:
         state.update(extra)
-    _save_undo_state(undo_log_path, state)
+    _persist_undo_batch_state(undo_log_path, state, task_store)
 
 
-def read_undo_batch_status(undo_log_path: Path) -> Dict[str, Any]:
-    """读取整理批次生命周期与回滚状态。"""
-    return _load_undo_state(undo_log_path)
+def read_undo_batch_status(undo_log_path: Path, task_store: Any = None) -> Dict[str, Any]:
+    """读取整理批次生命周期与回滚状态（优先 SQLite 权威状态）。"""
+    return derive_undo_batch_status(undo_log_path, task_store)
 
 
 def recover_stale_undo_batches(data_dir: Path, task_store: Any = None) -> Dict[str, int]:
-    """启动时恢复上次进程异常退出遗留的 running 批次状态。"""
-    counts = {"ready": 0, "needs_review": 0, "removed": 0}
+    """启动时基于 SQLite 权威状态恢复遗留 running/undoing 批次及缺失的 JSON 缓存。"""
+    counts = {"ready": 0, "needs_review": 0, "completed": 0, "removed": 0}
     if not data_dir.is_dir():
         return counts
+    log_names: Set[str] = set()
     for state_path in sorted(data_dir.glob("undo_log_*.csv.state.json")):
-        log_name = state_path.name[: -len(".state.json")]
+        log_names.add(state_path.name[: -len(".state.json")])
+    for csv_path in sorted(data_dir.glob("undo_log_*.csv")):
+        log_names.add(csv_path.name)
+    if task_store is not None and hasattr(task_store, "list_undo_batch_names"):
+        try:
+            log_names.update(task_store.list_undo_batch_names())
+        except Exception:
+            pass
+
+    for log_name in sorted(log_names):
         undo_log_path = data_dir / log_name
-        state = _load_undo_state(undo_log_path)
-        if state.get("status") != "running":
-            continue
-        incomplete = {}
+        state_path = _undo_state_path(undo_log_path)
+        state = derive_undo_batch_status(undo_log_path, task_store)
+        incomplete_mj = {}
         if task_store is not None and hasattr(task_store, "journal_incomplete_counts_for_undo_log"):
             try:
-                incomplete = task_store.journal_incomplete_counts_for_undo_log(str(undo_log_path)) or {}
+                incomplete_mj = task_store.journal_incomplete_counts_for_undo_log(str(undo_log_path)) or {}
             except Exception:
-                incomplete = {}
-        if incomplete:
-            mark_undo_batch_status(undo_log_path, "needs_review")
+                incomplete_mj = {}
+        incomplete_uj = 0
+        if task_store is not None and hasattr(task_store, "list_incomplete_undo_groups_for_log"):
+            try:
+                incomplete_uj = task_store.list_incomplete_undo_groups_for_log(log_name)
+            except Exception:
+                incomplete_uj = 0
+
+        cur_status = str(state.get("status") or "ready")
+        if cur_status == "completed":
+            _persist_undo_batch_state(undo_log_path, state, task_store)
+            counts["completed"] += 1
+            continue
+        if incomplete_mj or incomplete_uj:
+            state["status"] = "needs_review"
+            state["completed"] = False
+            _persist_undo_batch_state(undo_log_path, state, task_store)
             counts["needs_review"] += 1
             continue
-        has_rows = False
-        if undo_log_path.is_file() and undo_log_path.stat().st_size > 0:
-            try:
-                with undo_log_path.open("r", newline="", encoding="utf-8-sig") as f:
-                    has_rows = next(csv.DictReader(f), None) is not None
-            except OSError:
-                has_rows = False
-        if has_rows:
-            mark_undo_batch_status(undo_log_path, "ready")
+        if cur_status not in {"running", "undoing"}:
+            if state_path.is_file() or (task_store is not None and hasattr(task_store, "get_undo_batch") and task_store.get_undo_batch(log_name) is not None):
+                _persist_undo_batch_state(undo_log_path, state, task_store)
+            continue
+
+        total_rows = _count_csv_rows(undo_log_path)
+        if total_rows > 0:
+            state["status"] = "ready"
+            state["completed"] = False
+            _persist_undo_batch_state(undo_log_path, state, task_store)
             counts["ready"] += 1
         else:
             try:
                 state_path.unlink(missing_ok=True)
             except OSError:
                 pass
+            if task_store is not None and hasattr(task_store, "delete_undo_batch"):
+                try:
+                    task_store.delete_undo_batch(log_name)
+                except Exception:
+                    pass
             counts["removed"] += 1
     return counts
 
@@ -480,7 +595,14 @@ def move_exclusive(
         os.link(src, dst)
         dst_stat = dst.stat(follow_symlinks=False)
         if journal_hook:
-            journal_hook(stage="published", move_mode="fast", dst_dev=str(dst_stat.st_dev), dst_ino=str(dst_stat.st_ino))
+            journal_hook(
+                stage="published",
+                move_mode="fast",
+                dst_dev=str(dst_stat.st_dev),
+                dst_ino=str(dst_stat.st_ino),
+                dst_size=int(dst_stat.st_size),
+                dst_mtime_ns=int(dst_stat.st_mtime_ns),
+            )
     except FileExistsError:
         raise FileExistsError("目标已存在，已跳过") from None
     except OSError as exc:
@@ -544,7 +666,14 @@ def move_exclusive(
                 raise FileExistsError("目标已存在，已跳过") from None
             dst_stat = dst.stat(follow_symlinks=False)
             if journal_hook:
-                journal_hook(stage="published", move_mode="copy", dst_dev=str(dst_stat.st_dev), dst_ino=str(dst_stat.st_ino))
+                journal_hook(
+                    stage="published",
+                    move_mode="copy",
+                    dst_dev=str(dst_stat.st_dev),
+                    dst_ino=str(dst_stat.st_ino),
+                    dst_size=int(dst_stat.st_size),
+                    dst_mtime_ns=int(dst_stat.st_mtime_ns),
+                )
             temp.unlink(missing_ok=True)
         except Exception:
             temp.unlink(missing_ok=True)
@@ -617,166 +746,274 @@ def execute_plans(
     effective_task_id = task_id or f"batch-{undo_log_path.stem}-{uuid4().hex[:8]}"
     from .classifier import VIDEO_EXTS
 
+    # 按 video_group 聚合为原子文件组（未分组单文件自成一组）
+    plan_groups: List[List[MovePlan]] = []
+    group_index: Dict[str, List[MovePlan]] = {}
+    for p in planned_list:
+        if p.video_group:
+            if p.video_group not in group_index:
+                grp: List[MovePlan] = []
+                group_index[p.video_group] = grp
+                plan_groups.append(grp)
+            group_index[p.video_group].append(p)
+        else:
+            plan_groups.append([p])
+
     if not undo_append:
-        mark_undo_batch_status(undo_log_path, "running")
+        mark_undo_batch_status(undo_log_path, "running", task_store=task_store)
     try:
         with undo_log_path.open(open_mode, newline="", encoding=open_encoding) as f:
             writer = csv.writer(f)
             if write_header:
                 writer.writerow(UNDO_CSV_FIELDS)
             f.flush()
-            failed_video = None
-            for seq, p in enumerate(planned_list, start=1):
-                is_companion = bool(p.video_group) and p.video_group != str(p.src)
-                if progress and progress.is_cancelled() and not is_companion:
+            seq_counter = 0
+            for group in plan_groups:
+                if progress and progress.is_cancelled():
                     break
-                if is_companion and p.video_group == failed_video:
-                    failed += 1
-                    errors.append(f"{p.src}：主视频移动失败，保留配套文件")
+                # 第一阶段：预写入整组移动意图日志（共享 group_key），确保任一成员中断都不会漏记同伴
+                group_rows: List[Tuple[int, MovePlan, bool]] = []
+                fwd_group_key = f"fwd-{effective_task_id}-{group[0].video_group or str(group[0].src)}"
+                intent_error = ""
+                for p in group:
+                    seq_counter += 1
+                    cur_seq = seq_counter
+                    has_journal = False
+                    if task_store is not None:
+                        try:
+                            st = p.src.stat(follow_symlinks=False)
+                            item_meta = (
+                                {
+                                    "detected_code": p.detected_code,
+                                    "category": p.category,
+                                    "reason": p.reason,
+                                    "is_code_review": is_code_review,
+                                }
+                                if p.src.suffix.lower() in VIDEO_EXTS
+                                else None
+                            )
+                            task_store.journal_intent(
+                                effective_task_id, cur_seq,
+                                src=str(p.src), dst=str(p.dst),
+                                src_dev=str(st.st_dev), src_ino=str(st.st_ino),
+                                src_size=st.st_size, src_mtime_ns=st.st_mtime_ns,
+                                undo_log=str(undo_log_path),
+                                group_key=fwd_group_key,
+                                meta=item_meta,
+                            )
+                            has_journal = True
+                        except OSError as exc:
+                            intent_error = f"{p.src} -> {p.dst}: {exc}"
+                            break
+                    group_rows.append((cur_seq, p, has_journal))
+
+                if intent_error:
+                    if task_store is not None:
+                        for g_seq, _, g_has in group_rows:
+                            if g_has:
+                                try:
+                                    task_store.journal_update(effective_task_id, g_seq, stage="failed", error=intent_error)
+                                except Exception:
+                                    pass
+                    failed += len(group)
+                    errors.append(intent_error)
                     if progress:
                         progress.failed_files = failed
-                        progress.files += 1
-                    continue
-                if progress:
-                    progress.current_index = seq
-                    progress.current_name = p.src.name
-                    progress.current_bytes = 0
-                    progress.current_total = p.size
-                    progress.touch()
-
-                hook = None
-                if task_store is not None:
-                    try:
-                        st = p.src.stat(follow_symlinks=False)
-                        item_meta = (
-                            {
-                                "detected_code": p.detected_code,
-                                "category": p.category,
-                                "reason": p.reason,
-                                "is_code_review": is_code_review,
-                            }
-                            if p.src.suffix.lower() in VIDEO_EXTS
-                            else None
-                        )
-                        task_store.journal_intent(
-                            effective_task_id, seq,
-                            src=str(p.src), dst=str(p.dst),
-                            src_dev=str(st.st_dev), src_ino=str(st.st_ino),
-                            src_size=st.st_size, src_mtime_ns=st.st_mtime_ns,
-                            undo_log=str(undo_log_path),
-                            meta=item_meta,
-                        )
-                        hook = lambda **kw: task_store.journal_update(effective_task_id, seq, **kw)
-                    except OSError:
-                        hook = None
-
-                try:
-                    move_exclusive(p.src, p.dst, expected=p, progress=progress, journal_hook=hook)
-                except (OSError, ValueError) as exc:
-                    if p.video_group and not is_companion:
-                        failed_video = p.video_group
-                    failed += 1
-                    errors.append(f"{p.src} -> {p.dst}: {exc}")
-                    if task_store is not None and hook is not None:
-                        task_store.journal_update(effective_task_id, seq, stage="failed", error=str(exc))
-                    if progress:
-                        progress.failed_files = failed
-                        progress.files += 1
+                        progress.files += len(group)
                         progress.touch()
                     continue
 
-                dst_dev = dst_ino = ""
-                dst_size: Optional[int] = None
-                dst_mtime_ns: Optional[int] = None
-                try:
-                    dst_dev, dst_ino, dst_size, dst_mtime_ns = _stat_identity(p.dst)
-                except OSError:
-                    pass
-                if include_identity:
-                    writer.writerow([
-                        str(p.dst),
-                        str(p.src),
-                        dst_dev,
-                        dst_ino,
-                        "" if dst_size is None else str(dst_size),
-                        "" if dst_mtime_ns is None else str(dst_mtime_ns),
-                    ])
-                else:
-                    writer.writerow([str(p.dst), str(p.src)])
+                # 第二阶段：成组移动；任一成员失败立即反向撤回已移动成员，避免视频与 NFO 分离
+                moved_items: List[Tuple[int, MovePlan, bool, Dict[str, Any]]] = []
+                group_move_error = ""
+                for g_seq, p, g_has in group_rows:
+                    if progress:
+                        progress.current_index = g_seq
+                        progress.current_name = p.src.name
+                        progress.current_bytes = 0
+                        progress.current_total = p.size
+                        progress.touch()
+                    hook = None
+                    if task_store is not None and g_has:
+                        def _make_hook(target_seq: int):
+                            return lambda **kw: task_store.journal_update(effective_task_id, target_seq, **kw)
+                        hook = _make_hook(g_seq)
+                    try:
+                        move_exclusive(p.src, p.dst, expected=p, progress=progress, journal_hook=hook)
+                        d_dev = d_ino = ""
+                        d_size: Optional[int] = None
+                        d_mtime: Optional[int] = None
+                        try:
+                            d_dev, d_ino, d_size, d_mtime = _stat_identity(p.dst)
+                        except OSError:
+                            pass
+                        moved_items.append((
+                            g_seq, p, g_has,
+                            {"dst_dev": d_dev, "dst_ino": d_ino, "dst_size": d_size, "dst_mtime_ns": d_mtime},
+                        ))
+                    except (OSError, ValueError) as exc:
+                        group_move_error = f"{p.src} -> {p.dst}: {exc}"
+                        if task_store is not None and g_has:
+                            try:
+                                task_store.journal_update(effective_task_id, g_seq, stage="failed", error=str(exc))
+                            except Exception:
+                                pass
+                        break
+
+                if group_move_error:
+                    revert_errors: List[str] = []
+                    for m_seq, mp, m_has, m_id in reversed(moved_items):
+                        if not _item_matches_undo_dst_identity(mp.dst, m_id):
+                            revert_errors.append(f"撤回前目标身份不符，保留现场 {mp.dst}")
+                            if task_store is not None and m_has:
+                                try:
+                                    task_store.journal_update(effective_task_id, m_seq, stage="manual_review", error="撤回前身份不符")
+                                except Exception:
+                                    pass
+                            continue
+                        try:
+                            move_exclusive(mp.dst, mp.src)
+                            if task_store is not None and m_has:
+                                try:
+                                    task_store.journal_update(effective_task_id, m_seq, stage="reverted", error="同组其他文件失败，已自动撤回")
+                                except Exception:
+                                    pass
+                        except Exception as rev_exc:
+                            revert_errors.append(f"撤回失败 {mp.dst} -> {mp.src}: {rev_exc}")
+                            if task_store is not None and m_has:
+                                try:
+                                    task_store.journal_update(effective_task_id, m_seq, stage="manual_review", error=str(rev_exc))
+                                except Exception:
+                                    pass
+                    if task_store is not None:
+                        moved_seqs = {m[0] for m in moved_items}
+                        for g_seq, _, g_has in group_rows:
+                            if g_has and g_seq not in moved_seqs:
+                                try:
+                                    task_store.journal_update(effective_task_id, g_seq, stage="failed", error=group_move_error)
+                                except Exception:
+                                    pass
+                    failed += len(group)
+                    err_msg = group_move_error
+                    if revert_errors:
+                        err_msg += "；" + "；".join(revert_errors)
+                    errors.append(err_msg)
+                    if progress:
+                        progress.failed_files = failed
+                        progress.files += len(group)
+                        progress.touch()
+                    continue
+
+                # 第三阶段：整组移动成功后写入回滚 CSV，并原子提交 journal + archive_metadata
+                for _, p, _, m_id in moved_items:
+                    if include_identity:
+                        writer.writerow([
+                            str(p.dst),
+                            str(p.src),
+                            m_id["dst_dev"],
+                            m_id["dst_ino"],
+                            "" if m_id["dst_size"] is None else str(m_id["dst_size"]),
+                            "" if m_id["dst_mtime_ns"] is None else str(m_id["dst_mtime_ns"]),
+                        ])
+                    else:
+                        writer.writerow([str(p.dst), str(p.src)])
                 f.flush()
-                if task_store is not None:
-                    is_vid = p.src.suffix.lower() in VIDEO_EXTS
-                    try:
-                        if hasattr(task_store, "commit_journal_and_metadata") and hook is not None:
-                            if is_vid and is_code_review:
-                                task_store.commit_journal_and_metadata(
-                                    effective_task_id, seq,
-                                    archive_meta={
-                                        "detected_code": p.detected_code,
-                                        "category": p.category,
-                                        "reason": p.reason,
-                                    },
-                                    move_old_path=str(p.src),
-                                    move_new_path=str(p.dst),
-                                    dst_dev=dst_dev,
-                                    dst_ino=dst_ino,
-                                    dst_size=dst_size,
-                                    dst_mtime_ns=dst_mtime_ns,
-                                )
-                            elif is_vid:
-                                task_store.commit_journal_and_metadata(
-                                    effective_task_id, seq,
-                                    archive_meta={
-                                        "current_path": str(p.dst),
-                                        "original_path": str(p.src),
-                                        "detected_code": p.detected_code,
-                                        "category": p.category,
-                                        "reason": p.reason,
-                                    },
-                                    dst_dev=dst_dev,
-                                    dst_ino=dst_ino,
-                                    dst_size=dst_size or 0,
-                                    dst_mtime_ns=dst_mtime_ns or 0,
-                                )
+
+                for g_seq, p, g_has, m_id in moved_items:
+                    dst_dev = str(m_id["dst_dev"] or "")
+                    dst_ino = str(m_id["dst_ino"] or "")
+                    dst_size = m_id["dst_size"]
+                    dst_mtime_ns = m_id["dst_mtime_ns"]
+                    if task_store is not None:
+                        is_vid = p.src.suffix.lower() in VIDEO_EXTS
+                        try:
+                            if hasattr(task_store, "commit_journal_and_metadata") and g_has:
+                                if is_vid and is_code_review:
+                                    task_store.commit_journal_and_metadata(
+                                        effective_task_id, g_seq,
+                                        archive_meta={
+                                            "detected_code": p.detected_code,
+                                            "category": p.category,
+                                            "reason": p.reason,
+                                        },
+                                        move_old_path=str(p.src),
+                                        move_new_path=str(p.dst),
+                                        dst_dev=dst_dev,
+                                        dst_ino=dst_ino,
+                                        dst_size=dst_size,
+                                        dst_mtime_ns=dst_mtime_ns,
+                                    )
+                                elif is_vid:
+                                    task_store.commit_journal_and_metadata(
+                                        effective_task_id, g_seq,
+                                        archive_meta={
+                                            "current_path": str(p.dst),
+                                            "original_path": str(p.src),
+                                            "detected_code": p.detected_code,
+                                            "category": p.category,
+                                            "reason": p.reason,
+                                        },
+                                        dst_dev=dst_dev,
+                                        dst_ino=dst_ino,
+                                        dst_size=dst_size or 0,
+                                        dst_mtime_ns=dst_mtime_ns or 0,
+                                    )
+                                else:
+                                    task_store.commit_journal_and_metadata(effective_task_id, g_seq)
                             else:
-                                task_store.commit_journal_and_metadata(effective_task_id, seq)
-                        else:
-                            if hook is not None:
-                                task_store.journal_update(effective_task_id, seq, stage="committed")
-                            if is_vid and is_code_review:
-                                task_store.move_archive_metadata(
-                                    str(p.src), str(p.dst),
-                                    category=p.category, detected_code=p.detected_code, reason=p.reason,
-                                    dst_dev=dst_dev, dst_ino=dst_ino, dst_size=dst_size, dst_mtime_ns=dst_mtime_ns,
-                                )
-                            elif is_vid:
-                                task_store.record_archive_metadata(
-                                    current_path=str(p.dst), original_path=str(p.src),
-                                    detected_code=p.detected_code, category=p.category, reason=p.reason,
-                                    dst_dev=dst_dev, dst_ino=dst_ino, dst_size=dst_size or 0, dst_mtime_ns=dst_mtime_ns or 0,
-                                )
-                    except Exception:
-                        pass
-                if file_index is not None:
-                    try:
-                        file_index.record_move(p.src, p.dst)
-                    except Exception:
-                        pass
-                touched_parents.add(p.src.parent.resolve())
-                moved += 1
-                if progress:
-                    progress.succeeded_files = moved
-                    progress.files += 1
-                    progress.touch()
+                                if g_has:
+                                    task_store.journal_update(effective_task_id, g_seq, stage="committed")
+                                if is_vid and is_code_review:
+                                    task_store.move_archive_metadata(
+                                        str(p.src), str(p.dst),
+                                        category=p.category, detected_code=p.detected_code, reason=p.reason,
+                                        dst_dev=dst_dev, dst_ino=dst_ino, dst_size=dst_size, dst_mtime_ns=dst_mtime_ns,
+                                    )
+                                elif is_vid:
+                                    task_store.record_archive_metadata(
+                                        current_path=str(p.dst), original_path=str(p.src),
+                                        detected_code=p.detected_code, category=p.category, reason=p.reason,
+                                        dst_dev=dst_dev, dst_ino=dst_ino, dst_size=dst_size or 0, dst_mtime_ns=dst_mtime_ns or 0,
+                                    )
+                        except Exception as exc:
+                            failed += 1
+                            errors.append(f"{p.dst}: 分类元数据/事务提交失败（已保留恢复日志）：{exc}")
+                            if progress:
+                                progress.failed_files = failed
+                            continue
+                    if file_index is not None:
+                        try:
+                            file_index.record_move(p.src, p.dst)
+                        except Exception:
+                            pass
+                    touched_parents.add(p.src.parent.resolve())
+                    moved += 1
+                    if progress:
+                        progress.succeeded_files = moved
+                        progress.files += 1
+                        progress.touch()
     finally:
         if not undo_append:
-            if moved > 0:
-                mark_undo_batch_status(undo_log_path, "ready")
+            incomplete_mj = {}
+            if task_store is not None and hasattr(task_store, "journal_incomplete_counts_for_undo_log"):
+                try:
+                    incomplete_mj = task_store.journal_incomplete_counts_for_undo_log(str(undo_log_path)) or {}
+                except Exception:
+                    incomplete_mj = {}
+            if incomplete_mj:
+                mark_undo_batch_status(undo_log_path, "needs_review", task_store=task_store)
+            elif moved > 0:
+                mark_undo_batch_status(undo_log_path, "ready", task_store=task_store)
             else:
                 try:
                     _undo_state_path(undo_log_path).unlink(missing_ok=True)
                 except OSError:
                     pass
+                if task_store is not None and hasattr(task_store, "delete_undo_batch"):
+                    try:
+                        task_store.delete_undo_batch(undo_log_path.name)
+                    except Exception:
+                        pass
 
     removed_dirs = 0
     if cleanup_empty_subdirs and touched_parents:
@@ -865,9 +1102,131 @@ def append_undo_row_dedup(
 _append_undo_row_dedup = append_undo_row_dedup
 
 
+def _reconcile_forward_groups(task_store: Any, file_index: Any = None) -> Dict[str, int]:
+    """整组恢复正向整理中断：若同组仅部分成员已移入库，则核验身份后整组撤回源目录，绝不拆散。"""
+    counts = {"reverted": 0, "manual_review": 0}
+    if not hasattr(task_store, "list_incomplete_journal_groups"):
+        return counts
+    incomplete_groups = task_store.list_incomplete_journal_groups()
+    for (undo_log_name, group_key), items in incomplete_groups.items():
+        if len(items) <= 1:
+            continue
+        moved_items: List[Dict[str, Any]] = []
+        pending_items: List[Dict[str, Any]] = []
+        conflict = False
+        for row in items:
+            src = Path(row["src"])
+            dst = Path(row["dst"])
+            s_ex = src.exists()
+            d_ex = dst.exists()
+            if s_ex and d_ex:
+                conflict = True
+            elif not s_ex and d_ex:
+                moved_items.append(row)
+            elif s_ex and not d_ex:
+                pending_items.append(row)
+            else:
+                conflict = True
+
+        # 全组都已到达目标（如仅 CSV 写入失败）交给后续单条 committed/补写逻辑统一提交
+        if not conflict and moved_items and not pending_items:
+            continue
+
+        # 组内仅部分已移入目标：整组预校验身份后将已移成员撤回源目录
+        if not conflict and moved_items and pending_items:
+            pre_ok = True
+            for row in moved_items:
+                src = Path(row["src"])
+                dst = Path(row["dst"])
+                if dst.is_symlink() or not dst.is_file() or not src.parent.is_dir():
+                    pre_ok = False
+                    break
+                try:
+                    d_st = dst.stat(follow_symlinks=False)
+                except OSError:
+                    pre_ok = False
+                    break
+                exp_dev = str(row.get("dst_dev") or "")
+                exp_ino = str(row.get("dst_ino") or "")
+                raw_d_sz = _parse_optional_int(row.get("dst_size"))
+                raw_d_mt = _parse_optional_int(row.get("dst_mtime_ns"))
+                exp_sz = raw_d_sz if raw_d_sz is not None else _parse_optional_int(row.get("src_size"))
+                exp_mt = raw_d_mt if raw_d_mt is not None else _parse_optional_int(row.get("src_mtime_ns"))
+                if not exp_dev or not exp_ino or not _identity_matches(
+                    d_st, dst_dev=exp_dev, dst_ino=exp_ino, dst_size=exp_sz, dst_mtime_ns=exp_mt
+                ):
+                    pre_ok = False
+                    break
+            if pre_ok:
+                for row in pending_items:
+                    src = Path(row["src"])
+                    if src.is_symlink() or not src.is_file():
+                        pre_ok = False
+                        break
+                    try:
+                        s_st = src.stat(follow_symlinks=False)
+                    except OSError:
+                        pre_ok = False
+                        break
+                    if not _identity_matches(
+                        s_st,
+                        dst_dev=str(row.get("src_dev") or ""),
+                        dst_ino=str(row.get("src_ino") or ""),
+                        dst_size=_parse_optional_int(row.get("src_size")),
+                        dst_mtime_ns=_parse_optional_int(row.get("src_mtime_ns")),
+                    ):
+                        pre_ok = False
+                        break
+            if pre_ok:
+                revert_ok = True
+                for row in reversed(moved_items):
+                    src = Path(row["src"])
+                    dst = Path(row["dst"])
+                    try:
+                        move_exclusive(dst, src)
+                        if file_index is not None:
+                            try:
+                                file_index.record_move(dst, src)
+                            except Exception:
+                                pass
+                    except Exception:
+                        revert_ok = False
+                        break
+                if revert_ok:
+                    for row in items:
+                        temp = Path(row["temp_path"]) if row.get("temp_path") else None
+                        if temp and temp.name.startswith(".peach-move-") and temp.exists():
+                            temp.unlink(missing_ok=True)
+                        task_store.journal_update(
+                            row["task_id"], row["seq"], stage="reverted", error="正向整理中断，已整组撤回源目录"
+                        )
+                        if hasattr(task_store, "delete_archive_metadata") and row.get("dst"):
+                            try:
+                                task_store.delete_archive_metadata(str(row["dst"]))
+                            except Exception:
+                                pass
+                    counts["reverted"] += 1
+                    continue
+
+        # 其余不确定/冲突/身份不符情况：整组冻结为 manual_review
+        for row in items:
+            task_store.journal_update(
+                row["task_id"], row["seq"], stage="manual_review", error="正向整理组状态异常或身份不符，已冻结待人工核对"
+            )
+        if items and items[0].get("undo_log"):
+            mark_undo_batch_status(Path(items[0]["undo_log"]), "needs_review", task_store=task_store)
+        counts["manual_review"] += 1
+    return counts
+
+
 def reconcile_interrupted_moves(task_store: Any, file_index: Any = None) -> Dict[str, int]:
-    """启动或手动核对未提交的逐项移动日志（幂等）。"""
-    counts = {"committed": 0, "cleaned_temp": 0, "both_exist_matched": 0, "manual_review": 0}
+    """启动或手动核对未提交的正向移动日志（先整组恢复，再补齐全组已移入项的 CSV 与元数据，幂等）。"""
+    counts = {"committed": 0, "cleaned_temp": 0, "both_exist_matched": 0, "reverted": 0, "manual_review": 0}
+    grp_counts = _reconcile_forward_groups(task_store, file_index)
+    counts["reverted"] += grp_counts["reverted"]
+    counts["manual_review"] += grp_counts["manual_review"]
+    touched_logs: Set[Path] = set()
+
     for row in task_store.list_incomplete_journal():
         task_id = row["task_id"]
         seq = row["seq"]
@@ -881,15 +1240,25 @@ def reconcile_interrupted_moves(task_store: Any, file_index: Any = None) -> Dict
         if not src_exists and dst_exists:
             try:
                 dst_st = dst.stat(follow_symlinks=False)
+                raw_d_sz = _parse_optional_int(row.get("dst_size"))
+                raw_d_mt = _parse_optional_int(row.get("dst_mtime_ns"))
+                exp_sz = raw_d_sz if raw_d_sz is not None else _parse_optional_int(row.get("src_size"))
+                exp_mt = raw_d_mt if raw_d_mt is not None else _parse_optional_int(row.get("src_mtime_ns"))
                 if (
                     row["dst_dev"]
-                    and str(dst_st.st_dev) == row["dst_dev"]
-                    and str(dst_st.st_ino) == row["dst_ino"]
-                    and dst_st.st_size == row["src_size"]
+                    and not dst.is_symlink()
+                    and _identity_matches(
+                        dst_st,
+                        dst_dev=str(row["dst_dev"]),
+                        dst_ino=str(row["dst_ino"]),
+                        dst_size=exp_sz,
+                        dst_mtime_ns=exp_mt,
+                    )
                 ):
                     if row["undo_log"]:
+                        u_path = Path(row["undo_log"])
                         append_undo_row_dedup(
-                            Path(row["undo_log"]),
+                            u_path,
                             str(dst),
                             str(src),
                             dst_dev=str(dst_st.st_dev),
@@ -897,6 +1266,7 @@ def reconcile_interrupted_moves(task_store: Any, file_index: Any = None) -> Dict
                             dst_size=int(dst_st.st_size),
                             dst_mtime_ns=int(dst_st.st_mtime_ns),
                         )
+                        touched_logs.add(u_path)
                     raw_meta_json = str(row.get("meta_json") or "").strip()
                     meta_data: Optional[Dict[str, Any]] = None
                     if raw_meta_json:
@@ -1000,6 +1370,33 @@ def reconcile_interrupted_moves(task_store: Any, file_index: Any = None) -> Dict
         # 情况 4：两端均缺失或无法确认
         task_store.journal_update(task_id, seq, stage="manual_review", error="源与目标均不可见，请核对挂载与文件状态")
         counts["manual_review"] += 1
+
+    # 补写 CSV 并提交事务后，按 SQLite 权威状态刷新批次状态（使此前过期 completed / 可修复 needs_review 失效）
+    for u_path in touched_logs:
+        refreshed = derive_undo_batch_status(u_path, task_store)
+        incomplete_mj = (
+            task_store.journal_incomplete_counts_for_undo_log(str(u_path))
+            if hasattr(task_store, "journal_incomplete_counts_for_undo_log")
+            else {}
+        )
+        incomplete_uj = (
+            task_store.list_incomplete_undo_groups_for_log(u_path.name)
+            if hasattr(task_store, "list_incomplete_undo_groups_for_log")
+            else 0
+        )
+        total_rows = _count_csv_rows(u_path)
+        if (
+            refreshed.get("status") == "needs_review"
+            and not incomplete_mj
+            and not incomplete_uj
+            and not refreshed.get("needs_review_rows")
+            and int(refreshed.get("failed") or 0) == 0
+            and total_rows > 0
+            and len(refreshed.get("restored_rows") or []) < total_rows
+        ):
+            refreshed["status"] = "ready"
+            refreshed["completed"] = False
+        _persist_undo_batch_state(u_path, refreshed, task_store)
 
     return counts
 
@@ -1133,7 +1530,14 @@ def review_archived_codes(
     source, target = source.resolve(), target.resolve()
     originals: Dict[Path, Path] = {}
     archive_meta: Dict[Path, Dict[str, Any]] = {}
+    incomplete_dsts: Set[Path] = set()
     progress.stage = "读取归档记录"
+    if task_store is not None and hasattr(task_store, "list_incomplete_journal_dsts"):
+        try:
+            for d_str in task_store.list_incomplete_journal_dsts() or ():
+                incomplete_dsts.add(remap_legacy_path(Path(d_str), legacy_target, target))
+        except Exception:
+            pass
     if task_store is not None and hasattr(task_store, "list_archive_metadata"):
         try:
             raw_meta = task_store.list_archive_metadata() or {}
@@ -1187,6 +1591,13 @@ def review_archived_codes(
                 progress.check_cancelled()
                 progress.files += 1
                 if video.is_symlink() or not video.is_file() or video.resolve() != video:
+                    continue
+                if video in incomplete_dsts:
+                    plans.append(MovePlan(
+                        video, video, "待核对",
+                        "该文件移动事务或分类元数据尚未提交恢复，暂不参与自动分类复核",
+                        status="REVIEW", review=True,
+                    ))
                     continue
                 relative = parent.relative_to(root)
                 original = originals.get(video)
@@ -1324,12 +1735,63 @@ def _group_undo_entries(
     return groups
 
 
+def _item_matches_undo_dst_identity(path: Path, it: Dict[str, Any]) -> bool:
+    """校验已回滚到 dst_orig 的文件身份（优先使用复制/发布后记录的 dst_*，否则退回 src_*，缺失身份一律拒绝）。"""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        attrs = path.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    dst_dev = str(it.get("dst_dev") or "").strip()
+    dst_ino = str(it.get("dst_ino") or "").strip()
+    if dst_dev and dst_ino:
+        return _identity_matches(
+            attrs,
+            dst_dev=dst_dev,
+            dst_ino=dst_ino,
+            dst_size=_parse_optional_int(it.get("dst_size")),
+            dst_mtime_ns=_parse_optional_int(it.get("dst_mtime_ns")),
+        )
+    src_dev = str(it.get("src_dev") or "").strip()
+    src_ino = str(it.get("src_ino") or "").strip()
+    if src_dev and src_ino:
+        return _identity_matches(
+            attrs,
+            dst_dev=src_dev,
+            dst_ino=src_ino,
+            dst_size=_parse_optional_int(it.get("src_size")),
+            dst_mtime_ns=_parse_optional_int(it.get("src_mtime_ns")),
+        )
+    return False
+
+
+def _item_matches_undo_src_identity(path: Path, it: Dict[str, Any]) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    src_dev = str(it.get("src_dev") or "").strip()
+    src_ino = str(it.get("src_ino") or "").strip()
+    if not src_dev or not src_ino:
+        return False
+    try:
+        attrs = path.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    return _identity_matches(
+        attrs,
+        dst_dev=src_dev,
+        dst_ino=src_ino,
+        dst_size=_parse_optional_int(it.get("src_size")),
+        dst_mtime_ns=_parse_optional_int(it.get("src_mtime_ns")),
+    )
+
+
 def reconcile_interrupted_undos(
     data_dir: Path,
     task_store: Any = None,
     file_index: Any = None,
 ) -> Dict[str, int]:
-    """启动或重试回滚前恢复中断的 undo_journal 组：全部移完则补提交，否则撤回已移成员保持文件组完整。"""
+    """启动或重试回滚前恢复中断的 undo_journal 组：强制校验每个成员身份，身份不符绝不自动移动。"""
     counts = {"completed": 0, "reverted": 0, "manual_review": 0}
     if task_store is None or not hasattr(task_store, "list_incomplete_undo_groups"):
         return counts
@@ -1340,8 +1802,11 @@ def reconcile_interrupted_undos(
 
     for (undo_log_name, group_key), items in incomplete_groups.items():
         undo_log_path = data_dir / undo_log_name
+        total_csv_rows = _count_csv_rows(undo_log_path)
         all_at_orig = True
         any_conflict = False
+        moved_to_revert: List[Dict[str, Any]] = []
+        still_at_src: List[Dict[str, Any]] = []
         for it in items:
             src_cur = Path(it["src_cur"])
             dst_orig = Path(it["dst_orig"])
@@ -1350,17 +1815,31 @@ def reconcile_interrupted_undos(
             if s_exists and d_exists:
                 any_conflict = True
                 all_at_orig = False
-            elif not d_exists:
+            elif not s_exists and d_exists:
+                moved_to_revert.append(it)
+            elif s_exists and not d_exists:
+                still_at_src.append(it)
+                all_at_orig = False
+            else:
+                any_conflict = True
                 all_at_orig = False
 
         if all_at_orig and not any_conflict:
-            task_store.finalize_undo_group(undo_log_name, group_key, "committed")
-            state = _load_undo_state(undo_log_path)
-            restored_set = {str(x) for x in state.get("restored_rows") or []}
+            identities_ok = all(_item_matches_undo_dst_identity(Path(it["dst_orig"]), it) for it in items)
+            if not identities_ok:
+                task_store.finalize_undo_group(
+                    undo_log_name, group_key, "manual_review", "中断回滚目标身份不符，已冻结待人工核对"
+                )
+                mark_undo_batch_status(undo_log_path, "needs_review", task_store=task_store)
+                counts["manual_review"] += 1
+                continue
+            row_keys = [str(it.get("row_key") or "") for it in items if str(it.get("row_key") or "")]
+            task_store.finalize_undo_group(
+                undo_log_name, group_key, "committed",
+                row_keys=row_keys, total_csv_rows=total_csv_rows,
+            )
+            state = derive_undo_batch_status(undo_log_path, task_store)
             for it in items:
-                rk = str(it.get("row_key") or "")
-                if rk:
-                    restored_set.add(rk)
                 if file_index is not None:
                     try:
                         file_index.record_move(Path(it["src_cur"]), Path(it["dst_orig"]))
@@ -1378,40 +1857,55 @@ def reconcile_interrupted_undos(
                             task_store.delete_archive_metadata(it["src_cur"])
                     except Exception:
                         pass
-            state["restored_rows"] = sorted(restored_set, key=int)
-            _save_undo_state(undo_log_path, state)
+            _persist_undo_batch_state(undo_log_path, state, task_store)
             counts["completed"] += 1
             continue
 
-        # 组内未全部回滚：把已移到 dst_orig 的成员撤回 src_cur，保证视频与 NFO 重新成组
-        revert_ok = not any_conflict
-        for it in reversed(items):
+        # 组内未全部回滚：整组预校验所有成员身份后，才允许把已移成员撤回 src_cur
+        pre_ok = not any_conflict
+        if pre_ok:
+            for it in moved_to_revert:
+                src_cur = Path(it["src_cur"])
+                dst_orig = Path(it["dst_orig"])
+                if not src_cur.parent.is_dir() or not _item_matches_undo_dst_identity(dst_orig, it):
+                    pre_ok = False
+                    break
+        if pre_ok:
+            for it in still_at_src:
+                if not _item_matches_undo_src_identity(Path(it["src_cur"]), it):
+                    pre_ok = False
+                    break
+
+        if not pre_ok:
+            task_store.finalize_undo_group(
+                undo_log_name, group_key, "manual_review",
+                "中断回滚检测到文件被替换、冲突或缺失身份，已冻结待人工核对",
+            )
+            mark_undo_batch_status(undo_log_path, "needs_review", task_store=task_store)
+            counts["manual_review"] += 1
+            continue
+
+        revert_ok = True
+        for it in reversed(moved_to_revert):
             src_cur = Path(it["src_cur"])
             dst_orig = Path(it["dst_orig"])
-            if dst_orig.exists() and not src_cur.exists():
-                if not src_cur.parent.is_dir():
-                    revert_ok = False
-                    break
-                try:
-                    move_exclusive(dst_orig, src_cur)
-                except Exception:
-                    revert_ok = False
-                    break
-            elif not src_cur.exists() and not dst_orig.exists():
+            try:
+                move_exclusive(dst_orig, src_cur)
+            except Exception:
                 revert_ok = False
                 break
 
         if revert_ok:
             task_store.finalize_undo_group(undo_log_name, group_key, "reverted")
-            state = _load_undo_state(undo_log_path)
+            state = derive_undo_batch_status(undo_log_path, task_store)
             if state.get("status") in {"undoing", "running", "waiting_retry"}:
                 state["status"] = "ready"
                 state["completed"] = False
-                _save_undo_state(undo_log_path, state)
+            _persist_undo_batch_state(undo_log_path, state, task_store)
             counts["reverted"] += 1
         else:
             task_store.finalize_undo_group(undo_log_name, group_key, "manual_review", "中断回滚撤回失败，请人工核对")
-            mark_undo_batch_status(undo_log_path, "needs_review")
+            mark_undo_batch_status(undo_log_path, "needs_review", task_store=task_store)
             counts["manual_review"] += 1
 
     return counts
@@ -1448,17 +1942,21 @@ def run_undo(
     if not undo_log_path.exists():
         return 0, 1, [f"找不到撤销日志: {undo_log_path}"]
 
-    state = _load_undo_state(undo_log_path)
+    state = derive_undo_batch_status(undo_log_path, task_store)
     if state.get("status") == "running":
         return 0, 1, ["该整理批次仍在执行中，请等待批次结束后再回滚"]
+    if task_store is not None and hasattr(task_store, "list_incomplete_undo_groups"):
+        reconcile_interrupted_undos(undo_log_path.parent, task_store, file_index)
+        state = derive_undo_batch_status(undo_log_path, task_store)
     if state.get("completed") or state.get("status") == "completed":
         return 0, 1, ["该回滚批次已执行完成，禁止重复回滚"]
 
-    if task_store is not None and hasattr(task_store, "list_incomplete_undo_groups"):
-        reconcile_interrupted_undos(undo_log_path.parent, task_store, file_index)
-        state = _load_undo_state(undo_log_path)
-        if state.get("completed") or state.get("status") == "completed":
-            return 0, 1, ["该回滚批次已执行完成，禁止重复回滚"]
+    # 回滚前再次核验该批次不存在未提交的正向事务（防止 CSV 仅写入一半时误回滚）
+    if task_store is not None and hasattr(task_store, "journal_incomplete_counts_for_undo_log"):
+        incomplete_mj = task_store.journal_incomplete_counts_for_undo_log(str(undo_log_path)) or {}
+        if incomplete_mj:
+            mark_undo_batch_status(undo_log_path, "needs_review", task_store=task_store)
+            return 0, 1, ["该批次存在未提交或未完整写入回滚日志的事务，请先恢复或人工核对"]
 
     restored = 0
     failed = 0
@@ -1540,10 +2038,21 @@ def run_undo(
                     if owning is None:
                         group_errors.append((row_key, f"{cur} -> {orig}: 原始路径超出允许的回滚目录"))
                         continue
-                    # 精确检查该文件所属的独立根目录是否在线，禁止自动重建离线挂载根目录
+                    # 精确检查该文件所属的独立根目录是否在线且卷身份（dev/ino/哨兵）一致，禁止误写入替换的空目录
                     if not owning.is_dir():
                         group_missing.append(row_key)
                         continue
+                    if task_store is not None and hasattr(task_store, "get_root_identity"):
+                        rec_root = task_store.get_root_identity(str(owning))
+                        if rec_root:
+                            o_st = owning.stat(follow_symlinks=False)
+                            if str(o_st.st_dev) != str(rec_root.get("dev")) or str(o_st.st_ino) != str(rec_root.get("ino")):
+                                group_missing.append(row_key)
+                                continue
+                            sentinel = str(rec_root.get("sentinel") or "").strip()
+                            if sentinel and not (owning / sentinel).exists():
+                                group_missing.append(row_key)
+                                continue
                 try:
                     orig_resolved = orig.resolve()
                     cur_resolved = cur.resolve()
@@ -1694,12 +2203,18 @@ def run_undo(
                     missing_rows.add(rk)
                 continue
 
-            # 第二阶段：持久化回滚组事务 -> 逐项移动并实时落盘 -> 失败补偿撤回 -> 全组完成后提交
+            # 第二阶段：持久化回滚组事务（含每个成员身份）-> 逐项移动并实时记录目标身份 -> 失败核验后撤回 -> 原子提交
             all_group_moves: List[Tuple[Optional[str], Path, Path]] = [
                 (rk, cur, orig) for rk, cur, orig in group_plans
             ] + [(None, cur, orig) for cur, orig in extra_moves]
             group_key = f"g-{group_plans[0][0]}" if group_plans else f"g-{uuid4().hex[:8]}"
             has_undo_journal = task_store is not None and hasattr(task_store, "record_undo_group_plan")
+            src_identities: Dict[int, Tuple[str, str, int, int]] = {}
+            for item_seq, (_, cur, _) in enumerate(all_group_moves):
+                try:
+                    src_identities[item_seq] = _stat_identity(cur)
+                except OSError:
+                    src_identities[item_seq] = ("", "", 0, 0)
             if has_undo_journal:
                 task_store.record_undo_group_plan(
                     undo_log_path.name,
@@ -1709,21 +2224,55 @@ def run_undo(
                             "row_key": rk or "",
                             "src_cur": str(cur),
                             "dst_orig": str(orig),
+                            "src_dev": src_identities[item_seq][0],
+                            "src_ino": src_identities[item_seq][1],
+                            "src_size": src_identities[item_seq][2],
+                            "src_mtime_ns": src_identities[item_seq][3],
                             "is_video": cur.suffix.lower() in VIDEO_EXTS,
                             "code_review": code_review,
                         }
-                        for rk, cur, orig in all_group_moves
+                        for item_seq, (rk, cur, orig) in enumerate(all_group_moves)
                     ],
                 )
 
-            moved_in_group: List[Tuple[int, Path, Path]] = []
+            moved_in_group: List[Tuple[int, Path, Path, Dict[str, Any]]] = []
             group_exec_error = ""
             for item_seq, (rk, cur, orig) in enumerate(all_group_moves):
+                undo_hook = None
+                if has_undo_journal:
+                    def _make_undo_hook(target_item_seq: int):
+                        def _uh(**kw: Any) -> None:
+                            if kw.get("stage") == "published":
+                                task_store.update_undo_item_stage(
+                                    undo_log_path.name,
+                                    group_key,
+                                    target_item_seq,
+                                    "moved",
+                                    dst_dev=str(kw.get("dst_dev") or ""),
+                                    dst_ino=str(kw.get("dst_ino") or ""),
+                                    dst_size=kw.get("dst_size"),
+                                    dst_mtime_ns=kw.get("dst_mtime_ns"),
+                                )
+                        return _uh
+                    undo_hook = _make_undo_hook(item_seq)
                 try:
-                    move_exclusive(cur, orig)
-                    moved_in_group.append((item_seq, orig, cur))
+                    move_exclusive(cur, orig, journal_hook=undo_hook)
+                    d_dev = d_ino = ""
+                    d_size: Optional[int] = None
+                    d_mtime: Optional[int] = None
+                    try:
+                        d_dev, d_ino, d_size, d_mtime = _stat_identity(orig)
+                    except OSError:
+                        pass
+                    moved_in_group.append((
+                        item_seq, orig, cur,
+                        {"dst_dev": d_dev, "dst_ino": d_ino, "dst_size": d_size, "dst_mtime_ns": d_mtime},
+                    ))
                     if has_undo_journal:
-                        task_store.update_undo_item_stage(undo_log_path.name, group_key, item_seq, "moved")
+                        task_store.update_undo_item_stage(
+                            undo_log_path.name, group_key, item_seq, "moved",
+                            dst_dev=d_dev, dst_ino=d_ino, dst_size=d_size, dst_mtime_ns=d_mtime,
+                        )
                 except Exception as exc:
                     group_exec_error = f"{cur} -> {orig}: {exc}"
                     if has_undo_journal:
@@ -1732,7 +2281,14 @@ def run_undo(
 
             if group_exec_error:
                 revert_errors: List[str] = []
-                for m_seq, m_orig, m_cur in reversed(moved_in_group):
+                for m_seq, m_orig, m_cur, m_id in reversed(moved_in_group):
+                    if not _item_matches_undo_dst_identity(m_orig, m_id):
+                        revert_errors.append(f"撤回前目标身份不符，已保留现场 {m_orig}")
+                        if has_undo_journal:
+                            task_store.update_undo_item_stage(
+                                undo_log_path.name, group_key, m_seq, "manual_review", "撤回前身份不符"
+                            )
+                        continue
                     try:
                         move_exclusive(m_orig, m_cur)
                         if has_undo_journal:
@@ -1761,9 +2317,16 @@ def run_undo(
                 errors.append(msg)
                 continue
 
-            # 整组全部移动成功后，才提交回滚事务、恢复状态、索引与分类元数据
+            # 整组全部移动成功后，在同一 SQLite 事务内原子提交回滚事务与权威批次状态
             if has_undo_journal:
-                task_store.finalize_undo_group(undo_log_path.name, group_key, "committed")
+                committed_rks = [rk for rk, _, _ in all_group_moves if rk is not None]
+                task_store.finalize_undo_group(
+                    undo_log_path.name,
+                    group_key,
+                    "committed",
+                    row_keys=committed_rks,
+                    total_csv_rows=len(rows),
+                )
             for rk, cur, orig in all_group_moves:
                 if rk is not None:
                     restored_rows.add(rk)
@@ -1809,9 +2372,6 @@ def run_undo(
             state["status"] = "waiting_retry"
             state["completed"] = False
         state["undone_at"] = time.time()
-        try:
-            _save_undo_state(undo_log_path, state)
-        except OSError:
-            pass
+        _persist_undo_batch_state(undo_log_path, state, task_store)
 
     return restored, failed, errors
