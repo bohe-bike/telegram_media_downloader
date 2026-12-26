@@ -172,7 +172,7 @@ export function ResultsPage({ onAuthRequired }: Props) {
     <>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">SYS // 02 · ARCHIVE &amp; DEDUP</span>
+          <span className="hud-kicker">历史归档</span>
           <h1>任务结果与历史归档</h1>
           <p>SESSION QUEUE · SQLITE PERSISTENT HISTORY · GLOBAL DEDUP FINGERPRINTS</p>
         </div>
@@ -193,16 +193,16 @@ export function ResultsPage({ onAuthRequired }: Props) {
 
       <div className="subnav" role="tablist">
         <button className={`subnav__btn ${tab === 'session' ? 'is-active' : ''}`} onClick={() => setTab('session')}>
-          01 SESSION // 本次会话 [{items.length}]
+          本次会话 [{items.length}]
         </button>
         <button className={`subnav__btn ${tab === 'archive' ? 'is-active' : ''}`} onClick={() => setTab('archive')}>
-          02 ARCHIVE // 持久下载历史 {dlHistory ? `[${dlHistory.total}]` : ''}
+          下载历史 {dlHistory ? `[${dlHistory.total}]` : ''}
         </button>
         <button className={`subnav__btn ${tab === 'organize' ? 'is-active' : ''}`} onClick={() => setTab('organize')}>
-          03 ORGANIZE // 整理流水 {orgHistory ? `[${orgHistory.total}]` : ''}
+          整理流水 {orgHistory ? `[${orgHistory.total}]` : ''}
         </button>
         <button className={`subnav__btn ${tab === 'dedup' ? 'is-active' : ''}`} onClick={() => setTab('dedup')}>
-          04 DEDUP // 去重指纹库 {fingerprints ? `[${fingerprints.total}]` : ''}
+          去重指纹库 {fingerprints ? `[${fingerprints.total}]` : ''}
         </button>
       </div>
 
@@ -228,20 +228,20 @@ export function ResultsPage({ onAuthRequired }: Props) {
             <table className="tbl">
               <thead>
                 <tr>
-                  <th style={{ width: '36%' }}>PAYLOAD // 文件</th>
-                  <th style={{ width: '16%' }}>CHANNEL // 频道</th>
+                  <th style={{ width: '36%' }}>文件</th>
+                  <th style={{ width: '16%' }}>频道</th>
                   <th>SIZE</th>
                   <th>STATUS</th>
-                  <th>DIAGNOSTIC // 原因</th>
+                  <th>原因</th>
                   <th style={{ width: 82 }}>OP</th>
                 </tr>
               </thead>
               <tbody>
                 {loading && items.length === 0 && (
-                  <tr><td colSpan={6} className="empty">[ LOADING // 正在读取日志… ]</td></tr>
+                  <tr><td colSpan={6} className="empty">正在读取日志…</td></tr>
                 )}
                 {!loading && filtered.length === 0 && (
-                  <tr><td colSpan={6} className="empty">[ EMPTY // 暂无本次会话已完成任务 ]</td></tr>
+                  <tr><td colSpan={6} className="empty">暂无本次会话已完成任务</td></tr>
                 )}
                 {filtered.map((item) => {
                   const key = `${item.chat}-${item.id}`
@@ -337,17 +337,17 @@ export function ResultsPage({ onAuthRequired }: Props) {
             <table className="tbl">
               <thead>
                 <tr>
-                  <th style={{ width: '32%' }}>PAYLOAD // 文件</th>
-                  <th style={{ width: '15%' }}>CHANNEL // 频道</th>
+                  <th style={{ width: '32%' }}>文件</th>
+                  <th style={{ width: '15%' }}>频道</th>
                   <th>SIZE</th>
                   <th>STATUS</th>
                   <th>TIME</th>
-                  <th>DETAIL // 备注</th>
+                  <th>备注</th>
                 </tr>
               </thead>
               <tbody>
                 {(!dlHistory || dlHistory.items.length === 0) && (
-                  <tr><td colSpan={6} className="empty">[ EMPTY // SQLite 中暂无下载历史记录 ]</td></tr>
+                  <tr><td colSpan={6} className="empty">SQLite 中暂无下载历史记录</td></tr>
                 )}
                 {dlHistory?.items.map((item) => (
                   <tr key={item.id}>
@@ -394,16 +394,16 @@ export function ResultsPage({ onAuthRequired }: Props) {
             <table className="tbl">
               <thead>
                 <tr>
-                  <th style={{ width: '26%' }}>FILE // 文件</th>
-                  <th style={{ width: '14%' }}>AUTHOR // 作者</th>
-                  <th>TARGET // 目标路径</th>
+                  <th style={{ width: '26%' }}>文件</th>
+                  <th style={{ width: '14%' }}>作者</th>
+                  <th>目标路径</th>
                   <th>SIZE</th>
                   <th>TIME</th>
                 </tr>
               </thead>
               <tbody>
                 {(!orgHistory || orgHistory.items.length === 0) && (
-                  <tr><td colSpan={5} className="empty">[ EMPTY // 暂无持久化整理流水 ]</td></tr>
+                  <tr><td colSpan={5} className="empty">暂无持久化整理流水</td></tr>
                 )}
                 {orgHistory?.items.map((item) => (
                   <tr key={item.id}>
@@ -448,9 +448,9 @@ export function ResultsPage({ onAuthRequired }: Props) {
             <table className="tbl">
               <thead>
                 <tr>
-                  <th style={{ width: '26%' }}>FILE // 首次下载文件</th>
-                  <th style={{ width: '16%' }}>SOURCE // 来源频道</th>
-                  <th>UNIQUE_ID // 指纹</th>
+                  <th style={{ width: '26%' }}>首次下载文件</th>
+                  <th style={{ width: '16%' }}>来源频道</th>
+                  <th>指纹</th>
                   <th>SIZE</th>
                   <th>FIRST SEEN</th>
                   <th style={{ width: 70 }}>OP</th>
@@ -458,7 +458,7 @@ export function ResultsPage({ onAuthRequired }: Props) {
               </thead>
               <tbody>
                 {(!fingerprints || fingerprints.items.length === 0) && (
-                  <tr><td colSpan={6} className="empty">[ EMPTY // 指纹库为空，下载成功后会自动索引 ]</td></tr>
+                  <tr><td colSpan={6} className="empty">指纹库为空，下载成功后会自动索引</td></tr>
                 )}
                 {fingerprints?.items.map((fp) => (
                   <tr key={fp.file_unique_id}>

@@ -1,133 +1,135 @@
 /* =========================================================
-   MEDIA.FETCH // NETDECK — Cyberpunk HUD Design Tokens
-   默认：NIGHTCITY 暗黑赛博终端
-   浅色：TACTICAL LAB 高对比战术白
+   TG 媒体助手 — 暖纸阅读风设计系统 (Warm Paper Design Tokens)
+   默认：暖米纸浅色主题（护眼柔和、清晰耐看）
+   深色：暖炭灰阅读暗色主题（沉稳不刺眼）
    ========================================================= */
 
-/* ---------- 深色（默认：NIGHTCITY HUD） ---------- */
+/* ---------- 浅色（默认：暖纸阅读风） ---------- */
 :root,
-[data-theme="dark"] {
-  color-scheme: dark;
-
-  --bg: #05060b;
-  --bg-elevated: #090c14;
-  --surface: #0d111c;
-  --surface-2: #121828;
-  --surface-hover: #182035;
-
-  --text: #e6f4ff;
-  --text-muted: #8aa3ba;
-  --text-faint: #51667c;
-
-  --line: rgba(0, 240, 255, 0.22);
-  --line-strong: rgba(0, 240, 255, 0.52);
-  --line-soft: rgba(0, 240, 255, 0.09);
-
-  /* 核心赛博信号色 */
-  --primary: #fcee0a;          /* 高压赛博黄：核心主操作 */
-  --primary-ink: #05060b;
-  --primary-on: #00f0ff;       /* 导航激活/文本高亮：电光青 */
-  --primary-soft: rgba(252, 238, 10, 0.14);
-
-  --accent: #00f0ff;           /* HUD 主遥测青 */
-  --accent-soft: rgba(0, 240, 255, 0.12);
-
-  --magenta: #ff2a6d;          /* 霓虹洋红：故障/警示点缀 */
-  --magenta-soft: rgba(255, 42, 109, 0.14);
-
-  --success: #05ffa1;          /* 矩阵翠绿 */
-  --success-soft: rgba(5, 255, 161, 0.12);
-  --warning: #ff9f1c;          /* 战术琥珀 */
-  --warning-soft: rgba(255, 159, 28, 0.14);
-  --danger: #ff2a6d;           /* 警戒绯红 */
-  --danger-soft: rgba(255, 42, 109, 0.14);
-  --info: #00f0ff;
-  --info-soft: rgba(0, 240, 255, 0.12);
-
-  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.55);
-  --shadow-md: 0 14px 40px rgba(0, 0, 0, 0.72);
-  --glow: 0 0 0 1px rgba(0, 240, 255, 0.55), 0 0 18px rgba(0, 240, 255, 0.2);
-  --glow-primary: 0 0 18px rgba(252, 238, 10, 0.32);
-
-  --grid-line: rgba(0, 240, 255, 0.045);
-  --scanline: rgba(0, 240, 255, 0.028);
-  --reticle: #00f0ff;
-}
-
-/* ---------- 浅色（TACTICAL LAB 工业白） ---------- */
 [data-theme="light"] {
   color-scheme: light;
 
-  --bg: #ebeff5;
-  --bg-elevated: #f5f7fb;
-  --surface: #ffffff;
-  --surface-2: #edf2f8;
-  --surface-hover: #e2eaf4;
+  --bg: #f5f2eb;
+  --bg-elevated: #ece8df;
+  --surface: #fffdf8;
+  --surface-2: #efece4;
+  --surface-hover: #f3efe6;
 
-  --text: #0a0f1c;
-  --text-muted: #46576e;
-  --text-faint: #7b8da6;
+  --text: #292520;
+  --text-muted: #645c52;
+  --text-faint: #8e8579;
 
-  --line: rgba(10, 22, 46, 0.16);
-  --line-strong: rgba(0, 125, 168, 0.55);
-  --line-soft: rgba(10, 22, 46, 0.07);
+  --line: #dfd9cc;
+  --line-strong: #c8bfb0;
+  --line-soft: #eae4d8;
 
-  --primary: #0a0f1c;
-  --primary-ink: #fcee0a;
-  --primary-on: #0077a8;
-  --primary-soft: rgba(0, 119, 168, 0.1);
+  /* 鼠尾草绿主色 + 低饱和度莫兰迪语义色 */
+  --primary: #2f6f5e;
+  --primary-ink: #ffffff;
+  --primary-on: #1e5245;
+  --primary-soft: #e1ece7;
 
-  --accent: #0077a8;
-  --accent-soft: rgba(0, 119, 168, 0.1);
+  --accent: #2f6f5e;
+  --accent-soft: #e8f2ee;
 
-  --magenta: #d91b5c;
-  --magenta-soft: rgba(217, 27, 92, 0.1);
+  --magenta: #a65c52;
+  --magenta-soft: #f5ebe8;
 
-  --success: #048a55;
-  --success-soft: rgba(4, 138, 85, 0.1);
-  --warning: #c26d00;
-  --warning-soft: rgba(194, 109, 0, 0.11);
-  --danger: #d91b5c;
-  --danger-soft: rgba(217, 27, 92, 0.1);
-  --info: #0077a8;
-  --info-soft: rgba(0, 119, 168, 0.1);
+  --success: #2f6f5e;
+  --success-soft: #e7f2ed;
+  --warning: #a16207;
+  --warning-soft: #fbf3e0;
+  --warning-border: #e9d5a1;
+  --danger: #b44235;
+  --danger-soft: #fbece9;
+  --info: #3f6a82;
+  --info-soft: #e9f1f5;
 
-  --shadow-sm: 0 2px 6px rgba(10, 15, 28, 0.06);
-  --shadow-md: 0 12px 28px rgba(10, 15, 28, 0.1);
-  --glow: 0 0 0 1px rgba(0, 119, 168, 0.45), 0 0 14px rgba(0, 119, 168, 0.14);
-  --glow-primary: 0 4px 16px rgba(10, 15, 28, 0.22);
+  --shadow-sm: 0 1px 2px rgba(41, 37, 32, 0.05);
+  --shadow-md: 0 10px 28px rgba(41, 37, 32, 0.12);
+  --glow: 0 0 0 3px rgba(47, 111, 94, 0.16);
+  --glow-primary: 0 1px 2px rgba(41, 37, 32, 0.12);
 
-  --grid-line: rgba(10, 22, 46, 0.045);
-  --scanline: rgba(10, 22, 46, 0.015);
-  --reticle: #0077a8;
+  --grid-line: transparent;
+  --scanline: transparent;
+  --reticle: transparent;
+}
+
+/* ---------- 深色（暖炭灰阅读暗色） ---------- */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #1d1b18;
+  --bg-elevated: #171512;
+  --surface: #25221e;
+  --surface-2: #2d2924;
+  --surface-hover: #302c26;
+
+  --text: #ece6dc;
+  --text-muted: #b0a697;
+  --text-faint: #7d7468;
+
+  --line: #3a342d;
+  --line-strong: #4d453b;
+  --line-soft: #302b25;
+
+  --primary: #5aa891;
+  --primary-ink: #121c18;
+  --primary-on: #86cbb5;
+  --primary-soft: rgba(90, 168, 145, 0.16);
+
+  --accent: #6ab59f;
+  --accent-soft: rgba(106, 181, 159, 0.14);
+
+  --magenta: #d49184;
+  --magenta-soft: rgba(212, 145, 132, 0.14);
+
+  --success: #63b597;
+  --success-soft: rgba(99, 181, 151, 0.14);
+  --warning: #dfb15b;
+  --warning-soft: rgba(223, 177, 91, 0.14);
+  --warning-border: rgba(223, 177, 91, 0.38);
+  --danger: #e07a6d;
+  --danger-soft: rgba(224, 122, 109, 0.14);
+  --info: #7ab0cf;
+  --info-soft: rgba(122, 176, 207, 0.14);
+
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.25);
+  --shadow-md: 0 14px 34px rgba(0, 0, 0, 0.42);
+  --glow: 0 0 0 3px rgba(106, 181, 159, 0.22);
+  --glow-primary: 0 1px 3px rgba(0, 0, 0, 0.3);
+
+  --grid-line: transparent;
+  --scanline: transparent;
+  --reticle: transparent;
 }
 
 /* ---------- 尺度与字族 ---------- */
 :root {
-  --font-display: "Chakra Petch", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
-  --font-ui: "HarmonyOS Sans SC", "PingFang SC", "MiSans", "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  --font-display: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+  --font-ui: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
 
-  --fs-2xs: 10px;
+  --fs-2xs: 11px;
   --fs-xs: 12px;
   --fs-sm: 13px;
   --fs-base: 14px;
   --fs-md: 15px;
   --fs-lg: 18px;
-  --fs-xl: 24px;
-  --fs-2xl: 30px;
-  --fs-3xl: 44px;
+  --fs-xl: 22px;
+  --fs-2xl: 28px;
+  --fs-3xl: 36px;
 
-  --radius-sm: 2px;
-  --radius: 2px;
-  --radius-lg: 3px;
-  --radius-pill: 2px;
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 9999px;
 
-  --chamfer-sm: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
-  --chamfer: polygon(0 0, calc(100% - 11px) 0, 100% 11px, 100% 100%, 11px 100%, 0 calc(100% - 11px));
-  --chamfer-tr: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%);
+  --chamfer-sm: none;
+  --chamfer: none;
+  --chamfer-tr: none;
 
-  --row-h: 46px;
-  --ease: cubic-bezier(0.2, 0.85, 0.25, 1);
-  --dur: 160ms;
+  --row-h: 52px;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur: 150ms;
 }

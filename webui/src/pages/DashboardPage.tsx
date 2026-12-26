@@ -196,9 +196,9 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
     <>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">SYS // 01 · LIVE DOWNLOADS</span>
+          <span className="hud-kicker">实时监控</span>
           <h1>下载任务面板</h1>
-          <p>REALTIME TELEMETRY · 1S INTERVAL</p>
+          <p>下载进度、速率与存储空间概览</p>
         </div>
         <div className="topbar__spacer" />
         {diskStatus && diskStatus.ok && (
@@ -207,15 +207,15 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
             title={`本地下载目录磁盘：剩余 ${diskStatus.free_gb.toFixed(1)} GB / 共 ${diskStatus.total_gb.toFixed(1)} GB（已用 ${diskStatus.used_pct}%）`}
             style={{
               padding: '6px 10px',
-              borderRadius: 'var(--r-sm)',
+              borderRadius: 'var(--radius-pill)',
               border: `1px solid ${diskStatus.low || diskStatus.paused_by_guard ? 'var(--danger)' : 'var(--line)'}`,
-              background: diskStatus.low || diskStatus.paused_by_guard ? 'rgba(255, 72, 108, 0.12)' : 'var(--panel)',
-              color: diskStatus.low || diskStatus.paused_by_guard ? 'var(--danger)' : 'var(--text-dim)',
+              background: diskStatus.low || diskStatus.paused_by_guard ? 'var(--danger-soft)' : 'var(--surface)',
+              color: diskStatus.low || diskStatus.paused_by_guard ? 'var(--danger)' : 'var(--text-muted)',
               fontSize: 12,
               whiteSpace: 'nowrap',
             }}
           >
-            DISK {diskStatus.free_gb.toFixed(1)} GB FREE
+            剩余空间 {diskStatus.free_gb.toFixed(1)} GB
           </div>
         )}
         <div className="speed" title="实时传输速率">
@@ -243,12 +243,12 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
             padding: '12px 16px',
             marginBottom: 16,
             borderColor: 'var(--danger)',
-            background: 'rgba(255, 72, 108, 0.10)',
+            background: 'var(--danger-soft)',
             color: 'var(--danger)',
             fontSize: 12.5,
           }}
         >
-          [DISK.GUARD] 本地磁盘剩余空间仅 {diskStatus.free_gb.toFixed(2)} GB（阈值 {diskStatus.min_free_gb} GB）
+          磁盘告警：本地磁盘剩余空间仅 {diskStatus.free_gb.toFixed(2)} GB（阈值 {diskStatus.min_free_gb} GB）
           {diskStatus.paused_by_guard
             ? `，已自动暂停下载队列；清理或整理释放至 >= ${diskStatus.resume_free_gb} GB 后自动恢复`
             : '，请尽快执行整理或清理空间'}
@@ -308,9 +308,9 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
         <table className="tbl">
           <thead>
             <tr>
-              <th style={{ width: '32%' }}>PAYLOAD // 文件</th>
-              <th style={{ width: '15%' }}>CHANNEL // 频道</th>
-              <th style={{ width: '21%' }}>PROGRESS // 进度</th>
+              <th style={{ width: '32%' }}>文件</th>
+              <th style={{ width: '15%' }}>频道</th>
+              <th style={{ width: '21%' }}>进度</th>
               <th>SIZE</th>
               <th>RATE</th>
               <th>STATUS</th>
@@ -319,7 +319,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
           </thead>
           <tbody>
             {filtered.length === 0 && (
-              <tr><td colSpan={7} className="empty">[ IDLE // 当前没有下载中的任务 ]</td></tr>
+              <tr><td colSpan={7} className="empty">当前没有下载中的任务</td></tr>
             )}
             {filtered.map((item) => {
               const key = `${item.chat}-${item.id}`
@@ -374,7 +374,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
           <div className="card" style={{ padding: '18px 20px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
               <div>
-                <span className="hud-kicker">7D.TELEMETRY // SQLITE ARCHIVE</span>
+                <span className="hud-kicker">近 7 日统计</span>
                 <div className="mono muted" style={{ fontSize: 11, marginTop: 4 }}>
                   累计完成 <b style={{ color: 'var(--text)' }}>{analytics.totals.success}</b> ·
                   总归档 <b style={{ color: 'var(--accent)' }}>{analytics.totals.total_size_fmt}</b> ·
@@ -417,7 +417,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
           <div className="card" style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-                <span className="hud-kicker">TOP.CHANNELS // 频道排行</span>
+                <span className="hud-kicker">频道排行</span>
                 <span className="mono faint" style={{ fontSize: 11 }}>FP [{analytics.totals.unique_fingerprints}]</span>
               </div>
               {analytics.top_channels.length === 0 ? (
@@ -447,7 +447,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
               )}
             </div>
             <div className="mono faint" style={{ fontSize: 11, paddingTop: 12, marginTop: 12, borderTop: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between' }}>
-              <span>ORGANIZED // 已整理</span>
+              <span>已整理</span>
               <b style={{ color: 'var(--success)' }}>{analytics.totals.organized_done} 项</b>
             </div>
           </div>
@@ -459,7 +459,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
           <form className="card hud-modal" onClick={(e) => e.stopPropagation()} onSubmit={handleCreateTask}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
               <div>
-                <span className="hud-kicker">DISPATCH // NEW TASK</span>
+                <span className="hud-kicker">新建下载任务</span>
                 <h2 className="display" style={{ margin: '6px 0 0', fontSize: 20 }}>下发下载任务</h2>
               </div>
               <button type="button" className="btn btn--ghost btn--sm" onClick={() => setShowNewTask(false)}>
@@ -473,27 +473,27 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
                 className={`subnav__btn ${taskMode === 'links' ? 'is-active' : ''}`}
                 onClick={() => setTaskMode('links')}
               >
-                01 LINKS // 粘贴消息链接
+                粘贴消息链接
               </button>
               <button
                 type="button"
                 className={`subnav__btn ${taskMode === 'range' ? 'is-active' : ''}`}
                 onClick={() => setTaskMode('range')}
               >
-                02 RANGE // 频道范围扫描
+                频道范围扫描
               </button>
               <button
                 type="button"
                 className={`subnav__btn ${taskMode === 'metube' ? 'is-active' : ''}`}
                 onClick={() => setTaskMode('metube')}
               >
-                03 YOUTUBE // MeTube
+                YouTube / MeTube
               </button>
             </div>
 
             {taskMode === 'links' ? (
               <div className="form-row">
-                <label>TELEGRAM LINKS // 支持多条链接，每行一条（自动拉取相册组）</label>
+                <label>Telegram 消息链接（支持多条，每行一条；YouTube 等外部链接会自动转给 MeTube）</label>
                 <textarea
                   className="field mono"
                   rows={5}
@@ -507,7 +507,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
             ) : taskMode === 'metube' ? (
               <>
                 <div className="form-row">
-                  <label>YOUTUBE / YT-DLP URLS // 支持 YouTube / B站 / X 等，每行一条</label>
+                  <label>YouTube / yt-dlp 视频链接（支持 YouTube、B站、X 等，每行一条）</label>
                   <textarea
                     className="field mono"
                     rows={4}
@@ -520,7 +520,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
                 </div>
                 <div className="form-two">
                   <div className="form-row">
-                    <label>FORMAT // 输出格式</label>
+                    <label>输出格式</label>
                     <select className="field" value={metubeFormat} onChange={(e) => setMetubeFormat(e.target.value)}>
                       <option value="any">原画视频 (any)</option>
                       <option value="mp4">视频 (MP4)</option>
@@ -530,7 +530,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
                     </select>
                   </div>
                   <div className="form-row">
-                    <label>QUALITY // 画质偏好</label>
+                    <label>画质偏好</label>
                     <select className="field" value={metubeQuality} onChange={(e) => setMetubeQuality(e.target.value)}>
                       <option value="best">最高 (best)</option>
                       <option value="2160">4K (2160p)</option>
@@ -540,7 +540,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
                   </div>
                 </div>
                 <div className="form-row">
-                  <label>SUBFOLDER // MeTube 子目录（可选，留空保存到根目录）</label>
+                  <label>MeTube 子目录（可选，留空保存到根目录）</label>
                   <input
                     className="field mono"
                     placeholder="留空即可（建议开启 writeinfojson 自动识别频道作者）"
@@ -552,7 +552,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
             ) : (
               <>
                 <div className="form-row">
-                  <label>CHANNEL TARGET // 频道链接、@用户名或 Chat ID</label>
+                  <label>频道链接、@用户名或 Chat ID</label>
                   <input
                     className="field mono"
                     placeholder="https://t.me/c/1234567890 或 @channel 或 -1001234567890"
@@ -563,21 +563,21 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
                 </div>
                 <div className="form-two">
                   <div className="form-row">
-                    <label>START_ID // 起始消息 ID（可选）</label>
+                    <label>起始消息 ID（可选）</label>
                     <input type="number" min={0} className="field mono" placeholder="0 = 从头" value={taskStartId} onChange={(e) => setTaskStartId(e.target.value)} />
                   </div>
                   <div className="form-row">
-                    <label>END_ID // 结束消息 ID（0 = 到最新）</label>
+                    <label>结束消息 ID（0 表示到最新）</label>
                     <input type="number" min={0} className="field mono" placeholder="0 = 到最新" value={taskEndId} onChange={(e) => setTaskEndId(e.target.value)} />
                   </div>
                 </div>
                 <div className="form-two">
                   <div className="form-row">
-                    <label>LIMIT // 最大条数（可选）</label>
+                    <label>最大条数（可选）</label>
                     <input type="number" min={0} className="field mono" placeholder="0 = 不限" value={taskLimit} onChange={(e) => setTaskLimit(e.target.value)} />
                   </div>
                   <div className="form-row">
-                    <label>FILTER // 过滤条件（可选）</label>
+                    <label>过滤条件（可选）</label>
                     <input className="field mono" placeholder="如 media_file_size >= 10MB" value={taskFilter} onChange={(e) => setTaskFilter(e.target.value)} />
                   </div>
                 </div>

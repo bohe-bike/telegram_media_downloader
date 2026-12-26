@@ -152,8 +152,8 @@ export function TelegramAuthCard({ onAuthRequired }: Props) {
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>
-            TELEGRAM.SESSION // 账号会话管理
+          <h3 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
+            Telegram 账号会话
           </h3>
           <span className={badgeClass}>
             <i className="dot" />
@@ -194,10 +194,11 @@ export function TelegramAuthCard({ onAuthRequired }: Props) {
           style={{
             padding: '10px 12px',
             marginBottom: 12,
-            border: '1px solid var(--warning)',
-            background: 'rgba(255, 196, 0, 0.08)',
+            border: '1px solid var(--warning-border)',
+            background: 'var(--warning-soft)',
             color: 'var(--warning)',
-            fontSize: 12,
+            fontSize: 13,
+            borderRadius: 8,
           }}
         >
           Telegram 登录会话已失效，当前处于降级模式（Web、整理计划、MeTube 均正常工作）。
@@ -212,9 +213,10 @@ export function TelegramAuthCard({ onAuthRequired }: Props) {
             padding: '9px 12px',
             marginBottom: 12,
             border: `1px solid ${notice.ok ? 'var(--success)' : 'var(--danger)'}`,
-            background: notice.ok ? 'rgba(34, 197, 94, 0.09)' : 'rgba(255, 72, 108, 0.09)',
+            background: notice.ok ? 'var(--success-soft)' : 'var(--danger-soft)',
             color: notice.ok ? 'var(--success)' : 'var(--danger)',
-            fontSize: 12,
+            fontSize: 13,
+            borderRadius: 8,
           }}
         >
           {notice.text}
@@ -232,7 +234,7 @@ export function TelegramAuthCard({ onAuthRequired }: Props) {
           {status.step === 'idle' && (
             <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
               <div className="form-row" style={{ marginBottom: 0, flex: 1, minWidth: 220 }}>
-                <label>PHONE_NUMBER // 手机号（含国家区号，如 +8613800138000）</label>
+                <label>手机号（含国家区号，如 +8613800138000）</label>
                 <input
                   className="field mono"
                   value={phone}
@@ -275,7 +277,7 @@ export function TelegramAuthCard({ onAuthRequired }: Props) {
               </span>
               <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
                 <div className="form-row" style={{ marginBottom: 0, flex: 1, minWidth: 180 }}>
-                  <label>VERIFY_CODE // 验证码</label>
+                  <label>验证码</label>
                   <input
                     className="field mono"
                     value={code}
@@ -318,7 +320,7 @@ export function TelegramAuthCard({ onAuthRequired }: Props) {
               </span>
               <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
                 <div className="form-row" style={{ marginBottom: 0, flex: 1, minWidth: 220 }}>
-                  <label>2FA_PASSWORD // 两步验证密码</label>
+                  <label>两步验证密码</label>
                   <div style={{ position: 'relative' }}>
                     <input
                       className="field mono"

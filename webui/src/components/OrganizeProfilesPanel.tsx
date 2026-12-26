@@ -475,7 +475,7 @@ export function OrganizeProfilesPanel({
       {/* 顶部保存条 */}
       <div className="card" style={{ padding: '14px 18px', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-          <span className="hud-kicker">CHANNEL RULES // 按规则直接归类频道</span>
+          <span className="hud-kicker">按规则直接归类频道</span>
           <span className="muted" style={{ fontSize: 12 }}>
             只需建几条音频/视频规则，再把频道直接放进对应规则即可。同一个频道可以同时放入一条「音频规则」和一条「视频规则」，同类型规则不可重复绑定。
           </span>
@@ -516,7 +516,7 @@ export function OrganizeProfilesPanel({
       {allKnownChannels.length > 0 && mediaRules.length > 0 && (
         <div className="card" style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span className="hud-kicker">01 // 频道归属速览 ({allKnownChannels.length})</span>
+            <span className="hud-kicker">频道归属速览（{allKnownChannels.length}）</span>
             <span className="muted" style={{ fontSize: 12 }}>
               每个频道可分别指定一条「音频规则」和一条「视频规则」，切换自动去重无冲突
             </span>
@@ -525,9 +525,9 @@ export function OrganizeProfilesPanel({
             <table className="tbl">
               <thead>
                 <tr>
-                  <th>CHANNEL // 频道</th>
-                  <th style={{ width: '32%' }}>AUDIO // 音频规则</th>
-                  <th style={{ width: '32%' }}>VIDEO // 视频规则</th>
+                  <th>频道</th>
+                  <th style={{ width: '32%' }}>音频规则</th>
+                  <th style={{ width: '32%' }}>视频规则</th>
                 </tr>
               </thead>
               <tbody>
@@ -593,7 +593,7 @@ export function OrganizeProfilesPanel({
       <div className="card" style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <span className="hud-kicker">
-            {allKnownChannels.length > 0 && mediaRules.length > 0 ? '02' : '01'} // 整理规则 ({mediaRules.length})
+            整理规则（{mediaRules.length}）
           </span>
           <span style={{ flex: 1 }} />
           <button type="button" className="btn btn--sm" disabled={busy} onClick={() => startNewRule('audio')}>
@@ -762,7 +762,7 @@ export function OrganizeProfilesPanel({
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span className="hud-kicker">
-                {editingRuleIdx === -1 ? 'CREATE RULE' : 'EDIT RULE'} // {ruleDraft.kind === 'audio' ? '音频规则' : '视频规则'}
+                {editingRuleIdx === -1 ? '新建' : '编辑'}{ruleDraft.kind === 'audio' ? '音频规则' : '视频规则'}
               </span>
               <span style={{ flex: 1 }} />
               <button
@@ -1031,7 +1031,7 @@ export function OrganizeProfilesPanel({
       {profiles.length > 0 && (
         <details className="card" style={{ padding: '14px 18px' }}>
           <summary className="hud-kicker" style={{ cursor: 'pointer', userSelect: 'none' }}>
-            LEGACY // 旧版频道方案 ({profiles.length}) — 已兼容保留，建议迁移到上方规则直接管理
+            旧版频道方案（{profiles.length}）— 已兼容保留，建议迁移到上方规则直接管理
           </summary>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 }}>
             {profiles.map((p, idx) => (

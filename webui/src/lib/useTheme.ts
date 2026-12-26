@@ -3,12 +3,12 @@ import { useCallback, useEffect, useState } from 'react'
 
 export type Theme = 'dark' | 'light'
 
-const KEY = 'media-fetch-theme'
+const KEY = 'media-fetch-theme-v2'
 
 function getInitialTheme(): Theme {
   const saved = localStorage.getItem(KEY)
   if (saved === 'dark' || saved === 'light') return saved
-  return 'dark'
+  return 'light'
 }
 
 export function useTheme() {

@@ -167,7 +167,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
     <>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">OPS // 04 · CHANNEL SUBSCRIPTIONS</span>
+          <span className="hud-kicker">频道管理</span>
           <h1>频道订阅管理</h1>
           <p>CONFIG.YAML CHANNELS · READ CURSOR · FILTER RULES · ON-DEMAND SYNC</p>
         </div>
@@ -192,7 +192,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
       <div className="stat-grid" style={{ marginBottom: 18 }}>
         <div className="card stat">
           <div className="stat__head">
-            <span className="stat__k">CH.01 // SUBSCRIBED</span>
+            <span className="stat__k">已订阅频道</span>
             <span className="stat__tag">已订阅频道</span>
           </div>
           <div className="stat__v">{channels.length} <span>个</span></div>
@@ -200,7 +200,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
         </div>
         <div className="card stat">
           <div className="stat__head">
-            <span className="stat__k">CH.02 // AUTO.SYNC</span>
+            <span className="stat__k">定时追更</span>
             <span className="stat__tag">定时自动追更</span>
           </div>
           <div className="stat__v">
@@ -211,25 +211,25 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
             {autoSyncStatus?.last_message
               ? autoSyncStatus.last_message
               : autoSyncStatus?.enabled
-                ? 'SCHEDULER // ARMED · 系统设置可调周期'
-                : 'DISABLED // 可在系统设置开启定时追更'}
+                ? '已启用 · 可在系统设置调整周期'
+                : '未启用 · 可在系统设置开启'}
           </div>
         </div>
         <div className="card stat">
           <div className="stat__head">
-            <span className="stat__k">CH.03 // RETRY.QUEUE</span>
+            <span className="stat__k">重试队列</span>
             <span className="stat__tag">过滤 {withFilter} · 待重试</span>
           </div>
           <div className="stat__v">{totalRetry} <span>条</span></div>
           <div className="stat__sub">
-            {canSync ? 'CLIENT // ONLINE · 支持单频道即时扫描' : 'PREVIEW // 仅管理配置（启动主程序可即时扫描）'}
+            {canSync ? '在线 · 支持单频道即时扫描' : 'PREVIEW // 仅管理配置（启动主程序可即时扫描）'}
           </div>
         </div>
       </div>
 
       <div className="tablecard">
         {loading ? (
-          <div className="empty">[ LOADING // 正在读取频道订阅配置… ]</div>
+          <div className="empty">正在读取频道订阅配置…</div>
         ) : channels.length === 0 ? (
           <div className="empty">
             <div style={{ marginBottom: 10 }}>[ EMPTY // 尚未配置任何 Telegram 频道订阅 ]</div>
@@ -241,11 +241,11 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
           <table className="tbl">
             <thead>
               <tr>
-                <th>CHANNEL // 频道 ID / 标识</th>
-                <th>CURSOR // 已读消息 ID</th>
-                <th>FILTER // 下载过滤表达式</th>
-                <th>STATUS // 重试 / 进度</th>
-                <th style={{ width: 250, textAlign: 'right' }}>OP // 操作</th>
+                <th>频道 ID / 标识</th>
+                <th>已读消息 ID</th>
+                <th>下载过滤表达式</th>
+                <th>重试 / 进度</th>
+                <th style={{ width: 250, textAlign: 'right' }}>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -327,7 +327,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
           <form className="hud-modal card" onClick={(e) => e.stopPropagation()} onSubmit={handleSave}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
               <div>
-                <span className="hud-kicker">CHANNEL.SUBSCRIPTION // {editor.originalChatId ? 'EDIT' : 'NEW'}</span>
+                <span className="hud-kicker">频道订阅 · {editor.originalChatId ? 'EDIT' : 'NEW'}</span>
                 <h3 className="display" style={{ margin: '4px 0 0', fontSize: 17 }}>
                   {editor.originalChatId ? `编辑频道 ${editor.originalChatId}` : '添加频道订阅'}
                 </h3>
@@ -338,7 +338,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
             </div>
 
             <div className="form-row">
-              <label>CHAT_ID // 频道 ID、@用户名 或 t.me 链接</label>
+              <label>频道 ID、@用户名 或 t.me 链接</label>
               <input
                 className="field mono"
                 value={editor.chatId}
@@ -350,7 +350,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
 
             <div className="form-two">
               <div className="form-row">
-                <label>LAST_READ_MESSAGE_ID // 起始游标（0 表示从头）</label>
+                <label>起始消息 ID（0 表示从头）</label>
                 <input
                   type="number"
                   min={0}
@@ -360,7 +360,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
                 />
               </div>
               <div className="form-row">
-                <label>UPLOAD_TELEGRAM_CHAT_ID // 转发目标频道（可选）</label>
+                <label>转发目标频道（可选）</label>
                 <input
                   className="field mono"
                   value={editor.uploadChatId}
@@ -371,7 +371,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
             </div>
 
             <div className="form-row">
-              <label>DOWNLOAD_FILTER // 过滤表达式（可选）</label>
+              <label>下载过滤表达式（可选）</label>
               <input
                 className="field mono"
                 value={editor.downloadFilter}

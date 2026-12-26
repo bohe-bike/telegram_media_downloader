@@ -545,18 +545,18 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     <div style={{ paddingBottom: previewEntry ? 140 : 0 }}>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">SYS // 03 · MEDIA ORGANIZER</span>
+          <span className="hud-kicker">文件归档</span>
           <h1>整理计划</h1>
           <p>VERIFY &amp; ARCHIVE · PREVIEW · RULES · BACKUP ROLLBACK</p>
         </div>
         <div className="topbar__spacer" />
         {plan && !plan.enabled && (
-          <span className="badge badge--skipped"><i className="dot" />OFFLINE // 未启用</span>
+          <span className="badge badge--skipped"><i className="dot" />未启用</span>
         )}
         {plan?.enabled && plan.options?.remote_mount_mode && (
           <span className={`badge ${plan.mount_health?.ok === false ? 'badge--failed' : 'badge--planned'}`}>
             <i className="dot" />
-            {plan.mount_health?.ok === false ? 'CD2 // 挂载异常' : 'CD2 // 远程挂载模式'}
+            {plan.mount_health?.ok === false ? '远程挂载异常' : '远程挂载模式'}
           </span>
         )}
         <button className="btn btn--sm" onClick={refresh} disabled={busy}>
@@ -566,16 +566,16 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
 
       <div className="subnav" role="tablist">
         <button className={`subnav__btn ${view === 'plan' ? 'is-active' : ''}`} onClick={() => setView('plan')}>
-          01 PLAN // 整理计划 [{plan?.entries.length ?? 0}]
+          整理计划 [{plan?.entries.length ?? 0}]
         </button>
         <button className={`subnav__btn ${view === 'profiles' ? 'is-active' : ''}`} onClick={() => setView('profiles')}>
-          02 PROFILES // 频道方案与规则 [{plan?.channel_profiles?.length ?? rules?.channel_profiles?.length ?? 0}]
+          频道规则 [{plan?.channel_profiles?.length ?? rules?.channel_profiles?.length ?? 0}]
         </button>
         <button className={`subnav__btn ${view === 'rules' ? 'is-active' : ''}`} onClick={() => setView('rules')}>
-          03 RULES // 别名与模板
+          别名与模板
         </button>
         <button className={`subnav__btn ${view === 'backups' ? 'is-active' : ''}`} onClick={() => setView('backups')}>
-          04 BACKUPS // 备份与回滚
+          备份与回滚
         </button>
       </div>
 
@@ -646,8 +646,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   style={{
                     padding: '10px 14px',
                     marginBottom: 12,
-                    borderColor: 'var(--warning)',
-                    background: 'rgba(255, 196, 0, 0.07)',
+                    borderColor: 'var(--warning-border)',
+                    background: 'var(--warning-soft)',
                     display: 'flex',
                     alignItems: 'center',
                     gap: 10,
@@ -656,13 +656,13 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   }}
                 >
                   <span style={{ color: 'var(--warning)' }}>
-                    [CONFLICT] 检测到 {conflictEntries.length} 个同名冲突（其中 {duplicateEntries.length} 个与库内文件/音频流完全一致，可安全清理；{conflictEntries.length - duplicateEntries.length} 个内容不同）
+                    检测到 {conflictEntries.length} 个同名冲突（其中 {duplicateEntries.length} 个与库内文件/音频流完全一致，可安全清理；{conflictEntries.length - duplicateEntries.length} 个内容不同）
                   </span>
                   <span style={{ flex: 1 }} />
                   <button
                     type="button"
                     className="btn btn--ghost btn--sm"
-                    style={{ height: 26, borderColor: 'var(--warning)', color: 'var(--warning)' }}
+                    style={{ height: 26, borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
                     onClick={() => setStyleFilter((v) => (v === 'conflict' ? 'all' : 'conflict'))}
                   >
                     {styleFilter === 'conflict' ? '显示全部' : `只看冲突 (${conflictEntries.length})`}
@@ -671,7 +671,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                     <button
                       type="button"
                       className="btn btn--sm"
-                      style={{ height: 26, borderColor: 'var(--warning)', color: 'var(--warning)' }}
+                      style={{ height: 26, borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
                       disabled={busy || plan?.mount_health?.ok === false}
                       onClick={handleCleanupAllDuplicates}
                     >
@@ -694,7 +694,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                 <div className="card" style={{ padding: '14px 18px', marginBottom: 16 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 'var(--fs-sm)' }}>
                     <span>
-                      <b className="display" style={{ color: 'var(--accent)', letterSpacing: '0.06em' }}>EXECUTING // 后台整理中</b>
+                      <b className="display" style={{ color: 'var(--accent)', letterSpacing: '0.06em' }}>后台整理中</b>
                       {job.current_file ? <span className="muted mono" style={{ fontSize: 12 }}> · {job.current_file}</span> : null}
                     </span>
                     <span className="mono muted" style={{ fontSize: 12 }}>
@@ -806,7 +806,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
 
               {visibleSelectedIds.length > 0 && (
                 <form className="card bulk-bar" onSubmit={submitBulkAssign}>
-                  <span className="hud-kicker">BULK.ASSIGN // 已选 {visibleSelectedIds.length} 项</span>
+                  <span className="hud-kicker">批量指定 · 已选 {visibleSelectedIds.length} 项</span>
                   <input
                     className="field mono"
                     list="organize-known-authors"
@@ -862,14 +862,14 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                     </label>
                     <span className="mono muted" style={{ fontSize: 11 }}>
                       {ffmpegAvailable
-                        ? 'THUMB // FFMPEG 3-FRAME KEYFRAME CACHE READY'
-                        : 'THUMB // BROWSER METADATA PREVIEW MODE (安装 ffmpeg 可启用三帧快览缓存)'}
+                        ? '缩略图模式（已启用三帧快览）'
+                        : '缩略图模式（浏览器原生预览；安装 ffmpeg 可启用三帧快览）'}
                     </span>
                   </div>
                   {loading ? (
-                    <div className="card empty">[ SCANNING // 正在生成计划… ]</div>
+                    <div className="card empty">正在生成整理计划…</div>
                   ) : filtered.length === 0 ? (
-                    <div className="card empty">[ CLEAN // 当前筛选没有待整理条目 ]</div>
+                    <div className="card empty">当前筛选没有待整理条目</div>
                   ) : (
                     <div className="thumb-grid">
                       {filtered.map((entry: OrganizeEntry) => {
@@ -948,7 +948,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                     <button
                                       type="button"
                                       className="btn btn--sm"
-                                      style={{ height: 24, padding: '0 8px', borderColor: 'var(--warning)', color: 'var(--warning)' }}
+                                      style={{ height: 24, padding: '0 8px', borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
                                       disabled={busy}
                                       onClick={() => execute([entry.id], 'dedupe')}
                                     >
@@ -1015,18 +1015,18 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                         <input type="checkbox" className="rowcheck" checked={allSelected} onChange={toggleAll} />
                       </th>
                       <th style={{ width: 92 }}>TYPE</th>
-                      <th style={{ width: '13%' }}>CHANNEL // 频道</th>
-                      <th style={{ width: '24%' }}>AUTHOR // 作者</th>
-                      <th>TARGET PATH // 目标路径</th>
+                      <th style={{ width: '13%' }}>频道</th>
+                      <th style={{ width: '24%' }}>作者</th>
+                      <th>目标路径</th>
                       <th style={{ width: 104 }}>STATUS</th>
                     </tr>
                   </thead>
                   <tbody>
                     {loading && (
-                      <tr><td colSpan={6} className="empty">[ SCANNING // 正在生成计划… ]</td></tr>
+                      <tr><td colSpan={6} className="empty">正在生成整理计划…</td></tr>
                     )}
                     {!loading && filtered.length === 0 && (
-                      <tr><td colSpan={6} className="empty">[ CLEAN // 没有待整理的条目 ]</td></tr>
+                      <tr><td colSpan={6} className="empty">没有待整理的条目</td></tr>
                     )}
                     {filtered.map((entry: OrganizeEntry) => {
                       const canSelect = canSelectEntry(entry, conflictPolicy)
@@ -1209,7 +1209,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                     <button
                                       type="button"
                                       className="btn btn--ghost btn--sm"
-                                      style={{ height: 20, padding: '0 6px', fontSize: 10, borderColor: 'var(--warning)', color: 'var(--warning)' }}
+                                      style={{ height: 20, padding: '0 6px', fontSize: 10, borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
                                       disabled={busy}
                                       title="与库内文件/音频流一致，备份并清理待整理源文件"
                                       onClick={() => execute([entry.id], 'dedupe')}
@@ -1271,7 +1271,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <form className="card" style={{ padding: '18px 20px' }} onSubmit={handleAddRule}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <span className="hud-kicker" style={{ marginRight: 6 }}>ADD RULE</span>
+              <span className="hud-kicker" style={{ marginRight: 6 }}>新增规则</span>
               <select
                 className="field"
                 style={{ width: 170, height: 34, fontSize: 12 }}
@@ -1315,14 +1315,14 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
               <table className="tbl">
                 <thead>
                   <tr>
-                    <th>ALIAS // 作者别名</th>
-                    <th>CANONICAL // 正式作者</th>
+                    <th>作者别名</th>
+                    <th>正式作者</th>
                     <th style={{ width: 70 }}>OP</th>
                   </tr>
                 </thead>
                 <tbody>
                   {aliasEntries.length === 0 && (
-                    <tr><td colSpan={3} className="empty">[ EMPTY // 暂无已保存的别名规则 ]</td></tr>
+                    <tr><td colSpan={3} className="empty">暂无已保存的别名规则</td></tr>
                   )}
                   {aliasEntries.map(([alias, canonical]) => (
                     <tr key={alias}>
@@ -1349,14 +1349,14 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
               <table className="tbl">
                 <thead>
                   <tr>
-                    <th>CHANNEL // 频道文件夹</th>
-                    <th>DEFAULT AUTHOR // 默认作者</th>
+                    <th>频道文件夹</th>
+                    <th>默认作者</th>
                     <th style={{ width: 70 }}>OP</th>
                   </tr>
                 </thead>
                 <tbody>
                   {channelEntries.length === 0 && (
-                    <tr><td colSpan={3} className="empty">[ EMPTY // 暂无频道默认作者规则 ]</td></tr>
+                    <tr><td colSpan={3} className="empty">暂无频道默认作者规则</td></tr>
                   )}
                   {channelEntries.map(([ch, canonical]) => (
                     <tr key={ch}>
@@ -1384,8 +1384,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
             <table className="tbl">
               <thead>
                 <tr>
-                  <th>PATTERN REGEX // 命名模板正则（命中任意文件名片段）</th>
-                  <th>TARGET AUTHOR // 正式作者</th>
+                  <th>命名模板正则（命中文件名片段）</th>
+                  <th>正式作者</th>
                   <th style={{ width: 70 }}>OP</th>
                 </tr>
               </thead>
@@ -1445,8 +1445,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
             <table className="tbl">
               <thead>
                 <tr>
-                  <th>BATCH ID // 批次</th>
-                  <th>TIME // 时间</th>
+                  <th>批次</th>
+                  <th>时间</th>
                   <th>FILES</th>
                   <th>SIZE</th>
                   <th style={{ width: 210 }}>ACTIONS</th>
@@ -1454,7 +1454,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
               </thead>
               <tbody>
                 {(!backups || backups.batches.length === 0) && (
-                  <tr><td colSpan={5} className="empty">[ CLEAN // 当前没有整理备份记录 ]</td></tr>
+                  <tr><td colSpan={5} className="empty">当前没有整理备份记录</td></tr>
                 )}
                 {backups?.batches.map((b) => (
                   <Fragment key={b.batch_id}>
@@ -1529,7 +1529,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
       {previewEntry && (
         <div className="preview-dock">
           <div className="preview-dock__head">
-            <span className="hud-kicker">MEDIA.PREVIEW</span>
+            <span className="hud-kicker">媒体预览</span>
             <span className={`fname__ic ${fileKind(previewEntry.filename)}`}>{fileTag(previewEntry.filename)}</span>
             <b style={{ fontSize: 13, maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={previewEntry.filename}>
               {previewEntry.filename}
@@ -1602,7 +1602,7 @@ function MediaThumbStrip({ entry, ffmpegAvailable }: { entry: OrganizeEntry; ffm
           )}
         </div>
         <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <span className="mono muted" style={{ fontSize: 10 }}>CHANNEL // {entry.channel_folder || '下载根目录'}</span>
+          <span className="mono muted" style={{ fontSize: 10 }}>频道：{entry.channel_folder || '下载根目录'}</span>
           <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
             {entry.reason || '音频文件'}
           </span>
@@ -1622,7 +1622,7 @@ function MediaThumbStrip({ entry, ffmpegAvailable }: { entry: OrganizeEntry; ffm
             playsInline
             src={`${api.previewOrganizeUrl(entry.id)}#t=2`}
           />
-          <span className="thumb-slot__tag">FRAME // 00:02</span>
+          <span className="thumb-slot__tag">00:02</span>
         </div>
       </div>
     )
@@ -1653,16 +1653,18 @@ function MediaThumbStrip({ entry, ffmpegAvailable }: { entry: OrganizeEntry; ffm
 function confStyle(confidence: number): React.CSSProperties {
   const base: React.CSSProperties = {
     fontFamily: 'var(--font-mono)',
-    fontSize: 10,
-    padding: '1px 5px',
-    border: '1px solid var(--line)',
+    fontSize: 11,
+    padding: '1px 6px',
+    borderRadius: 5,
+    border: '1px solid transparent',
+    background: 'var(--surface-2)',
     color: 'var(--text-muted)',
   }
   if (confidence >= 0.95) {
-    return { ...base, color: 'var(--success)', borderColor: 'rgba(5, 255, 161, 0.45)', background: 'var(--success-soft)' }
+    return { ...base, color: 'var(--success)', background: 'var(--success-soft)' }
   }
   if (confidence >= 0.6) {
-    return { ...base, color: 'var(--warning)', borderColor: 'rgba(255, 159, 28, 0.45)', background: 'var(--warning-soft)' }
+    return { ...base, color: 'var(--warning)', borderColor: 'var(--warning-border)', background: 'var(--warning-soft)' }
   }
   return base
 }
@@ -1676,7 +1678,7 @@ function layoutChipLabel(layout: string): string {
 
 function renderPath(entry: OrganizeEntry, showRootPrefix = false) {
   if (entry.rule_layout === 'skip' || !entry.target) {
-    return <span className="faint mono">SKIP // 规则跳过</span>
+    return <span className="faint mono">规则跳过</span>
   }
   const target = (entry.target || '').replace(/\\/g, '/')
   const rootNorm = (entry.target_root || '').replace(/\\/g, '/').replace(/\/+$/, '')

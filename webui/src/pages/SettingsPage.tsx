@@ -222,9 +222,9 @@ export function SettingsPage({ onAuthRequired }: Props) {
     <>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">SYS // 06 · NODE CONFIG</span>
+          <span className="hud-kicker">节点配置</span>
           <h1>系统设置</h1>
-          <p>LIVE PARAMETERS · AUTO ORGANIZER · MEDIA SERVER · NOTIFIER</p>
+          <p>整理规则、下载参数、通知与外部工具联动</p>
         </div>
         <div className="topbar__spacer" />
         {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
@@ -237,13 +237,13 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
       <form id="settings-form" onSubmit={handleSave}>
       {!settings ? (
-        <div className="card empty">[ LOADING // 正在读取节点配置… ]</div>
+        <div className="card empty">正在读取配置…</div>
       ) : (
         <div className="settings-grid">
           {/* 整理引擎配置 */}
           <div className="card" style={{ padding: '20px 22px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 16, borderBottom: '1px solid var(--line-soft)' }}>
-              <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>ORGANIZE.ENGINE // 整理配置</h3>
+              <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>整理配置</h3>
               <label className="check-line">
                 <input
                   type="checkbox"
@@ -256,7 +256,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
             </div>
 
             <div className="form-row">
-              <label>SYNC_ROOT // 同步库根目录</label>
+              <label>同步库根目录</label>
               <input
                 className="field mono"
                 value={settings.organize.sync_root}
@@ -266,7 +266,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
             </div>
 
             <div className="form-row">
-              <label>DOWNLOAD_ROOT // 下载扫描目录（留空使用 save_path）</label>
+              <label>下载扫描目录（留空使用 save_path）</label>
               <input
                 className="field mono"
                 value={settings.organize.download_root}
@@ -276,7 +276,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
             </div>
 
             <div className="form-row">
-              <label>EXTRA_SCAN_DIRS // 额外扫描目录（如 MeTube 下载目录，每行一个）</label>
+              <label>额外扫描目录（如 MeTube 下载目录，每行一个）</label>
               <textarea
                 className="field mono"
                 rows={2}
@@ -289,22 +289,22 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
             <div className="form-two">
               <div className="form-row">
-                <label>AUDIO_DIR // 音频目录</label>
+                <label>音频目录</label>
                 <input className="field mono" value={settings.organize.audio_dir} onChange={(e) => patchOrg('audio_dir', e.target.value)} />
               </div>
               <div className="form-row">
-                <label>VIDEO_DIR // 视频目录</label>
+                <label>视频目录</label>
                 <input className="field mono" value={settings.organize.video_dir} onChange={(e) => patchOrg('video_dir', e.target.value)} />
               </div>
             </div>
 
             <div className="form-two">
               <div className="form-row">
-                <label>PENDING_DIR // 未整理目录</label>
+                <label>未整理目录</label>
                 <input className="field mono" value={settings.organize.pending_dir} onChange={(e) => patchOrg('pending_dir', e.target.value)} />
               </div>
               <div className="form-row">
-                <label>CONFLICT_POLICY // 默认冲突策略</label>
+                <label>默认冲突策略</label>
                 <select
                   className="field"
                   value={settings.organize.conflict_policy}
@@ -359,7 +359,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                 {settings.organize.mount_health?.checked && (
                   <span className={`badge ${settings.organize.mount_health.ok ? 'badge--done' : 'badge--failed'}`}>
                     <i className="dot" />
-                    {settings.organize.mount_health.ok ? 'MOUNT // OK' : 'MOUNT // BLOCKED'}
+                    {settings.organize.mount_health.ok ? '挂载正常' : '挂载异常'}
                   </span>
                 )}
               </div>
@@ -377,7 +377,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
               <div className="form-two">
                 <div className="form-row">
-                  <label>BACKUP_DIR // 备份目录（CD2 建议填 NAS 本地绝对路径）</label>
+                  <label>备份目录（CD2 建议填 NAS 本地绝对路径）</label>
                   <input
                     className="field mono"
                     value={settings.organize.backup_dir}
@@ -386,7 +386,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   />
                 </div>
                 <div className="form-row">
-                  <label>VERIFY_MODE // 移动后校验方式</label>
+                  <label>移动后校验方式</label>
                   <select
                     className="field"
                     value={settings.organize.verify_target_mode}
@@ -399,7 +399,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
               </div>
 
               <div className="form-row" style={{ marginBottom: 0 }}>
-                <label>MOUNT_SENTINEL // 挂载哨兵文件或目录（可选，防 CD2 掉挂载写穿本地盘）</label>
+                <label>挂载哨兵文件或目录（可选，防 CD2 掉挂载写穿本地盘）</label>
                 <input
                   className="field mono"
                   value={settings.organize.mount_sentinel}
@@ -433,7 +433,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
               <div className="form-two">
                 <div className="form-row">
-                  <label>INTERVAL // 轮询间隔（分钟）</label>
+                  <label>轮询间隔（分钟）</label>
                   <input
                     type="number"
                     min={5}
@@ -444,7 +444,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   />
                 </div>
                 <div className="form-row">
-                  <label>MIN_CONFIDENCE // 最低置信度阈值</label>
+                  <label>最低置信度阈值</label>
                   <select
                     className="field mono"
                     value={String(settings.organize.auto_organize_min_confidence)}
@@ -479,7 +479,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   自动清理过期整理备份
                 </label>
                 <div className="form-row" style={{ marginBottom: 0 }}>
-                  <label>RETENTION_DAYS // 备份保留天数</label>
+                  <label>备份保留天数</label>
                   <input
                     type="number"
                     min={1}
@@ -500,7 +500,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
             </div>
 
             <div className="form-row" style={{ marginBottom: 0 }}>
-              <label>SOURCE_MARKERS // 来源水印清理列表（每行一个）</label>
+              <label>来源水印清理列表（每行一个）</label>
               <textarea
                 className="field mono"
                 rows={4}
@@ -515,12 +515,12 @@ export function SettingsPage({ onAuthRequired }: Props) {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div className="card" style={{ padding: '20px 22px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 16, borderBottom: '1px solid var(--line-soft)' }}>
-                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>DOWNLOAD.PARAMS // 下载与重试</h3>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>下载与重试</h3>
               </div>
 
               <div className="form-two">
                 <div className="form-row">
-                  <label>MAX_CONCURRENT // 最大并发数（重启生效）</label>
+                  <label>最大并发数（重启生效）</label>
                   <input
                     type="number"
                     min={1}
@@ -531,7 +531,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   />
                 </div>
                 <div className="form-row">
-                  <label>RETRY_COUNT // 失败重试次数</label>
+                  <label>失败重试次数</label>
                   <input
                     type="number"
                     min={0}
@@ -545,7 +545,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
               <div className="form-two">
                 <div className="form-row" style={{ marginBottom: 0 }}>
-                  <label>RETRY_INTERVAL // 重试间隔（秒）</label>
+                  <label>重试间隔（秒）</label>
                   <input
                     type="number"
                     min={1}
@@ -556,7 +556,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   />
                 </div>
                 <div className="form-row">
-                  <label>MEDIA_TIMEOUT // 单文件超时（秒）</label>
+                  <label>单文件超时（秒）</label>
                   <input
                     type="number"
                     min={0}
@@ -608,7 +608,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
             {/* 本地磁盘水位保护 */}
             <div className="card" style={{ padding: '20px 22px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
-                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>DISK.GUARD // 磁盘水位保护</h3>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>磁盘水位保护</h3>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
                   {settings.disk_guard.status?.ok && (
                     <span className={`badge ${settings.disk_guard.status.low ? 'badge--failed' : 'badge--done'}`}>
@@ -628,7 +628,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
               </div>
               <div className="form-two">
                 <div className="form-row">
-                  <label>MIN_FREE_GB // 低空间暂停阈值（GB）</label>
+                  <label>低空间暂停阈值（GB）</label>
                   <input
                     type="number"
                     min={0.5}
@@ -640,7 +640,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   />
                 </div>
                 <div className="form-row">
-                  <label>RESUME_FREE_GB // 空间恢复阈值（GB）</label>
+                  <label>空间恢复阈值（GB）</label>
                   <input
                     type="number"
                     min={0.5}
@@ -667,7 +667,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
             {/* 压缩包自动解压并衔接整理 */}
             <div className="card" style={{ padding: '20px 22px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
-                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>ARCHIVE.EXTRACT // 压缩包自动解压</h3>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>压缩包自动解压</h3>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
                   <span className={`badge ${settings.archive.seven_z_available ? 'badge--done' : 'badge--retrying'}`}>
                     <i className="dot" /> {settings.archive.seven_z_available ? '7Z READY' : 'ZIP/TAR ONLY'}
@@ -692,7 +692,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                 </div>
               </div>
               <div className="form-row">
-                <label>PASSWORD_BOOK // 常用解压密码本（每行一个，按顺序自动尝试）</label>
+                <label>常用解压密码本（每行一个，按顺序自动尝试）</label>
                 <textarea
                   rows={2}
                   className="field mono"
@@ -715,7 +715,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
             <div className="card" style={{ padding: '20px 22px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 10, borderBottom: '1px solid var(--line-soft)' }}>
-                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>NODE.TELEMETRY // 运行信息</h3>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>运行信息</h3>
                 <span className="badge badge--done"><i className="dot" />v{settings.version}</span>
               </div>
               <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -727,7 +727,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
                     <td className="mono muted" style={{ padding: '10px 0', fontSize: 12 }}>PROXY</td>
                     <td className="mono" style={{ fontSize: 12, color: settings.proxy.enabled ? 'var(--accent)' : 'var(--text-faint)' }}>
-                      {settings.proxy.enabled ? `${settings.proxy.scheme}://${settings.proxy.hostname}:${settings.proxy.port}` : 'DIRECT // 未配置'}
+                      {settings.proxy.enabled ? `${settings.proxy.scheme}://${settings.proxy.hostname}:${settings.proxy.port}` : '未配置'}
                     </td>
                   </tr>
                   <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
@@ -735,7 +735,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                     <td className="mono" style={{ fontSize: 12, color: settings.cloud_drive.enable_upload_file ? 'var(--success)' : 'var(--text-faint)' }}>
                       {settings.cloud_drive.enable_upload_file
                         ? `${settings.cloud_drive.upload_adapter.toUpperCase()} → ${settings.cloud_drive.remote_dir}`
-                        : 'DISABLED // 未启用'}
+                        : '未启用'}
                     </td>
                   </tr>
                   <tr>
@@ -748,7 +748,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
             <div className="card" style={{ padding: '20px 22px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
-                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>NOTIFY.DISPATCH // 通知与告警</h3>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>通知与告警</h3>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
                   <label className="check-line" style={{ fontSize: 12 }}>
                     <input
@@ -771,7 +771,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
               </div>
 
               <div className="form-row">
-                <label>BARK_URL // Bark 推送地址（如 https://api.day.app/你的Key）</label>
+                <label>Bark 推送地址（如 https://api.day.app/你的Key）</label>
                 <input
                   className="field mono"
                   value={settings.notify.bark_url}
@@ -780,7 +780,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                 />
               </div>
               <div className="form-row">
-                <label>FEISHU_WEBHOOK // 飞书机器人 Webhook</label>
+                <label>飞书机器人 Webhook</label>
                 <input
                   className="field mono"
                   value={settings.notify.feishu_webhook}
@@ -789,7 +789,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                 />
               </div>
               <div className="form-row">
-                <label>WEBHOOK_URL // 通用 JSON Webhook</label>
+                <label>通用 JSON Webhook</label>
                 <input
                   className="field mono"
                   value={settings.notify.webhook_url}
@@ -809,7 +809,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   />
                 </div>
                 <div className="form-row">
-                  <label>TG_CHAT_ID // 接收推送的 Chat ID</label>
+                  <label>接收推送的 Chat ID</label>
                   <input
                     className="field mono"
                     value={settings.notify.telegram_chat_id}
@@ -845,7 +845,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
             {/* Emby / Jellyfin / Navidrome 媒体库自动刷新 */}
             <div className="card" style={{ padding: '20px 22px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
-                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>MEDIA.SERVER // 媒体库刷新</h3>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>媒体库刷新</h3>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
                   <label className="check-line" style={{ fontSize: 12 }}>
                     <input
@@ -879,7 +879,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
               <div className="form-two">
                 <div className="form-row">
-                  <label>EMBY_URL // Emby 服务地址</label>
+                  <label>Emby 服务地址</label>
                   <input
                     className="field mono"
                     value={settings.media_server.emby_url}
@@ -901,7 +901,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
               <div className="form-two">
                 <div className="form-row">
-                  <label>JELLYFIN_URL // Jellyfin 服务地址</label>
+                  <label>Jellyfin 服务地址</label>
                   <input
                     className="field mono"
                     value={settings.media_server.jellyfin_url}
@@ -922,7 +922,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
               </div>
 
               <div className="form-row">
-                <label>NAVIDROME_URL // Navidrome / Subsonic 地址</label>
+                <label>Navidrome / Subsonic 地址</label>
                 <input
                   className="field mono"
                   value={settings.media_server.navidrome_url}
@@ -932,7 +932,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
               </div>
               <div className="form-two">
                 <div className="form-row" style={{ marginBottom: 0 }}>
-                  <label>NAVIDROME_USER // 用户名</label>
+                  <label>用户名</label>
                   <input
                     className="field mono"
                     value={settings.media_server.navidrome_username}
@@ -988,7 +988,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
               )}
 
               <div className="form-row">
-                <label>METUBE_URL // MeTube 服务地址（填 http://NAS_IP:端口 或 http://metube:8081，填裸 IP:端口 会自动补 http://）</label>
+                <label>MeTube 服务地址（填 http://NAS_IP:端口 或 http://metube:8081，填裸 IP:端口 会自动补 http://）</label>
                 <input
                   className="field mono"
                   value={settings.metube.url}
@@ -1002,7 +1002,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
               <div className="form-two">
                 <div className="form-row" style={{ marginBottom: 0 }}>
-                  <label>DEFAULT_FORMAT // 默认下载格式</label>
+                  <label>默认下载格式</label>
                   <select
                     className="field"
                     value={settings.metube.default_format}
@@ -1016,7 +1016,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
                   </select>
                 </div>
                 <div className="form-row" style={{ marginBottom: 0 }}>
-                  <label>DEFAULT_QUALITY // 默认画质</label>
+                  <label>默认画质</label>
                   <select
                     className="field"
                     value={settings.metube.default_quality}

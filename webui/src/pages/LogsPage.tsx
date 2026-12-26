@@ -113,14 +113,14 @@ export function LogsPage({ onAuthRequired }: Props) {
     <>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">SYS // 05 · LIVE CONSOLE</span>
-          <h1>实时日志终端</h1>
-          <p>SSE STREAMING RUNTIME LOGS · RING BUFFER 1000</p>
+          <span className="hud-kicker">运行日志</span>
+          <h1>实时日志</h1>
+          <p>实时滚动日志流（最近 1000 条）</p>
         </div>
         <div className="topbar__spacer" />
         <span className={`badge ${connected && !paused ? 'badge--done' : 'badge--retrying'}`}>
           <i className="dot" />
-          {paused ? 'PAUSED // 已暂停' : connected ? 'LIVE // 已连接' : 'CONNECTING…'}
+          {paused ? '已暂停' : connected ? '实时连接中' : '重连中…'}
         </span>
         <button className="btn btn--sm" onClick={() => setPaused((p) => !p)}>
           <Icon name={paused ? 'play' : 'pause'} size={13} /> {paused ? '恢复滚动' : '暂停接收'}
@@ -166,7 +166,7 @@ export function LogsPage({ onAuthRequired }: Props) {
 
       <div className="log-console" ref={consoleRef}>
         {filtered.length === 0 ? (
-          <div className="empty">[ NO LOGS // 等待后端输出日志… ]</div>
+          <div className="empty">等待后端输出日志…</div>
         ) : (
           filtered.map((item) => (
             <div key={item.seq} className="log-line">

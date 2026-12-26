@@ -123,7 +123,7 @@ function AppInner() {
           fontSize: 12,
         }}
       >
-        ESTABLISHING UPLINK // 正在连接终端…
+        正在连接服务…
       </div>
     )
   }
