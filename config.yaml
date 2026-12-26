@@ -55,3 +55,41 @@ organize:
   # 整理规则按下载目录下的频道文件夹分别执行，不会跨频道互相影响
   download_root: ""
   scan_download_root: true
+
+# Peach 媒体库融合联动（去重清理、点踩同步、NFO 洗标、馆藏维护、外部目录归档）
+peach:
+  enable: false
+  library_root: ""
+  # 可选：保留非 TG/X/MeTube 的历史或手工来源目录
+  external_sources_dir: ""
+  external_sources: []
+  data_dir: "log/peach"
+  peach_config_path: "/peach/config.toml"
+  peach_db_path: "/peach/database/ledger.db"
+  peach_url: ""
+  peach_token_file: ""
+  mounts:
+    "/media/PeachVault": "/data/PeachVault"
+    "/media/other": "/data/other"
+    "/media/link/teacher": "/data/link/teacher"
+  legacy_sources_dir: "/sources"
+  legacy_target_dir: "/library"
+  auto_organize_minutes: 0
+  auto_clean_tags_minutes: 0
+  auto_dislike_seconds: 60
+  maintenance_hours: 24
+
+# 内置 X（Twitter）点赞媒体自动下载器（基于 gallery-dl）
+x_likes:
+  enable: false
+  download_dir: ""
+  data_dir: "log/x_likes"
+  cookies_file: "sessions/x_cookies.txt"
+  cookies_from_browser: ""
+  video_only: true
+  auto_sync_enable: false
+  auto_sync_interval_minutes: 120
+  auto_sync_max_posts: 80
+  sleep_request_min: 1.0
+  sleep_request_max: 2.5
+  archive_by_author: true

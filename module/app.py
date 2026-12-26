@@ -23,6 +23,8 @@ from module.media_server import MediaServerConfig, assign_media_server_config
 from module.metube import MeTubeConfig, assign_metube_config
 from module.notifier import NotifyConfig, assign_notify_config
 from module.organizer import OrganizeConfig, assign_organize_config
+from module.peach.config import PeachConfig, assign_peach_config
+from module.x_likes import XLikesConfig, assign_x_likes_config
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
@@ -419,6 +421,8 @@ class Application:
         self.metube_config = MeTubeConfig()
         self.disk_guard_config = DiskGuardConfig()
         self.archive_config = ArchiveConfig()
+        self.peach_config = PeachConfig()
+        self.x_likes_config = XLikesConfig()
         self.auto_sync_enable: bool = False
         self.auto_sync_interval_minutes: int = 60
         self.hide_file_name = False
@@ -536,6 +540,10 @@ class Application:
             self.disk_guard_config, _config.get("disk_guard") or {}
         )
         assign_archive_config(self.archive_config, _config.get("archive") or {})
+        assign_peach_config(
+            self.peach_config, _config.get("peach") or {}, apply_env=True
+        )
+        assign_x_likes_config(self.x_likes_config, _config.get("x_likes") or {})
         if "auto_sync_enable" in _config:
             self.auto_sync_enable = bool(_config["auto_sync_enable"])
         if "auto_sync_interval_minutes" in _config:

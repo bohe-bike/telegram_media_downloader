@@ -39,7 +39,11 @@ from module import (
     organizer,
     tg_auth,
     web_log,
+    x_likes,
 )
+from module.peach import service as peach_service
+from module.peach.config import assign_peach_config, peach_config_to_dict
+from module.peach.routes import peach_bp
 from module.app import Application, ChatDownloadConfig
 from module.download_stat import (
     DownloadState,
@@ -60,6 +64,8 @@ _flask_app = Flask(__name__)
 _flask_app.secret_key = os.environ.get("TDL_SECRET_KEY", secrets.token_hex(32))
 _flask_app.config["SESSION_COOKIE_HTTPONLY"] = True
 _flask_app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+if peach_bp is not None and "peach" not in _flask_app.blueprints:
+    _flask_app.register_blueprint(peach_bp)
 _login_manager = LoginManager()
 _login_manager.login_view = "login"
 _login_manager.init_app(_flask_app)
@@ -158,6 +164,78 @@ def run_web_server(app: Application):
 
 
 # pylint: disable = W0603
+def _wire_peach_and_x_likes(app: Application, *, start_background: bool = True) -> None:
+    """Bind Peach service & X Likes downloader callbacks, proxy, and schedulers."""
+    peach_cfg = getattr(app, "peach_config", None)
+    x_cfg = getattr(app, "x_likes_config", None)
+
+    if x_cfg is not None:
+        def _on_x_downloaded(file_path: str, chat_title: str, caption: str) -> None:
+            if organizer.get_config().enable:
+                organizer.enqueue_downloaded_file(
+                    file_path, chat_title, caption=caption
+                )
+
+        def _on_x_auth_error(detail: str) -> None:
+            notifier.send_notification_async(
+                "X 登录 Cookie 已失效",
+                detail,
+                event="download_failed",
+                level="warning",
+                cooldown_key="x_likes_auth",
+            )
+
+        x_likes.configure(
+            x_cfg,
+            proxy=getattr(app, "proxy", None) or None,
+            on_downloaded=_on_x_downloaded,
+            on_auth_error=_on_x_auth_error,
+        )
+        if start_background and x_cfg.enable:
+            x_likes.start_scheduler()
+        elif not x_cfg.enable:
+            x_likes.stop_scheduler()
+
+    if peach_cfg is not None:
+        svc = peach_service.get_service()
+        def _extra_undo_roots() -> List[str]:
+            org_cfg = organizer.get_config()
+            xl = x_likes.get_config()
+            roots: List[str] = []
+            if org_cfg.download_root:
+                roots.append(org_cfg.download_root)
+            if app is not None and getattr(app, "save_path", ""):
+                roots.append(app.save_path)
+            roots.extend(org_cfg.extra_scan_dirs or [])
+            if xl.download_dir:
+                roots.append(xl.download_dir)
+            return roots
+
+        svc.register_extra_source_roots_provider(_extra_undo_roots)
+        svc.configure(peach_cfg)
+        svc.register_nfo_metadata_provider(lambda p: x_likes.lookup_nfo_metadata(p))
+        svc.register_notify_callback(
+            lambda msg: notifier.send_notification_async(
+                "Peach 媒体库通知",
+                msg,
+                event="organize_complete",
+                level="info",
+            )
+        )
+        if start_background and peach_cfg.enable:
+            try:
+                svc.startup()
+                svc.start_scheduler()
+            except Exception as exc:
+                web_log.append_log(
+                    "WARNING",
+                    f"Peach service startup skipped/failed: {exc}",
+                    "module.web:_wire_peach_and_x_likes",
+                )
+        elif not peach_cfg.enable:
+            svc.stop_scheduler()
+
+
 def init_web(app: Application):
     """
     Set the value of the users variable.
@@ -182,6 +260,7 @@ def init_web(app: Application):
         app.organize_config.download_root = app.save_path
     organizer.configure(app.organize_config)
     organizer.start_scheduler()
+    _wire_peach_and_x_likes(app, start_background=True)
     if app.web_login_secret:
         web_login_users = {"root": app.web_login_secret}
     else:
@@ -593,6 +672,22 @@ def update_organize_entry():
             save_channel_rule=save_channel_rule,
         )
     )
+
+
+@_flask_app.route("/update_organize_entry_category", methods=["POST"])
+@login_required
+def update_organize_entry_category():
+    """Manually override a planned peach_vault entry's Peach category before archiving."""
+    payload = request.get_json(silent=True) or {}
+    entry_id = str(payload.get("entry_id") or "").strip()
+    category = str(payload.get("category") or "").strip()
+    if not entry_id or not category:
+        return jsonify({"ok": False, "message": "缺少 entry_id 或 category"}), 400
+    updater = getattr(organizer, "update_entry_peach_category", None)
+    if updater is None:
+        return jsonify({"ok": False, "message": "当前整理引擎不支持手动修改 Peach 分类"}), 400
+    result = updater(entry_id=entry_id, category=category)
+    return jsonify(result), (200 if result.get("ok") else 400)
 
 
 @_flask_app.route("/bulk_update_organize_entries", methods=["POST"])
@@ -1156,6 +1251,12 @@ def _serialize_settings() -> dict:
             "max_extract_size_mb": int(arc.max_extract_size_mb),
             "seven_z_available": archive.is_7z_available(),
         },
+        "peach": peach_config_to_dict(
+            getattr(app, "peach_config", None) or peach_service.get_service().config
+        ),
+        "x_likes": x_likes.x_likes_config_to_dict(
+            getattr(app, "x_likes_config", None) or x_likes.get_config()
+        ),
     }
 
 
@@ -1388,6 +1489,65 @@ def save_settings():
         if app is not None:
             app.archive_config = arccfg
 
+    peach_in = payload.get("peach")
+    if isinstance(peach_in, dict):
+        import copy
+
+        base_peach_cfg = (
+            app.peach_config
+            if app is not None and getattr(app, "peach_config", None) is not None
+            else peach_service.get_service().config
+        )
+        candidate_peach_cfg = copy.deepcopy(base_peach_cfg)
+        assign_peach_config(candidate_peach_cfg, peach_in, apply_env=False)
+        svc = peach_service.get_service()
+        try:
+            svc.configure(candidate_peach_cfg)
+        except RuntimeError as exc:
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "message": str(exc),
+                        "settings": _serialize_settings(),
+                    }
+                ),
+                409,
+            )
+        if app is not None:
+            app.peach_config = candidate_peach_cfg
+        if candidate_peach_cfg.enable:
+            try:
+                # 热更新绝不能调用 startup()，避免将运行中的任务标记为 interrupted
+                svc.ensure_initialized()
+                svc.start_scheduler()
+            except Exception as exc:
+                web_log.append_log(
+                    "WARNING",
+                    f"Peach service reconfigure warning: {exc}",
+                    "module.web:save_settings",
+                )
+        else:
+            svc.stop_scheduler()
+
+    xl_in = payload.get("x_likes")
+    if isinstance(xl_in, dict):
+        xl_cfg = (
+            app.x_likes_config
+            if app is not None and getattr(app, "x_likes_config", None) is not None
+            else x_likes.get_config()
+        )
+        x_likes.assign_x_likes_config(xl_cfg, xl_in)
+        if app is not None:
+            app.x_likes_config = xl_cfg
+            _wire_peach_and_x_likes(app, start_background=False)
+            if xl_cfg.enable:
+                x_likes.start_scheduler()
+            else:
+                x_likes.stop_scheduler()
+        else:
+            x_likes.configure(xl_cfg)
+
     persisted = False
     if app is not None:
         if isinstance(app.config, dict):
@@ -1477,6 +1637,12 @@ def save_settings():
                 "enqueue_to_organizer": arccfg.enqueue_to_organizer,
                 "max_extract_size_mb": arccfg.max_extract_size_mb,
             }
+            if getattr(app, "peach_config", None) is not None:
+                app.config["peach"] = peach_config_to_dict(app.peach_config)
+            if getattr(app, "x_likes_config", None) is not None:
+                app.config["x_likes"] = x_likes.x_likes_config_to_dict(
+                    app.x_likes_config
+                )
         if getattr(app, "config_file", "") and os.path.isfile(app.config_file):
             try:
                 persisted = app.persist_config()
@@ -2140,3 +2306,165 @@ def extract_archives_now():
     )
     result = archive.scan_and_extract_directory(root_dir)
     return jsonify(result), (200 if result["ok"] else 400)
+
+
+# ==================== X 点赞自动下载器接口 ====================
+
+
+def _require_json_auth():
+    """Return a 401 JSON response for SPA /api/* endpoints when unauthenticated."""
+    if _flask_app.config.get("LOGIN_DISABLED"):
+        return None
+    if getattr(current_user, "is_authenticated", False):
+        return None
+    return jsonify({"ok": False, "error": "请先登录"}), 401
+
+
+def _to_unix_ts(value) -> float:
+    """Convert an ISO timestamp string or numeric value into a Unix timestamp."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            from datetime import datetime
+            return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _serialize_x_likes_status() -> dict:
+    """Adapt x_likes.get_sync_status() to the exact WebUI XLikesSyncStatus schema."""
+    raw = x_likes.get_sync_status()
+    cookies = dict(raw.get("cookies") or {})
+    if "updated_at" in cookies:
+        cookies["updated_at"] = _to_unix_ts(cookies.get("updated_at"))
+    exit_code = raw.get("last_exit_code")
+    auth_error = bool(raw.get("auth_error"))
+    failed = int(raw.get("failed") or 0)
+    logs = list(raw.get("logs") or [])
+    current_file = str(raw.get("current_file") or "")
+    if not current_file and raw.get("running") and logs:
+        last_line = str(logs[-1] or "").strip()
+        if last_line and not last_line.startswith(("#", "[")):
+            current_file = last_line
+    return {
+        **raw,
+        "posts_found": int(raw.get("scanned_posts") or 0),
+        "expected": int(raw.get("expected_files") or 0),
+        "done": int(raw.get("downloaded") or 0),
+        "skipped": int(raw.get("skipped") or 0),
+        "failed": failed,
+        "current_file": current_file,
+        "logs": logs,
+        "started_at": _to_unix_ts(raw.get("started_at")),
+        "finished_at": _to_unix_ts(raw.get("finished_at")),
+        "ok": (exit_code in (None, 0)) and not auth_error and failed == 0,
+        "cookies": cookies,
+    }
+
+
+@_flask_app.route("/api/x_likes/status", methods=["GET"])
+def x_likes_status():
+    denied = _require_json_auth()
+    if denied is not None:
+        return denied
+    return jsonify(_serialize_x_likes_status())
+
+
+@_flask_app.route("/api/x_likes/sync", methods=["POST"])
+def x_likes_sync():
+    denied = _require_json_auth()
+    if denied is not None:
+        return denied
+    payload = request.get_json(silent=True) or {}
+    result = dict(x_likes.start_sync(payload))
+    result["status"] = _serialize_x_likes_status()
+    return jsonify(result), (200 if result.get("ok") else 400)
+
+
+@_flask_app.route("/api/x_likes/stop", methods=["POST"])
+def x_likes_stop():
+    denied = _require_json_auth()
+    if denied is not None:
+        return denied
+    result = dict(x_likes.stop_sync())
+    result["status"] = _serialize_x_likes_status()
+    return jsonify(result)
+
+
+@_flask_app.route("/api/x_likes/cookies", methods=["POST"])
+def x_likes_cookies():
+    denied = _require_json_auth()
+    if denied is not None:
+        return denied
+    payload = request.get_json(silent=True) or {}
+    mode = str(payload.get("mode") or "tokens").strip().lower()
+    if mode == "txt":
+        result = x_likes.save_cookies_txt(str(payload.get("content") or ""))
+    else:
+        result = x_likes.save_cookies_from_tokens(
+            str(payload.get("auth_token") or ""),
+            str(payload.get("ct0") or ""),
+        )
+    return jsonify(result), (200 if result.get("ok") else 400)
+
+
+@_flask_app.route("/api/x_likes/cookies/clear", methods=["POST"])
+def x_likes_cookies_clear():
+    denied = _require_json_auth()
+    if denied is not None:
+        return denied
+    return jsonify(x_likes.clear_cookies())
+
+
+@_flask_app.route("/api/x_likes/cookies/test", methods=["POST"])
+def x_likes_cookies_test():
+    denied = _require_json_auth()
+    if denied is not None:
+        return denied
+    result = x_likes.test_cookies()
+    return jsonify(result), (200 if result.get("ok") else 400)
+
+
+@_flask_app.route("/api/x_likes/archive/import", methods=["POST"])
+def x_likes_archive_import():
+    denied = _require_json_auth()
+    if denied is not None:
+        return denied
+    upload = request.files.get("file")
+    if upload is None:
+        return jsonify({"ok": False, "message": "请选择 .sqlite3 去重库文件"}), 400
+    raw = upload.read(50 * 1024 * 1024 + 1)
+    result = x_likes.import_archive_bytes(raw)
+    return jsonify(result), (200 if result.get("ok") else 400)
+
+
+@_flask_app.route("/api/x_likes/tweets", methods=["GET"])
+def x_likes_tweets():
+    denied = _require_json_auth()
+    if denied is not None:
+        return denied
+    try:
+        limit = max(1, min(int(request.args.get("limit", 50)), 200))
+        offset = max(0, int(request.args.get("offset", 0)))
+    except ValueError:
+        return jsonify({"ok": False, "error": "分页参数无效"}), 400
+    q = str(request.args.get("q") or "").strip()
+    return jsonify(x_likes.list_tweets(limit=limit, offset=offset, q=q))
+
+
+@_flask_app.route("/api/x_likes/tweets/export", methods=["GET"])
+def x_likes_tweets_export():
+    denied = _require_json_auth()
+    if denied is not None:
+        return denied
+    csv_text = x_likes.export_tweets_csv()
+    return Response(
+        csv_text,
+        mimetype="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="x_likes_index.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
