@@ -193,6 +193,15 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     return Array.from(map.entries())
   }, [plan])
 
+  const conflictEntries = useMemo(
+    () => (plan ? plan.entries.filter((e) => e.conflict && e.status === 'planned') : []),
+    [plan],
+  )
+  const duplicateEntries = useMemo(
+    () => conflictEntries.filter((e) => Boolean(e.duplicate)),
+    [conflictEntries],
+  )
+
   const filtered = useMemo(() => {
     if (!plan) return []
     return plan.entries.filter((e) => {
@@ -201,6 +210,12 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
       if (profileFilter !== 'all' && profileFilter !== '__default__' && e.profile_id !== profileFilter) return false
       if (styleFilter === 'unconfirmed') {
         return (e.rule_layout || 'by_author') === 'by_author' && !e.author && e.status === 'planned'
+      }
+      if (styleFilter === 'conflict') {
+        return e.conflict && e.status === 'planned'
+      }
+      if (styleFilter === 'duplicate') {
+        return e.conflict && Boolean(e.duplicate) && e.status === 'planned'
       }
       if (styleFilter === 'video') return e.kind === 'video'
       if (styleFilter === 'audio') return e.kind === 'audio'
@@ -355,14 +370,14 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     }
   }
 
-  async function execute(ids?: string[]) {
+  async function execute(ids?: string[], overridePolicy?: ConflictPolicy | 'drop_source') {
     setBusy(true)
     setToast('')
     setPreviewEntry(null)
     try {
       const res = await api.startExecuteOrganizePlan({
         entry_ids: ids,
-        conflict_policy: conflictPolicy,
+        conflict_policy: overridePolicy ?? conflictPolicy,
         fallback_move_on_tag_error: fallbackTagError,
       })
       setJob(res.job)
@@ -377,6 +392,29 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
       else setToast('执行失败，请查看日志')
       setBusy(false)
     }
+  }
+
+  function handleDropSource(entry: OrganizeEntry) {
+    if (!window.confirm(`确定保留库内已有文件，并移除待整理源文件「${entry.filename}」吗？（源文件会自动备份到 .organize_backup，可随时回滚）`)) {
+      return
+    }
+    execute([entry.id], 'drop_source')
+  }
+
+  function handleCleanupAllDuplicates() {
+    if (duplicateEntries.length === 0) return
+    if (!window.confirm(`确定清理全部 ${duplicateEntries.length} 个完全重复的待整理源文件吗？（所有文件均会先备份至 .organize_backup，库内文件不受影响）`)) {
+      return
+    }
+    execute(duplicateEntries.map((e) => e.id), 'dedupe')
+  }
+
+  function handleRenameAllConflicts() {
+    if (conflictEntries.length === 0) return
+    if (!window.confirm(`确定将全部 ${conflictEntries.length} 个冲突文件处理吗？（完全重复项清理源文件，不同内容自动重命名为「文件名 (1)」保留两份）`)) {
+      return
+    }
+    execute(conflictEntries.map((e) => e.id), 'rename')
   }
 
   async function refresh() {
@@ -571,12 +609,86 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
           {plan?.enabled && (
             <>
               <div className="summary-bar">
-                <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--accent)' }} />待执行 <b>{summary?.move ?? 0}</b></span>
-                <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--warning)' }} />冲突 <b>{summary?.conflict ?? 0}</b></span>
-                <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--text-faint)' }} />未整理 <b>{summary?.pending ?? 0}</b></span>
+                <button
+                  type="button"
+                  className="hud-chip"
+                  style={{ cursor: 'pointer', borderColor: styleFilter === 'all' ? 'var(--accent)' : undefined }}
+                  onClick={() => setStyleFilter('all')}
+                  title="显示全部条目"
+                >
+                  <i className="hud-chip__dot" style={{ background: 'var(--accent)' }} />待执行 <b>{summary?.move ?? 0}</b>
+                </button>
+                <button
+                  type="button"
+                  className="hud-chip"
+                  style={{ cursor: 'pointer', borderColor: styleFilter === 'conflict' ? 'var(--warning)' : undefined }}
+                  onClick={() => setStyleFilter((v) => (v === 'conflict' ? 'all' : 'conflict'))}
+                  title="点击只看同名冲突项"
+                >
+                  <i className="hud-chip__dot" style={{ background: 'var(--warning)' }} />冲突 <b>{summary?.conflict ?? 0}</b>
+                </button>
+                <button
+                  type="button"
+                  className="hud-chip"
+                  style={{ cursor: 'pointer', borderColor: styleFilter === 'unconfirmed' ? 'var(--text-muted)' : undefined }}
+                  onClick={() => setStyleFilter((v) => (v === 'unconfirmed' ? 'all' : 'unconfirmed'))}
+                  title="点击只看未识别作者项"
+                >
+                  <i className="hud-chip__dot" style={{ background: 'var(--text-faint)' }} />未整理 <b>{summary?.pending ?? 0}</b>
+                </button>
                 <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--success)' }} />已执行 <b>{summary?.done ?? 0}</b></span>
                 <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--danger)' }} />失败 <b>{summary?.failed ?? 0}</b></span>
               </div>
+
+              {conflictEntries.length > 0 && (
+                <div
+                  className="card mono"
+                  style={{
+                    padding: '10px 14px',
+                    marginBottom: 12,
+                    borderColor: 'var(--warning)',
+                    background: 'rgba(255, 196, 0, 0.07)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    fontSize: 12,
+                  }}
+                >
+                  <span style={{ color: 'var(--warning)' }}>
+                    [CONFLICT] 检测到 {conflictEntries.length} 个同名冲突（其中 {duplicateEntries.length} 个与库内文件/音频流完全一致，可安全清理；{conflictEntries.length - duplicateEntries.length} 个内容不同）
+                  </span>
+                  <span style={{ flex: 1 }} />
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--sm"
+                    style={{ height: 26, borderColor: 'var(--warning)', color: 'var(--warning)' }}
+                    onClick={() => setStyleFilter((v) => (v === 'conflict' ? 'all' : 'conflict'))}
+                  >
+                    {styleFilter === 'conflict' ? '显示全部' : `只看冲突 (${conflictEntries.length})`}
+                  </button>
+                  {duplicateEntries.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      style={{ height: 26, borderColor: 'var(--warning)', color: 'var(--warning)' }}
+                      disabled={busy || plan?.mount_health?.ok === false}
+                      onClick={handleCleanupAllDuplicates}
+                    >
+                      一键清理全部重复 ({duplicateEntries.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--sm"
+                    style={{ height: 26 }}
+                    disabled={busy || plan?.mount_health?.ok === false}
+                    onClick={handleRenameAllConflicts}
+                  >
+                    全部重命名/去重
+                  </button>
+                </div>
+              )}
 
               {job?.running && (
                 <div className="card" style={{ padding: '14px 18px', marginBottom: 16 }}>
@@ -624,6 +736,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   title="按媒体类型、待确认状态或命名风格聚类筛选"
                 >
                   <option value="all">全部条目 ({plan.entries.length})</option>
+                  <option value="conflict">仅冲突项 ({conflictEntries.length})</option>
+                  <option value="duplicate">完全重复可去重 ({duplicateEntries.length})</option>
                   <option value="unconfirmed">仅待确认作者 ({summary?.pending ?? 0})</option>
                   <option value="video">仅视频 (MP4/MOV)</option>
                   <option value="audio">仅音频 (MP3/FLAC)</option>
@@ -828,7 +942,41 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                   <span className="faint mono" style={{ fontSize: 11 }}>UNCONFIRMED</span>
                                 )}
                               </span>
-                              <div style={{ display: 'inline-flex', gap: 4, flexShrink: 0 }}>
+                              <div style={{ display: 'inline-flex', gap: 4, flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                                {entry.conflict && entry.status === 'planned' && (
+                                  entry.duplicate ? (
+                                    <button
+                                      type="button"
+                                      className="btn btn--sm"
+                                      style={{ height: 24, padding: '0 8px', borderColor: 'var(--warning)', color: 'var(--warning)' }}
+                                      disabled={busy}
+                                      onClick={() => execute([entry.id], 'dedupe')}
+                                    >
+                                      清理重复
+                                    </button>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn btn--sm"
+                                        style={{ height: 24, padding: '0 8px' }}
+                                        disabled={busy}
+                                        onClick={() => execute([entry.id], 'rename')}
+                                      >
+                                        重命名
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn--ghost btn--sm"
+                                        style={{ height: 24, padding: '0 8px', color: 'var(--warning)' }}
+                                        disabled={busy}
+                                        onClick={() => handleDropSource(entry)}
+                                      >
+                                        删源留库
+                                      </button>
+                                    </>
+                                  )
+                                )}
                                 <button
                                   type="button"
                                   className="btn btn--ghost btn--sm"
@@ -1046,14 +1194,53 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                             <span className="path" title={entry.target || entry.reason}>{renderPath(entry, (plan?.target_roots?.length ?? 0) > 1)}</span>
                           </td>
                           <td title={entry.message || entry.reason}>
-                            <OrganizeBadge
-                              status={entry.status}
-                              conflict={entry.conflict}
-                              duplicate={entry.duplicate}
-                              action={entry.action}
-                              author={entry.author}
-                              ruleLayout={entry.rule_layout}
-                            />
+                            <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+                              <OrganizeBadge
+                                status={entry.status}
+                                conflict={entry.conflict}
+                                duplicate={entry.duplicate}
+                                action={entry.action}
+                                author={entry.author}
+                                ruleLayout={entry.rule_layout}
+                              />
+                              {entry.conflict && entry.status === 'planned' && (
+                                <div style={{ display: 'inline-flex', gap: 4, flexWrap: 'wrap' }}>
+                                  {entry.duplicate ? (
+                                    <button
+                                      type="button"
+                                      className="btn btn--ghost btn--sm"
+                                      style={{ height: 20, padding: '0 6px', fontSize: 10, borderColor: 'var(--warning)', color: 'var(--warning)' }}
+                                      disabled={busy}
+                                      title="与库内文件/音频流一致，备份并清理待整理源文件"
+                                      onClick={() => execute([entry.id], 'dedupe')}
+                                    >
+                                      清理重复源
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="btn btn--ghost btn--sm"
+                                      style={{ height: 20, padding: '0 6px', fontSize: 10, color: 'var(--warning)' }}
+                                      disabled={busy}
+                                      title="保留库内文件，备份并移除待整理源文件"
+                                      onClick={() => handleDropSource(entry)}
+                                    >
+                                      删源留库
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="btn btn--ghost btn--sm"
+                                    style={{ height: 20, padding: '0 6px', fontSize: 10 }}
+                                    disabled={busy}
+                                    title="重命名为「文件名 (1)」保留两份"
+                                    onClick={() => execute([entry.id], 'rename')}
+                                  >
+                                    重命名保留
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       )

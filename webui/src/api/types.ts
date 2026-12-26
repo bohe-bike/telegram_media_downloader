@@ -226,7 +226,7 @@ export interface OrganizeExecuteJob {
 
 export interface StartExecutePayload {
   entry_ids?: string[]
-  conflict_policy?: ConflictPolicy
+  conflict_policy?: ConflictPolicy | 'drop_source'
   fallback_move_on_tag_error?: boolean
   async?: boolean
 }
