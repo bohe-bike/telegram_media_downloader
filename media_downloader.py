@@ -676,13 +676,21 @@ async def _dispatch_web_create_task(payload: dict) -> Tuple[bool, str, dict]:
         chat_cfg.upload_telegram_chat_id = subscribed_cfg.upload_telegram_chat_id
 
     async def _run_and_notify():
-        await download_chat_task(client, chat_cfg, node)
-        if node.total_task == 0:
-            notifier.send_notification_async(
-                "频道扫描完成",
-                f"频道 {chat_id} 扫描完成，无新增可下载媒体",
-                event="download_complete",
-            )
+        try:
+            await download_chat_task(client, chat_cfg, node)
+            summary = f"频道 {chat_id} 扫描完成（起始 ID: {start_id or '最新'}，结束 ID: {end_id or '末尾'}）：新增入队 {node.total_task} 个任务"
+            logger.info(summary)
+            web_log.append_log("INFO", summary, "media_downloader:sync_channel")
+            if node.total_task == 0:
+                notifier.send_notification_async(
+                    "频道扫描完成",
+                    f"频道 {chat_id} 扫描完成，无新增可下载媒体",
+                    event="download_complete",
+                )
+        except Exception as exc:
+            err_msg = f"频道 {chat_id} 扫描失败：{exc}"
+            logger.warning(err_msg)
+            web_log.append_log("WARNING", err_msg, "media_downloader:sync_channel")
 
     app.loop.create_task(_run_and_notify())
     return (
@@ -1668,8 +1676,15 @@ async def _sync_all_subscribed_channels(
 
             for key, cfg in items:
                 if only_auto_sync_enabled and not getattr(cfg, "auto_sync", True):
+                    logger.info("Auto-sync skipped channel {}: auto_sync disabled", key)
                     continue
                 if getattr(cfg.node, "is_collecting_tasks", False):
+                    logger.info("Auto-sync skipped channel {}: already collecting tasks", key)
+                    web_log.append_log(
+                        "INFO",
+                        f"频道 {key} 正在扫描中，本次跳过",
+                        "media_downloader:sync_all_channels",
+                    )
                     continue
                 _WEB_TASK_SEQ += 1
                 node = TaskNode(
@@ -1692,6 +1707,12 @@ async def _sync_all_subscribed_channels(
             msg = f"同步 {synced_channels} 个频道完成，新增入队 {queued_total} 个任务"
             if errors:
                 msg += f"（失败 {len(errors)} 个）"
+            logger.info("Channel sync result: {}", msg)
+            web_log.append_log(
+                "WARNING" if errors else "INFO",
+                msg,
+                "media_downloader:sync_all_channels",
+            )
             _auto_sync_state.update(
                 {
                     "last_run_at": time.time(),
@@ -1743,7 +1764,12 @@ def _handle_web_sync_all_channels() -> Tuple[bool, str, dict]:
         return False, "已有频道同步任务正在运行中，请稍候", get_auto_sync_status()
 
     async def _kickoff():
-        await _sync_all_subscribed_channels(_ACTIVE_CLIENT, only_auto_sync_enabled=True)
+        try:
+            await _sync_all_subscribed_channels(_ACTIVE_CLIENT, only_auto_sync_enabled=True)
+        except Exception as exc:
+            err_msg = f"一键同步全部频道异常：{exc}"
+            logger.warning(err_msg)
+            web_log.append_log("WARNING", err_msg, "media_downloader:sync_all_channels")
 
     app.loop.call_soon_threadsafe(app.loop.create_task, _kickoff())
     return True, "已触发全部自动追更频道的增量扫描", get_auto_sync_status()

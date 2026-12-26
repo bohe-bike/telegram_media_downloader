@@ -76,16 +76,20 @@ async def get_chat_history_v2(
         )
 
         if not messages:
-            break_count = offset_id - 1
-            async for message in self.get_chat_history(chat_id):
-                if break_count:
-                    break_count -= 1
-                    continue
-                if len(messages) >= limit + 1:
-                    break
+            if reverse and offset_id > 1:
+                return
+            async for message in self.get_chat_history(
+                chat_id,
+                limit=limit,
+                offset_id=offset_id if not reverse else 0,
+            ):
                 messages.append(message)
+                if len(messages) >= limit:
+                    break
             if not messages:
                 return
+            if reverse:
+                messages.reverse()
 
         offset_id = messages[-1].id + (1 if reverse else 0)
 
