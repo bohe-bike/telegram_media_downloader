@@ -11,18 +11,22 @@ Nothing is moved until the plan is executed. Execution always keeps a backup,
 never overwrites an existing target and verifies the result before reporting
 success.
 """
+from contextlib import closing
 import fnmatch
 import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import uuid4
 
 from module import history_store, media_server, notifier
 
@@ -34,7 +38,54 @@ except Exception:  # pragma: no cover - mutagen is an optional runtime dependenc
 logger = logging.getLogger(__name__)
 
 AUDIO_EXTENSIONS = {"mp3", "m4a", "flac", "aac", "mp4a", "wav", "ogg", "opus"}
-VIDEO_EXTENSIONS = {"mp4", "mkv", "mov", "webm", "m4v"}
+VIDEO_EXTENSIONS = {
+    "mp4",
+    "mkv",
+    "avi",
+    "mov",
+    "wmv",
+    "flv",
+    "webm",
+    "m4v",
+    "ts",
+    "m2ts",
+    "mpg",
+    "mpeg",
+    "rmvb",
+    "3gp",
+}
+IMAGE_EXTENSIONS = {
+    "jpg",
+    "jpeg",
+    "png",
+    "webp",
+    "gif",
+    "bmp",
+    "avif",
+    "heic",
+    "tiff",
+}
+PEACH_VAULT_CATEGORIES = (
+    "01_可刮削影视",
+    "02_素人_社媒",
+    "03_动漫_3D",
+    "04_待整理_Inbox",
+    "99_图片_图集",
+)
+_PEACH_VAULT_CATEGORIES_SET = frozenset(PEACH_VAULT_CATEGORIES)
+PEACH_AUTO_ORGANIZE_CATEGORIES = frozenset(
+    {
+        "01_可刮削影视",
+        "02_素人_社媒",
+        "03_动漫_3D",
+        "99_图片_图集",
+    }
+)
+_PEACH_DATE_DIR_RE = re.compile(r"^\d{4}[_-]\d{2}(?:[_-]\d{2})?$")
+_PEACH_EXCLUDED_DIR_NAMES = {name.casefold() for name in PEACH_VAULT_CATEGORIES} | {
+    "peachvault",
+    "peach-tidy",
+}
 # AAC/WAV/OGG/OPUS are moved safely; easy tag writing is limited to well-tested formats.
 TAG_WRITABLE_EXTENSIONS = {"mp3", "m4a", "flac", "mp4a"}
 DEFAULT_SOURCE_MARKERS = ["TG@Jingluoasmr", "ASMR圖書館", "ASMR图书馆"]
@@ -284,7 +335,7 @@ _CAPTION_HASHTAG_RE = re.compile(r"#([^\s#\[\]【】()（）/]{2,40})")
 VALID_CONFLICT_POLICIES = {"skip", "rename", "dedupe"}
 VALID_EXEC_CONFLICT_POLICIES = {"skip", "rename", "dedupe", "drop_source"}
 VALID_VERIFY_MODES = {"sha256", "size"}
-VALID_RULE_LAYOUTS = {"by_author", "by_channel", "flat", "skip"}
+VALID_RULE_LAYOUTS = {"by_author", "by_channel", "flat", "skip", "peach_vault"}
 VALID_RULE_RESOLVERS = (
     "pattern",
     "tag",
@@ -296,6 +347,70 @@ VALID_RULE_RESOLVERS = (
 )
 MAX_CAPTION_LENGTH = 500
 MAX_STORED_META_ENTRIES = 5000
+
+
+def _as_bool_default(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"1", "true", "yes", "on"}:
+            return True
+        if low in {"0", "false", "no", "off"}:
+            return False
+        return default
+    return bool(value)
+
+
+def _sanitize_peach_source_tag(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    parts: List[str] = []
+    for chunk in re.split(r"[/\\]+", raw):
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", chunk).strip(" .")
+        if not cleaned or cleaned in {".", ".."}:
+            continue
+        cleaned = cleaned.replace("..", "_")
+        if cleaned:
+            parts.append(cleaned)
+    return "_".join(parts)
+
+
+def _is_path_within_root(path: str, root: str) -> bool:
+    if not path or not root:
+        return False
+    norm_root = os.path.normcase(os.path.realpath(root))
+    norm_path = os.path.normcase(os.path.realpath(path))
+    try:
+        return os.path.commonpath([norm_root, norm_path]) == norm_root
+    except ValueError:
+        return False
+
+
+def _is_same_or_under_keys(path: str, root_keys: set) -> bool:
+    if not path or not root_keys:
+        return False
+    norm_path = os.path.normcase(os.path.abspath(path))
+    for root_key in root_keys:
+        try:
+            if os.path.commonpath([root_key, norm_path]) == root_key:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _peach_companion_suffix(comp_name: str, orig_stem: str, fallback_suffix: str) -> str:
+    if (
+        orig_stem
+        and len(comp_name) >= len(orig_stem)
+        and comp_name[: len(orig_stem)].lower() == orig_stem.lower()
+    ):
+        return comp_name[len(orig_stem) :]
+    return fallback_suffix
 
 
 def normalize_media_rule(raw: dict) -> Optional[dict]:
@@ -356,6 +471,10 @@ def normalize_media_rule(raw: dict) -> Optional[dict]:
 
     target_root = str(raw.get("target_root") or "").strip()
     pending_dir = str(raw.get("pending_dir") or "").strip()
+    peach_source_tag = _sanitize_peach_source_tag(raw.get("peach_source_tag", ""))
+    peach_clean_names = _as_bool_default(raw.get("peach_clean_names"), True)
+    peach_include_images = _as_bool_default(raw.get("peach_include_images"), True)
+    peach_by_author = _as_bool_default(raw.get("peach_by_author"), True)
 
     return {
         "id": raw_id,
@@ -370,6 +489,10 @@ def normalize_media_rule(raw: dict) -> Optional[dict]:
         "channels": channels,
         "target_root": target_root,
         "pending_dir": pending_dir,
+        "peach_source_tag": peach_source_tag,
+        "peach_clean_names": peach_clean_names,
+        "peach_include_images": peach_include_images,
+        "peach_by_author": peach_by_author,
     }
 
 
@@ -611,23 +734,72 @@ def assign_organize_config(config: OrganizeConfig, raw: dict) -> OrganizeConfig:
     return config
 
 
-def _all_target_roots(config: OrganizeConfig) -> List[str]:
+def _profile_peach_flags(config: OrganizeConfig, profile: dict) -> Tuple[bool, bool]:
+    """Return ``(has_peach, has_non_peach_active)`` for a channel profile."""
+    a_id = str(profile.get("audio_rule") or "").strip()
+    v_id = str(profile.get("video_rule") or "").strip()
+    a_rule = _find_media_rule(config, a_id, "audio") if a_id else None
+    v_rule = _find_media_rule(config, v_id, "video") if v_id else None
+    has_peach = (
+        (a_rule is not None and a_rule.get("layout") == "peach_vault")
+        or (v_rule is not None and v_rule.get("layout") == "peach_vault")
+    )
+    if not has_peach:
+        return False, True
+    has_non_peach_active = (
+        (a_rule is not None and a_rule.get("layout") not in ("peach_vault", "skip"))
+        or (v_rule is not None and v_rule.get("layout") not in ("peach_vault", "skip"))
+    )
+    return True, has_non_peach_active
+
+
+def _peach_target_roots(config: OrganizeConfig) -> List[str]:
+    """Return unique target roots referenced by ``peach_vault`` rules or profiles."""
+    roots: List[str] = []
+    seen = set()
+
+    def _add(raw_root: str) -> None:
+        clean = str(raw_root or "").strip()
+        if not clean:
+            return
+        key = os.path.normcase(os.path.abspath(clean))
+        if key not in seen:
+            seen.add(key)
+            roots.append(clean)
+
+    for rule in config.media_rules or []:
+        if isinstance(rule, dict) and rule.get("layout") == "peach_vault":
+            _add(str(rule.get("target_root") or "").strip() or config.sync_root)
+
+    for profile in config.channel_profiles or []:
+        if not isinstance(profile, dict):
+            continue
+        has_peach, _ = _profile_peach_flags(config, profile)
+        if has_peach:
+            _add(str(profile.get("target_root") or "").strip() or config.sync_root)
+
+    return roots
+
+
+def _all_target_roots(config: OrganizeConfig, *, include_peach: bool = True) -> List[str]:
     """Return unique non-empty target root paths across global sync_root, media rules and profiles."""
     roots: List[str] = []
     seen = set()
-    candidates = (
-        [config.sync_root]
-        + [
-            str(r.get("target_root") or "").strip()
-            for r in (config.media_rules or [])
-            if isinstance(r, dict)
-        ]
-        + [
-            str(p.get("target_root") or "").strip()
-            for p in (config.channel_profiles or [])
-            if isinstance(p, dict)
-        ]
-    )
+    candidates: List[str] = [config.sync_root]
+    for r in config.media_rules or []:
+        if not isinstance(r, dict):
+            continue
+        if not include_peach and r.get("layout") == "peach_vault":
+            continue
+        candidates.append(str(r.get("target_root") or "").strip())
+    for p in config.channel_profiles or []:
+        if not isinstance(p, dict):
+            continue
+        if not include_peach:
+            has_peach, has_non_peach_active = _profile_peach_flags(config, p)
+            if has_peach and not has_non_peach_active:
+                continue
+        candidates.append(str(p.get("target_root") or "").strip())
     for candidate in candidates:
         clean = str(candidate or "").strip()
         if not clean:
@@ -679,7 +851,11 @@ def _target_root_sub_dirs(config: OrganizeConfig, target_root: str) -> List[str]
         os.path.normcase(os.path.abspath(config.sync_root)) if config.sync_root else ""
     )
 
+    saw_peach_only = False
+    saw_non_peach = False
+
     if target_key and target_key == sync_key:
+        saw_non_peach = True
         _add(config.audio_dir)
         _add(config.video_dir)
 
@@ -693,7 +869,12 @@ def _target_root_sub_dirs(config: OrganizeConfig, target_root: str) -> List[str]
             continue
         if os.path.normcase(os.path.abspath(r_root)) != target_key:
             continue
-        if rule.get("layout", "by_author") == "by_author":
+        layout = rule.get("layout", "by_author")
+        if layout == "peach_vault":
+            saw_peach_only = True
+            continue
+        saw_non_peach = True
+        if layout == "by_author":
             default_dir = config.audio_dir if rule.get("kind") == "audio" else config.video_dir
             _add(rule["sub_dir"] if rule.get("sub_dir") is not None else default_dir)
 
@@ -705,17 +886,27 @@ def _target_root_sub_dirs(config: OrganizeConfig, target_root: str) -> List[str]
             continue
         if os.path.normcase(os.path.abspath(p_root)) != target_key:
             continue
+        has_peach, _ = _profile_peach_flags(config, profile)
         for kind, rule_key, default_dir in (
             ("audio", "audio_rule", config.audio_dir),
             ("video", "video_rule", config.video_dir),
         ):
-            rule = _find_media_rule(config, profile.get(rule_key, ""), kind)
+            rule_id = str(profile.get(rule_key, "") or "").strip()
+            rule = _find_media_rule(config, rule_id, kind) if rule_id else None
+            if rule is not None and rule.get("layout") == "peach_vault":
+                saw_peach_only = True
+                continue
             if rule is None:
+                if has_peach and not rule_id:
+                    continue
+                saw_non_peach = True
                 _add(default_dir)
-            elif rule.get("layout", "by_author") == "by_author":
-                _add(rule["sub_dir"] if rule.get("sub_dir") is not None else default_dir)
+            else:
+                saw_non_peach = True
+                if rule.get("layout", "by_author") == "by_author":
+                    _add(rule["sub_dir"] if rule.get("sub_dir") is not None else default_dir)
 
-    if not sub_dirs:
+    if not sub_dirs and not (saw_peach_only and not saw_non_peach):
         _add(config.audio_dir)
         _add(config.video_dir)
     return sub_dirs
@@ -901,6 +1092,18 @@ def _effective_rule_context(
         "write_audio_tags": write_audio_tags,
         "fixed_author": fixed_author,
         "source_markers": markers,
+        "peach_source_tag": _sanitize_peach_source_tag(rule.get("peach_source_tag", ""))
+        if rule
+        else "",
+        "peach_clean_names": _as_bool_default(rule.get("peach_clean_names"), True)
+        if rule
+        else True,
+        "peach_include_images": _as_bool_default(rule.get("peach_include_images"), True)
+        if rule
+        else True,
+        "peach_by_author": _as_bool_default(rule.get("peach_by_author"), True)
+        if rule
+        else True,
     }
 
 
@@ -1065,6 +1268,11 @@ def enqueue_downloaded_file(
     if not file_path:
         return
     source = os.path.abspath(file_path)
+    if _is_image_file(source):
+        channel_folder = _channel_folder(_config, source, chat_title)
+        ctx = _effective_rule_context(_config, channel_folder, chat_title, "video")
+        if ctx["layout"] != "peach_vault" or not ctx.get("peach_include_images", True):
+            return
     meta = {
         "chat_title": chat_title or "",
         "caption": (caption or "")[:MAX_CAPTION_LENGTH],
@@ -1167,6 +1375,8 @@ def _is_excluded_author_dir(name: str, config: OrganizeConfig) -> bool:
     folded = _sc_fold(raw)
     if (
         lowered in _EXCLUDED_DIR_NAMES
+        or lowered in _PEACH_EXCLUDED_DIR_NAMES
+        or folded in _PEACH_EXCLUDED_DIR_NAMES
         or lowered in _INVALID_AUTHORS
         or lowered in _NOISE_TAGS
         or folded in _NOISE_TAGS
@@ -1291,6 +1501,10 @@ def _file_kind(path: str) -> Optional[str]:
     if extension in VIDEO_EXTENSIONS:
         return "video"
     return None
+
+
+def _is_image_file(path: str) -> bool:
+    return _file_extension(path) in IMAGE_EXTENSIONS
 
 
 def _read_audio_tags(path: str) -> Dict[str, str]:
@@ -1537,7 +1751,7 @@ def _build_author_index(
 def _known_authors(config: OrganizeConfig, entries: List[dict]) -> List[str]:
     """Collect sorted canonical author names from library dirs, rules, and plan."""
     known: Dict[str, str] = {}
-    for target_root in _all_target_roots(config):
+    for target_root in _all_target_roots(config, include_peach=False):
         for sub_dir in _target_root_sub_dirs(config, target_root):
             root = os.path.join(target_root, sub_dir) if sub_dir else target_root
             if not os.path.isdir(root):
@@ -2649,10 +2863,507 @@ def _build_entry(
     return entry
 
 
+def _peach_relative_parent(
+    config: OrganizeConfig, path: str, channel_folder: str
+) -> Tuple[str, ...]:
+    """Return directory segments between a file's channel folder and its parent directory."""
+    parent = os.path.abspath(os.path.dirname(path))
+    base_candidates: List[str] = []
+    if config.download_root:
+        base_candidates.append(os.path.abspath(config.download_root))
+    for extra in config.extra_scan_dirs or []:
+        if extra:
+            base_candidates.append(os.path.abspath(extra))
+
+    for base in base_candidates:
+        try:
+            rel = os.path.relpath(parent, base)
+        except ValueError:
+            continue
+        if rel == "." or rel.startswith(".."):
+            continue
+        parts = [p for p in rel.split(os.sep) if p and p != "."]
+        if not parts:
+            continue
+        if channel_folder and parts[0] == channel_folder:
+            return tuple(parts[1:])
+        if os.path.basename(base) == channel_folder:
+            return tuple(parts)
+        return tuple(parts[1:]) if len(parts) > 1 else ()
+    return ()
+
+
+def _build_peach_extra_hint(source: str, meta: dict) -> str:
+    """Combine Telegram caption and MeTube .info.json metadata as low-priority hints."""
+    parts: List[str] = []
+    caption = str(meta.get("caption") or "").strip()
+    if caption:
+        parts.append(caption)
+    info = _read_sidecar_info_json(source)
+    if info:
+        for key in ("title", "channel", "uploader", "description"):
+            val = info.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+    return "\n".join(parts)
+
+
+_X_FILENAME_AUTHOR_RE = re.compile(
+    r"^\d{8}_([A-Za-z0-9_]{1,30})_.*_\d{15,25}_\d+\.[A-Za-z0-9]{1,8}$"
+)
+
+
+def _snapshot_file_stat(path: str) -> Optional[Dict[str, Any]]:
+    """Capture immutable file identity at plan time for pre-move verification."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return {
+        "dev": str(st.st_dev),
+        "ino": str(st.st_ino),
+        "size": int(st.st_size),
+        "mtime_ns": int(st.st_mtime_ns),
+    }
+
+
+def _verify_file_stat(
+    path: str, expected: Optional[Dict[str, Any]]
+) -> Tuple[bool, str]:
+    """Verify source file still matches the planned identity and timestamp."""
+    if not expected:
+        return True, ""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError as exc:
+        return False, f"无法读取源文件状态: {exc}"
+    if (
+        str(st.st_dev) != str(expected.get("dev", st.st_dev))
+        or str(st.st_ino) != str(expected.get("ino", st.st_ino))
+        or int(st.st_size) != int(expected.get("size", st.st_size))
+        or int(st.st_mtime_ns) != int(expected.get("mtime_ns", st.st_mtime_ns))
+    ):
+        return False, "预览后源文件已被替换或修改，请重新生成计划"
+    return True, ""
+
+
+def _resolve_peach_source_name(
+    source: str,
+    meta: dict,
+    channel_folder: str,
+    peach_source_tag: str,
+    peach_by_author: bool,
+) -> str:
+    """Resolve the archive subdirectory name; prefers X @author when applicable."""
+    if not peach_by_author:
+        return ""
+    is_x_source = (
+        peach_source_tag.lower() == "x"
+        or channel_folder.lower() == "x-likes"
+    )
+    if is_x_source:
+        chat_title = str(meta.get("chat_title") or "").strip()
+        if chat_title.startswith("@") and len(chat_title) > 1:
+            handle = chat_title[1:].strip()
+            if handle and _sanitize_peach_source_tag(handle):
+                return f"@{_sanitize_peach_source_tag(handle)}"
+        try:
+            from module import x_likes
+
+            record = x_likes.lookup_tweet_for_path(source)
+            author = str((record or {}).get("author") or "").strip().lstrip("@")
+            if author and _sanitize_peach_source_tag(author):
+                return f"@{_sanitize_peach_source_tag(author)}"
+        except Exception:
+            pass
+        match = _X_FILENAME_AUTHOR_RE.match(os.path.basename(source))
+        if match:
+            handle = _sanitize_peach_source_tag(match.group(1))
+            if handle:
+                return f"@{handle}"
+    return channel_folder or peach_source_tag or "未分类"
+
+
+def _finalize_peach_entry_target(
+    config: OrganizeConfig, entry: dict, base_reason: str
+) -> None:
+    """Update conflict/duplicate/action/reason/id fields for a ``peach_vault`` entry.
+
+    PeachVault ALWAYS performs full SHA-256 verification and never honors
+    ``config.remote_mount_mode`` size-only shortcuts.
+    """
+    target = entry.get("target", "")
+    effective_root = entry.get("target_root") or config.sync_root
+    entry["tag_changes"] = {}
+    if not target:
+        entry["conflict"] = False
+        entry["duplicate"] = False
+        entry["action"] = "skip"
+        entry["reason"] = base_reason or "未配置目标目录"
+        entry["id"] = _entry_id(entry["source"], "")
+        return
+    if effective_root and not _is_path_within_root(target, effective_root):
+        entry["target"] = ""
+        entry["conflict"] = False
+        entry["duplicate"] = False
+        entry["action"] = "skip"
+        entry["reason"] = "目标路径超出 PeachVault 根目录，已拦截"
+        entry["id"] = _entry_id(entry["source"], "")
+        return
+    already_in_place = _same_file(entry["source"], target)
+    entry["conflict"] = os.path.exists(target) and not already_in_place
+    entry["duplicate"] = False
+    if already_in_place:
+        entry["action"] = "skip"
+        entry["reason"] = f"{base_reason}；文件已在目标位置" if base_reason else "文件已在目标位置"
+    elif entry["conflict"]:
+        is_dup, _ = _compare_media_content(
+            entry["source"], target, size_only=False
+        )
+        entry["duplicate"] = is_dup
+        entry["action"] = "skip"
+        if is_dup:
+            entry["reason"] = (
+                f"{base_reason}；与库内文件完全重复" if base_reason else "与库内文件完全重复"
+            )
+        else:
+            entry["reason"] = (
+                f"{base_reason}；目标文件已存在，默认不覆盖"
+                if base_reason
+                else "目标文件已存在，默认不覆盖"
+            )
+    else:
+        entry["action"] = "move"
+        entry["reason"] = base_reason
+    entry["id"] = _entry_id(entry["source"], target)
+
+
+def _reserve_peach_target(source: str, raw_dst: Path, targets: Any) -> Path:
+    """Reserve a destination path while preserving on-disk conflict detection."""
+    if raw_dst not in targets.reserved and raw_dst.exists() and not _same_file(source, str(raw_dst)):
+        targets.reserved.add(raw_dst)
+        return raw_dst
+    return targets.reserve(raw_dst)
+
+
+def _build_peach_entries(
+    config: OrganizeConfig,
+    peach_items: List[Tuple[str, dict, dict]],
+    *,
+    targets: Optional[Any] = None,
+) -> List[dict]:
+    """Plan ``peach_vault`` video, companion, and standalone image entries grouped by parent dir."""
+    if not peach_items:
+        return []
+    from module.peach.classifier import (
+        COMPANION_EXTS,
+        IMAGE_EXTS,
+        IMAGE_LIBRARY,
+        IMAGE_SET_THRESHOLD,
+        clean_filename_stem,
+        index_companions,
+        video_folder,
+        video_type,
+    )
+    from module.peach.transfer import TargetNames
+
+    if targets is None:
+        targets = TargetNames()
+
+    by_parent: Dict[str, Tuple[str, List[Tuple[str, dict, dict]]]] = {}
+    for source, meta, ctx in peach_items:
+        parent_str = os.path.dirname(source)
+        parent_key = os.path.normcase(os.path.abspath(parent_str))
+        if parent_key not in by_parent:
+            by_parent[parent_key] = (parent_str, [])
+        by_parent[parent_key][1].append((source, meta, ctx))
+
+    entries: List[dict] = []
+    for parent_key in sorted(by_parent):
+        parent_str, group = by_parent[parent_key]
+        video_items = sorted(
+            [item for item in group if _file_kind(item[0]) == "video"],
+            key=lambda item: os.path.basename(item[0]).casefold(),
+        )
+        image_items = sorted(
+            [item for item in group if _is_image_file(item[0])],
+            key=lambda item: os.path.basename(item[0]).casefold(),
+        )
+
+        # Collect all candidate sidecars (subtitles, nfo, covers, images) in this parent dir.
+        sidecar_files: List[Path] = []
+        seen_sidecars = set()
+        if os.path.isdir(parent_str):
+            try:
+                dir_names = sorted(os.listdir(parent_str))
+            except OSError:
+                dir_names = []
+            for name in dir_names:
+                if name.startswith("."):
+                    continue
+                full = os.path.join(parent_str, name)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    continue
+                low_name = name.lower()
+                ext = os.path.splitext(low_name)[1]
+                if ext in COMPANION_EXTS or ext in IMAGE_EXTS or low_name.endswith(".nfo.bak"):
+                    key = os.path.normcase(os.path.abspath(full))
+                    if key not in seen_sidecars:
+                        seen_sidecars.add(key)
+                        sidecar_files.append(Path(full))
+        for img_src, _, _ in image_items:
+            key = os.path.normcase(os.path.abspath(img_src))
+            if key not in seen_sidecars and os.path.isfile(img_src):
+                seen_sidecars.add(key)
+                sidecar_files.append(Path(img_src))
+
+        video_paths = [Path(src) for src, _, _ in video_items]
+        companions_map = index_companions(video_paths, sidecar_files) if video_paths else {}
+        claimed_keys = set()
+
+        for source, meta, ctx in video_items:
+            vid_path = Path(source)
+            filename = os.path.basename(source)
+            channel_folder = _channel_folder(config, source, meta.get("chat_title", ""))
+            effective_root = ctx["target_root"] or config.sync_root
+            peach_source_tag = _sanitize_peach_source_tag(ctx.get("peach_source_tag", ""))
+            peach_clean_names = _as_bool_default(ctx.get("peach_clean_names"), True)
+            peach_include_images = _as_bool_default(ctx.get("peach_include_images"), True)
+            peach_by_author = _as_bool_default(ctx.get("peach_by_author"), True)
+
+            raw_rel_parts = _peach_relative_parent(config, source, channel_folder)
+            rel_parts = tuple(p for p in raw_rel_parts if not _PEACH_DATE_DIR_RE.match(p))
+            rel_parent = Path(*rel_parts) if rel_parts else Path(".")
+
+            raw_sidecars = companions_map.pop(vid_path.stem.lower(), [])
+            sidecars: List[Path] = []
+            seen_comp = set()
+            for comp in sorted(raw_sidecars, key=lambda p: p.name.lower()):
+                ckey = os.path.normcase(os.path.abspath(str(comp)))
+                if ckey not in seen_comp:
+                    seen_comp.add(ckey)
+                    claimed_keys.add(ckey)
+                    sidecars.append(comp)
+
+            extra_hint = _build_peach_extra_hint(source, meta)
+            new_stem = clean_filename_stem(vid_path.stem) if peach_clean_names else vid_path.stem
+            directories = tuple(d for d in (channel_folder, *rel_parts) if d)
+            vt = video_type(new_stem, directories, extra_hint=extra_hint)
+            if vt.category == "04_待整理_Inbox" and peach_source_tag:
+                vt = video_type(
+                    new_stem,
+                    (peach_source_tag, *directories),
+                    extra_hint=extra_hint,
+                )
+            source_name = _resolve_peach_source_name(
+                source, meta, channel_folder, peach_source_tag, peach_by_author
+            )
+            planned_src_stat = _snapshot_file_stat(source)
+            planned_comp_stats: Dict[str, Dict[str, Any]] = {}
+
+            dst_vid_str = ""
+            companion_targets: Dict[str, str] = {}
+            reason = vt.reason
+            if effective_root:
+                try:
+                    dst_dir = video_folder(
+                        Path(effective_root),
+                        vt.category,
+                        source_name=source_name,
+                        relative=rel_parent,
+                        source_tag=peach_source_tag,
+                        by_author=peach_by_author,
+                    )
+                    if not _is_path_within_root(str(dst_dir), effective_root):
+                        reason = "目标路径超出 PeachVault 根目录，已拦截"
+                    else:
+                        raw_dst = dst_dir / f"{new_stem}{vid_path.suffix.lower()}"
+                        dst_vid = _reserve_peach_target(source, raw_dst, targets)
+                        if _is_path_within_root(str(dst_vid), effective_root):
+                            dst_vid_str = str(dst_vid)
+                            for comp in sidecars:
+                                suffix_part = _peach_companion_suffix(
+                                    comp.name, vid_path.stem, comp.suffix
+                                )
+                                comp_dst = targets.reserve(
+                                    dst_vid.parent / f"{dst_vid.stem}{suffix_part}"
+                                )
+                                if _is_path_within_root(str(comp_dst), effective_root):
+                                    companion_targets[str(comp)] = str(comp_dst)
+                                    comp_stat = _snapshot_file_stat(str(comp))
+                                    if comp_stat is not None:
+                                        planned_comp_stats[str(comp)] = comp_stat
+                        else:
+                            reason = "目标路径超出 PeachVault 根目录，已拦截"
+                except ValueError as exc:
+                    reason = f"目标路径非法：{exc}"
+
+            entry = {
+                "id": "",
+                "source": source,
+                "filename": filename,
+                "kind": "video",
+                "author": "",
+                "confidence": 0.5 if vt.review else 0.98,
+                "target": dst_vid_str,
+                "action": "move",
+                "status": "planned",
+                "reason": reason,
+                "conflict": False,
+                "duplicate": False,
+                "tag_changes": {},
+                "chat_title": meta.get("chat_title", ""),
+                "channel_folder": channel_folder,
+                "style_group": "",
+                "suggested_pattern": "",
+                "profile_id": ctx["profile_id"],
+                "profile_name": ctx["profile_name"],
+                "rule_id": ctx["rule_id"],
+                "rule_name": ctx["rule_name"],
+                "rule_layout": "peach_vault",
+                "rule_sub_dir": ctx["sub_dir"],
+                "rule_pending_dir": ctx["pending_dir"],
+                "target_root": effective_root,
+                "write_audio_tags": False,
+                "backup": "",
+                "message": "",
+                "peach_category": vt.category,
+                "peach_code": vt.code,
+                "peach_review": bool(vt.review),
+                "peach_source_tag": peach_source_tag,
+                "peach_companions": [
+                    str(comp) for comp in sidecars if str(comp) in companion_targets
+                ],
+                "peach_companion_targets": companion_targets,
+                "peach_companion_stats": planned_comp_stats,
+                "peach_src_stat": planned_src_stat,
+                "peach_source_name": source_name,
+                "peach_by_author": peach_by_author,
+                "peach_clean_names": peach_clean_names,
+                "peach_include_images": peach_include_images,
+                "peach_rel_parent": "" if rel_parent == Path(".") else str(rel_parent),
+            }
+            _finalize_peach_entry_target(config, entry, reason)
+            entries.append(entry)
+
+        remaining_images = [
+            item
+            for item in image_items
+            if _as_bool_default(item[2].get("peach_include_images"), True)
+            and os.path.normcase(os.path.abspath(item[0])) not in claimed_keys
+        ]
+        if remaining_images:
+            first_src, first_meta, first_ctx = remaining_images[0]
+            channel_folder = _channel_folder(
+                config, first_src, first_meta.get("chat_title", "")
+            )
+            raw_rel_parts = _peach_relative_parent(config, first_src, channel_folder)
+            is_image_set = len(remaining_images) >= IMAGE_SET_THRESHOLD and bool(
+                raw_rel_parts
+            )
+            source_name = (
+                channel_folder
+                or _sanitize_peach_source_tag(first_ctx.get("peach_source_tag", ""))
+                or "未分类"
+            )
+            safe_source_name = _sanitize_peach_source_tag(source_name) or "未分类"
+            img_reason = (
+                f"套图 ({len(remaining_images)}张)" if is_image_set else "散图剥离出 Peach"
+            )
+
+            for source, meta, ctx in remaining_images:
+                filename = os.path.basename(source)
+                effective_root = ctx["target_root"] or config.sync_root
+                peach_source_tag = _sanitize_peach_source_tag(
+                    ctx.get("peach_source_tag", "")
+                )
+                peach_clean_names = _as_bool_default(ctx.get("peach_clean_names"), True)
+                peach_by_author = _as_bool_default(ctx.get("peach_by_author"), True)
+                dst_img_str = ""
+                reason = img_reason
+                if effective_root:
+                    if is_image_set:
+                        dst_dir = (
+                            Path(effective_root)
+                            / IMAGE_LIBRARY
+                            / "套图"
+                            / safe_source_name
+                            / Path(*raw_rel_parts)
+                        )
+                    else:
+                        dst_dir = (
+                            Path(effective_root)
+                            / IMAGE_LIBRARY
+                            / "散图"
+                            / safe_source_name
+                        )
+                    if not _is_path_within_root(str(dst_dir), effective_root):
+                        reason = "目标路径超出 PeachVault 根目录，已拦截"
+                    else:
+                        dst_img = _reserve_peach_target(source, dst_dir / filename, targets)
+                        if _is_path_within_root(str(dst_img), effective_root):
+                            dst_img_str = str(dst_img)
+                        else:
+                            reason = "目标路径超出 PeachVault 根目录，已拦截"
+
+                entry = {
+                    "id": "",
+                    "source": source,
+                    "filename": filename,
+                    "kind": "image",
+                    "author": "",
+                    "confidence": 0.98,
+                    "target": dst_img_str,
+                    "action": "move",
+                    "status": "planned",
+                    "reason": reason,
+                    "conflict": False,
+                    "duplicate": False,
+                    "tag_changes": {},
+                    "chat_title": meta.get("chat_title", ""),
+                    "channel_folder": channel_folder,
+                    "style_group": "",
+                    "suggested_pattern": "",
+                    "profile_id": ctx["profile_id"],
+                    "profile_name": ctx["profile_name"],
+                    "rule_id": ctx["rule_id"],
+                    "rule_name": ctx["rule_name"],
+                    "rule_layout": "peach_vault",
+                    "rule_sub_dir": ctx["sub_dir"],
+                    "rule_pending_dir": ctx["pending_dir"],
+                    "target_root": effective_root,
+                    "write_audio_tags": False,
+                    "backup": "",
+                    "message": "",
+                    "peach_category": IMAGE_LIBRARY,
+                    "peach_code": "",
+                    "peach_review": False,
+                    "peach_source_tag": peach_source_tag,
+                    "peach_companions": [],
+                    "peach_companion_targets": {},
+                    "peach_companion_stats": {},
+                    "peach_src_stat": _snapshot_file_stat(source),
+                    "peach_source_name": safe_source_name,
+                    "peach_by_author": peach_by_author,
+                    "peach_clean_names": peach_clean_names,
+                    "peach_include_images": True,
+                    "peach_rel_parent": os.path.join(*raw_rel_parts)
+                    if is_image_set
+                    else "",
+                    "peach_image_set": is_image_set,
+                }
+                _finalize_peach_entry_target(config, entry, reason)
+                entries.append(entry)
+
+    return entries
+
+
 def _build_group_entries(
     config: OrganizeConfig,
     index: Any,
     items: List[Tuple[str, dict]],
+    *,
+    peach_targets: Optional[Any] = None,
 ) -> List[dict]:
     """Apply organizing rules inside a single channel folder."""
 
@@ -2663,7 +3374,16 @@ def _build_group_entries(
 
     entries: List[dict] = []
     entry_ctxs: Dict[int, dict] = {}
+    peach_items: List[Tuple[str, dict, dict]] = []
     for source, meta in items:
+        if _is_image_file(source):
+            channel_folder = _channel_folder(config, source, meta.get("chat_title", ""))
+            ctx = _effective_rule_context(
+                config, channel_folder, meta.get("chat_title", ""), "video"
+            )
+            if ctx["layout"] == "peach_vault" and ctx.get("peach_include_images", True):
+                peach_items.append((source, meta, ctx))
+            continue
         kind = _file_kind(source)
         if kind is None:
             continue
@@ -2671,12 +3391,20 @@ def _build_group_entries(
         ctx = _effective_rule_context(
             config, channel_folder, meta.get("chat_title", ""), kind
         )
+        if kind == "video" and ctx["layout"] == "peach_vault":
+            peach_items.append((source, meta, ctx))
+            continue
         entry = _build_entry(
             config, _get_index(ctx["target_root"]), source, meta, ctx=ctx
         )
         if entry is not None:
             entry_ctxs[id(entry)] = ctx
             entries.append(entry)
+
+    if peach_items:
+        entries.extend(
+            _build_peach_entries(config, peach_items, targets=peach_targets)
+        )
 
     for kind in ("video", "audio"):
         # Group cluster-eligible by_author entries by target_root so each root
@@ -2746,10 +3474,28 @@ def _build_group_entries(
 def _iter_plan_sources(config: OrganizeConfig) -> List[Tuple[str, dict]]:
     sources: Dict[str, dict] = {}
     stored_meta = _load_source_meta(config)
+    peach_root_keys = {
+        os.path.normcase(os.path.abspath(root)) for root in _peach_target_roots(config)
+    }
+
+    def _is_allowed_peach_image(path: str, meta: dict) -> bool:
+        channel_folder = _channel_folder(config, path, meta.get("chat_title", ""))
+        ctx = _effective_rule_context(
+            config, channel_folder, meta.get("chat_title", ""), "video"
+        )
+        return ctx["layout"] == "peach_vault" and bool(
+            ctx.get("peach_include_images", True)
+        )
+
     with _plan_lock:
         for path, meta in _pending_sources.items():
-            if os.path.isfile(path):
-                sources[path] = dict(meta)
+            if not os.path.isfile(path):
+                continue
+            if _is_same_or_under_keys(path, peach_root_keys):
+                continue
+            if _is_image_file(path) and not _is_allowed_peach_image(path, meta):
+                continue
+            sources[path] = dict(meta)
 
     if config.scan_library_roots:
         roots: List[str] = []
@@ -2759,12 +3505,14 @@ def _iter_plan_sources(config: OrganizeConfig) -> List[Tuple[str, dict]]:
             if not base:
                 return
             candidate = os.path.join(base, sub) if sub else base
+            if _is_same_or_under_keys(candidate, peach_root_keys):
+                return
             key = os.path.normcase(os.path.abspath(candidate))
             if key not in seen_roots:
                 seen_roots.add(key)
                 roots.append(candidate)
 
-        for target_root in _all_target_roots(config):
+        for target_root in _all_target_roots(config, include_peach=False):
             for sub in _target_root_sub_dirs(config, target_root):
                 if sub:
                     _add_lib_root(target_root, sub)
@@ -2774,6 +3522,8 @@ def _iter_plan_sources(config: OrganizeConfig) -> List[Tuple[str, dict]]:
         for rule in config.media_rules or []:
             if not isinstance(rule, dict):
                 continue
+            if rule.get("layout") == "peach_vault":
+                continue
             r_root = str(rule.get("target_root") or "").strip() or config.sync_root
             r_pending = str(rule.get("pending_dir") or "").strip()
             if r_root and r_pending:
@@ -2781,6 +3531,9 @@ def _iter_plan_sources(config: OrganizeConfig) -> List[Tuple[str, dict]]:
 
         for profile in config.channel_profiles or []:
             if not isinstance(profile, dict):
+                continue
+            has_peach, has_non_peach_active = _profile_peach_flags(config, profile)
+            if has_peach and not has_non_peach_active:
                 continue
             p_root = str(profile.get("target_root") or "").strip() or config.sync_root
             p_pending = str(profile.get("pending_dir") or "").strip()
@@ -2812,18 +3565,38 @@ def _iter_plan_sources(config: OrganizeConfig) -> List[Tuple[str, dict]]:
         abs_scan = os.path.abspath(scan_dir)
         if not os.path.isdir(abs_scan):
             continue
+        if (
+            _is_same_or_under_keys(abs_scan, peach_root_keys)
+            or os.path.basename(abs_scan).lower() in {"peachvault", "peach-tidy"}
+        ):
+            continue
         for current, dirs, files in os.walk(abs_scan):
-            dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+            if _is_same_or_under_keys(current, peach_root_keys):
+                dirs[:] = []
+                continue
+            dirs[:] = sorted(
+                name
+                for name in dirs
+                if not name.startswith(".")
+                and name.lower() not in {"peachvault", "peach-tidy"}
+                and not _is_same_or_under_keys(
+                    os.path.join(current, name), peach_root_keys
+                )
+            )
             for name in sorted(files):
                 if found >= MAX_SCAN_FILES:
                     break
                 path = os.path.join(current, name)
-                if not _file_kind(path):
-                    continue
-                found += 1
                 default_meta = stored_meta.get(
                     os.path.abspath(path), {"chat_title": "", "caption": "", "added_at": 0}
                 )
+                if _file_kind(path):
+                    pass
+                elif _is_image_file(path) and _is_allowed_peach_image(path, default_meta):
+                    pass
+                else:
+                    continue
+                found += 1
                 sources.setdefault(path, dict(default_meta))
             if found >= MAX_SCAN_FILES:
                 break
@@ -2858,10 +3631,22 @@ def build_plan(config: Optional[OrganizeConfig] = None) -> dict:
         folder = _channel_folder(config, source, meta.get("chat_title", ""))
         groups.setdefault(folder, []).append((source, meta))
 
+    has_peach_rule = any(
+        isinstance(r, dict) and r.get("layout") == "peach_vault"
+        for r in (config.media_rules or [])
+    )
+    peach_targets = None
+    if has_peach_rule:
+        from module.peach.transfer import TargetNames
+
+        peach_targets = TargetNames()
+
     entries: List[dict] = []
     seen = set()
     for folder in sorted(groups):
-        for entry in _build_group_entries(config, _index_for_root, groups[folder]):
+        for entry in _build_group_entries(
+            config, _index_for_root, groups[folder], peach_targets=peach_targets
+        ):
             if entry["source"] in seen:
                 continue
             seen.add(entry["source"])
@@ -2911,6 +3696,17 @@ def get_plan(config: Optional[OrganizeConfig] = None, rebuild: bool = True) -> d
         ),
         "done": sum(1 for entry in entries if entry["status"] == "done"),
         "failed": sum(1 for entry in entries if entry["status"] == "failed"),
+        "peach": sum(
+            1
+            for entry in entries
+            if entry.get("rule_layout") == "peach_vault"
+            and entry["status"] == "planned"
+        ),
+        "review": sum(
+            1
+            for entry in entries
+            if entry.get("peach_review") and entry["status"] == "planned"
+        ),
     }
     warning_parts: List[str] = []
     any_tag_write = config.write_audio_tags or any(
@@ -2988,20 +3784,46 @@ def _backup_base_dir(config: OrganizeConfig) -> str:
 
 def _backup_root(config: OrganizeConfig) -> str:
     base = _backup_base_dir(config)
-    batch_id = time.strftime("%Y%m%d-%H%M%S")
-    candidate = os.path.join(base, batch_id)
-    counter = 1
-    while os.path.exists(candidate):
-        candidate = os.path.join(base, f"{batch_id}-{counter}")
-        counter += 1
-    return candidate
+    peach_data_dir = ""
+    try:
+        from module.peach.service import get_service
+
+        peach_data_dir = str(
+            getattr(getattr(get_service(), "config", None), "data_dir", "") or ""
+        )
+    except Exception:
+        peach_data_dir = ""
+
+    while True:
+        batch_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:8]}"
+        candidate = os.path.join(base, batch_id)
+        if os.path.exists(candidate):
+            continue
+        if peach_data_dir and os.path.exists(
+            os.path.join(peach_data_dir, f"undo_log_{batch_id}.csv")
+        ):
+            continue
+        return candidate
 
 
 def _write_backup_manifest(backup_root: str, results: List[dict]) -> None:
     items = []
+    abs_backup_root = os.path.abspath(backup_root)
     for entry in results:
-        if entry.get("status") != "done" or not entry.get("backup"):
+        backup_path = entry.get("backup", "")
+        if entry.get("status") != "done" or not backup_path:
             continue
+        if entry.get("rule_layout") == "peach_vault":
+            try:
+                if (
+                    os.path.commonpath(
+                        [abs_backup_root, os.path.abspath(backup_path)]
+                    )
+                    != abs_backup_root
+                ):
+                    continue
+            except ValueError:
+                continue
         mode = "dedupe" if "清理重复源文件" in (entry.get("message") or "") else "move"
         items.append(
             {
@@ -3081,6 +3903,366 @@ def _restore_backup(backup: str, source: str) -> None:
         logger.exception("Could not restore %s from %s", source, backup)
 
 
+def _execute_peach_entry(
+    config: OrganizeConfig,
+    entry: dict,
+    backup_root: str,
+    *,
+    policy: str,
+) -> dict:
+    """Execute a ``peach_vault`` entry using same-volume hardlink instant move with journal safety."""
+    from module.peach.cleanup import Candidate, signature as peach_signature
+    from module.peach.service import get_service
+    from module.peach.transfer import MovePlan, append_undo_row_dedup, move_exclusive
+
+    source = entry["source"]
+    planned_target = entry["target"]
+    target = planned_target
+    effective_root = entry.get("target_root") or config.sync_root
+    batch_id = os.path.basename(backup_root)
+
+    if effective_root and not _is_path_within_root(target, effective_root):
+        entry["status"] = "failed"
+        entry["message"] = "目标路径超出 PeachVault 根目录，已拦截"
+        return entry
+
+    svc = get_service()
+    raw_data_dir = getattr(getattr(svc, "config", None), "data_dir", "") or os.path.join(
+        "log", "peach"
+    )
+    undo_log_path = Path(raw_data_dir) / f"undo_log_{batch_id}.csv"
+    journal_task_id = f"direct-{batch_id}"
+
+    with svc.task_lock:
+        if not os.path.isfile(source):
+            entry["status"] = "failed"
+            entry["message"] = "源文件不存在"
+            return entry
+
+        stat_ok, stat_err = _verify_file_stat(source, entry.get("peach_src_stat"))
+        if not stat_ok:
+            entry["status"] = "failed"
+            entry["message"] = stat_err
+            return entry
+
+        if os.path.exists(target):
+            if _same_file(source, target):
+                entry["status"] = "skipped"
+                entry["message"] = "文件已在目标位置"
+                return entry
+
+            # PeachVault 严禁受 ASMR 远程挂载 size_only 影响，必须完整校验内容哈希
+            is_identical, match_mode = _compare_media_content(
+                source, target, size_only=False
+            )
+            entry["duplicate"] = is_identical
+            if policy == "drop_source" or (
+                is_identical and policy in ("dedupe", "rename")
+            ):
+                try:
+                    src_size = os.path.getsize(source)
+                except OSError:
+                    src_size = 0
+                src_path = Path(source)
+                archived_to_trash = False
+                backup_ref = ""
+                try:
+                    src_resolved = src_path.resolve()
+                    trash_root = svc.cleanup.root(src_resolved)
+                    attrs = src_resolved.stat(follow_symlinks=False)
+                    cand = Candidate(
+                        path=src_resolved,
+                        fingerprint=peach_signature(attrs),
+                        size=attrs.st_size,
+                    )
+                    with closing(svc.cleanup.connect()) as db:
+                        svc.cleanup.archive(db, cand)
+                    archived_to_trash = True
+                    backup_ref = str(trash_root / ".peach-tidy-trash")
+                except (OSError, ValueError, sqlite3.Error):
+                    archived_to_trash = False
+
+                if not archived_to_trash:
+                    try:
+                        backup_ref = _backup_file(source, backup_root)
+                        os.remove(source)
+                    except Exception as exc:
+                        entry["status"] = "failed"
+                        entry["message"] = f"清理重复源文件失败: {exc}"
+                        return entry
+
+                try:
+                    svc.task_store.mark_stale(
+                        ["cleanup:duplicate", "clean-tags", "maintenance"]
+                    )
+                except Exception:
+                    pass
+                entry["backup"] = backup_ref
+                entry["status"] = "done"
+                if archived_to_trash:
+                    if policy == "drop_source" and not is_identical:
+                        entry["message"] = "已保留库内文件并将源文件移入 Peach 回收站（7 天内可恢复）"
+                    elif match_mode == "mp3_audio":
+                        entry["message"] = "与目标文件音频内容一致，已将重复源文件移入 Peach 回收站（7 天内可恢复）"
+                    else:
+                        entry["message"] = "与目标文件内容一致，已将重复源文件移入 Peach 回收站（7 天内可恢复）"
+                else:
+                    if policy == "drop_source" and not is_identical:
+                        entry["message"] = f"已保留库内文件并移除待整理源文件（备份至 {backup_ref}）"
+                    else:
+                        entry["message"] = f"与目标文件内容一致，已清理重复源文件（备份至 {backup_ref}）"
+                with _plan_lock:
+                    _pending_sources.pop(source, None)
+                history_store.record_organize(
+                    batch_id=batch_id,
+                    filename=entry.get("filename", ""),
+                    kind=entry.get("kind", "video"),
+                    author=entry.get("peach_category", ""),
+                    channel_folder=entry.get("channel_folder", ""),
+                    source=source,
+                    target=target,
+                    status="done",
+                    message=entry["message"],
+                    file_size=src_size,
+                )
+                return entry
+
+            if not is_identical and policy == "rename":
+                target = _unique_target_path(target)
+                entry["target"] = target
+                entry["conflict"] = False
+            else:
+                entry["status"] = "skipped"
+                entry["message"] = (
+                    "目标文件已存在且内容一致（可切换去重策略清理）"
+                    if is_identical
+                    else "目标文件已存在，未覆盖"
+                )
+                return entry
+
+        if effective_root and not _is_path_within_root(target, effective_root):
+            entry["status"] = "failed"
+            entry["message"] = "目标路径超出 PeachVault 根目录，已拦截"
+            return entry
+
+        src_path = Path(source)
+        dst_path = Path(target)
+        try:
+            before_st = src_path.stat(follow_symlinks=False)
+        except OSError as exc:
+            entry["status"] = "failed"
+            entry["message"] = f"无法读取源文件属性: {exc}"
+            return entry
+
+        planned_stat = entry.get("peach_src_stat") or {}
+        expected_plan = MovePlan(
+            src=src_path,
+            dst=dst_path,
+            category=str(entry.get("peach_category") or ""),
+            reason=str(entry.get("reason") or ""),
+            size=int(planned_stat.get("size", before_st.st_size)),
+            mtime_ns=int(planned_stat.get("mtime_ns", before_st.st_mtime_ns)),
+        )
+
+        # 先持久化移动意图日志，再执行移动；写回滚 CSV 失败时保留 published 状态待恢复
+        seq = svc.task_store.next_journal_seq(journal_task_id)
+        try:
+            svc.task_store.journal_intent(
+                journal_task_id,
+                seq,
+                src=str(src_path),
+                dst=str(dst_path),
+                src_dev=str(before_st.st_dev),
+                src_ino=str(before_st.st_ino),
+                src_size=int(before_st.st_size),
+                src_mtime_ns=int(before_st.st_mtime_ns),
+                undo_log=str(undo_log_path),
+            )
+        except Exception as exc:
+            entry["status"] = "failed"
+            entry["message"] = f"写入移动日志失败，已中止移动以保护源文件: {exc}"
+            return entry
+
+        def _make_journal_hook(row_seq: int):
+            def _hook(**kw: Any) -> None:
+                svc.task_store.journal_update(journal_task_id, row_seq, **kw)
+            return _hook
+
+        try:
+            move_mode = move_exclusive(
+                src_path,
+                dst_path,
+                expected=expected_plan,
+                journal_hook=_make_journal_hook(seq),
+            )
+        except (OSError, ValueError) as exc:
+            try:
+                svc.task_store.journal_update(
+                    journal_task_id, seq, stage="failed", error=str(exc)
+                )
+            except Exception:
+                pass
+            entry["status"] = "failed"
+            entry["message"] = f"移动失败: {exc}"
+            return entry
+
+        undo_error = ""
+        try:
+            append_undo_row_dedup(undo_log_path, str(dst_path), str(src_path))
+        except Exception as exc:
+            # 保留 move_journal 的 published 记录，供下次启动或人工核对自动补齐回滚 CSV
+            undo_error = str(exc)
+        else:
+            try:
+                svc.task_store.journal_update(
+                    journal_task_id, seq, stage="committed", error=""
+                )
+            except Exception:
+                pass
+            try:
+                svc.file_index.record_move(src_path, dst_path)
+            except Exception:
+                pass
+
+        if undo_error:
+            entry["backup"] = str(undo_log_path)
+            entry["status"] = "failed"
+            entry["message"] = (
+                f"文件已移动至 {target}，但写入回滚日志失败（已保留移动事务记录待恢复）：{undo_error}"
+            )
+            return entry
+
+        orig_stem = src_path.stem
+        dst_stem = dst_path.stem
+        dst_parent = dst_path.parent
+        target_changed = os.path.abspath(target) != os.path.abspath(planned_target)
+        planned_comp_map = entry.get("peach_companion_targets") or {}
+        planned_comp_stats = entry.get("peach_companion_stats") or {}
+        moved_companions = 0
+        companion_errors: List[str] = []
+        for comp_str in entry.get("peach_companions") or []:
+            comp_src = Path(comp_str)
+            if not comp_src.is_file():
+                companion_errors.append(f"{comp_src.name}: 文件已不存在")
+                continue
+            c_ok, c_err = _verify_file_stat(comp_str, planned_comp_stats.get(comp_str))
+            if not c_ok:
+                companion_errors.append(f"{comp_src.name}: {c_err}")
+                continue
+            if not target_changed and comp_str in planned_comp_map:
+                comp_dst = Path(planned_comp_map[comp_str])
+            else:
+                suffix_part = _peach_companion_suffix(
+                    comp_src.name, orig_stem, comp_src.suffix
+                )
+                comp_dst = dst_parent / f"{dst_stem}{suffix_part}"
+            if effective_root and not _is_path_within_root(
+                str(comp_dst), effective_root
+            ):
+                companion_errors.append(f"{comp_src.name}: 目标越界")
+                continue
+            try:
+                if comp_dst.exists() and policy == "rename":
+                    comp_dst = Path(_unique_target_path(str(comp_dst)))
+                comp_st = comp_src.stat(follow_symlinks=False)
+                comp_plan_stat = planned_comp_stats.get(comp_str) or {}
+                comp_expected = MovePlan(
+                    src=comp_src,
+                    dst=comp_dst,
+                    category=str(entry.get("peach_category") or ""),
+                    reason="配套文件",
+                    size=int(comp_plan_stat.get("size", comp_st.st_size)),
+                    mtime_ns=int(comp_plan_stat.get("mtime_ns", comp_st.st_mtime_ns)),
+                )
+                comp_seq = svc.task_store.next_journal_seq(journal_task_id)
+                svc.task_store.journal_intent(
+                    journal_task_id,
+                    comp_seq,
+                    src=str(comp_src),
+                    dst=str(comp_dst),
+                    src_dev=str(comp_st.st_dev),
+                    src_ino=str(comp_st.st_ino),
+                    src_size=int(comp_st.st_size),
+                    src_mtime_ns=int(comp_st.st_mtime_ns),
+                    undo_log=str(undo_log_path),
+                )
+                try:
+                    move_exclusive(
+                        comp_src,
+                        comp_dst,
+                        expected=comp_expected,
+                        journal_hook=_make_journal_hook(comp_seq),
+                    )
+                except (OSError, ValueError) as exc:
+                    try:
+                        svc.task_store.journal_update(
+                            journal_task_id, comp_seq, stage="failed", error=str(exc)
+                        )
+                    except Exception:
+                        pass
+                    companion_errors.append(f"{comp_src.name}: {exc}")
+                    continue
+                try:
+                    append_undo_row_dedup(undo_log_path, str(comp_dst), str(comp_src))
+                except Exception as exc:
+                    companion_errors.append(
+                        f"{comp_src.name}: 已移动但写入回滚日志失败（已保留移动日志待恢复）：{exc}"
+                    )
+                    continue
+                try:
+                    svc.task_store.journal_update(
+                        journal_task_id, comp_seq, stage="committed", error=""
+                    )
+                except Exception:
+                    pass
+                try:
+                    svc.file_index.record_move(comp_src, comp_dst)
+                except Exception:
+                    pass
+                moved_companions += 1
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                companion_errors.append(f"{comp_src.name}: {exc}")
+
+        try:
+            svc.task_store.mark_stale(["cleanup:duplicate", "clean-tags", "maintenance"])
+        except Exception:
+            pass
+
+    _cleanup_sidecar_info_json(config, source)
+    try:
+        file_size = os.path.getsize(target)
+    except OSError:
+        file_size = 0
+
+    mode_label = "同卷硬链接秒移" if move_mode == "fast" else "跨卷独占复制移动"
+    msg = f"已{mode_label}至 {target}"
+    if moved_companions:
+        msg += f"（同步移动配套文件 {moved_companions} 个）"
+    if companion_errors:
+        msg += f"；配套文件失败 {len(companion_errors)} 个：{'，'.join(companion_errors[:3])}"
+        entry["status"] = "failed"
+    else:
+        entry["status"] = "done"
+    entry["backup"] = str(undo_log_path)
+    entry["message"] = msg
+    with _plan_lock:
+        _pending_sources.pop(source, None)
+    history_store.record_organize(
+        batch_id=batch_id,
+        filename=entry.get("filename", ""),
+        kind=entry.get("kind", "video"),
+        author=entry.get("peach_category", ""),
+        channel_folder=entry.get("channel_folder", ""),
+        source=source,
+        target=target,
+        status=entry["status"],
+        message=entry["message"],
+        file_size=file_size,
+        sha256="",
+    )
+    return entry
+
+
 def _execute_entry(
     config: OrganizeConfig,
     entry: dict,
@@ -3109,6 +4291,9 @@ def _execute_entry(
         entry["status"] = "skipped"
         entry["message"] = entry.get("reason") or "规则设置为跳过整理"
         return entry
+
+    if entry.get("rule_layout") == "peach_vault":
+        return _execute_peach_entry(config, entry, backup_root, policy=policy)
 
     if os.path.exists(target):
         if _same_file(source, target):
@@ -3797,6 +4982,133 @@ def bulk_update_entries_author(
     }
 
 
+def update_entry_peach_category(
+    entry_id: str,
+    category: str,
+    *,
+    config: Optional[OrganizeConfig] = None,
+) -> dict:
+    """Manually override a planned ``peach_vault`` entry's target category."""
+    config = config or _config
+    if not config.enable or not _has_any_target_root(config):
+        return {
+            "ok": False,
+            "message": "整理功能未启用或未配置目标同步库",
+            "entry": None,
+            "plan": get_plan(config, rebuild=False),
+        }
+
+    clean_category = str(category or "").strip()
+    if clean_category not in _PEACH_VAULT_CATEGORIES_SET:
+        return {
+            "ok": False,
+            "message": f"无效的 Peach 分类：{clean_category}",
+            "entry": None,
+            "plan": get_plan(config, rebuild=False),
+        }
+
+    from module.peach.classifier import IMAGE_LIBRARY, video_folder
+
+    with _plan_lock:
+        target_entry = next(
+            (
+                item
+                for item in _plan_entries
+                if item["id"] == entry_id
+                and item["status"] == "planned"
+                and item.get("rule_layout") == "peach_vault"
+            ),
+            None,
+        )
+        if target_entry is None:
+            return {
+                "ok": False,
+                "message": "未找到可修改的待执行 Peach 条目",
+                "entry": None,
+                "plan": get_plan(config, rebuild=False),
+            }
+
+        effective_root = target_entry.get("target_root") or config.sync_root
+        source_tag = _sanitize_peach_source_tag(
+            target_entry.get("peach_source_tag", "")
+        )
+        by_author = _as_bool_default(target_entry.get("peach_by_author"), True)
+        source_name = (
+            target_entry.get("peach_source_name")
+            if "peach_source_name" in target_entry
+            else (target_entry.get("channel_folder") or source_tag or "未分类")
+        )
+        rel_str = str(target_entry.get("peach_rel_parent") or "").strip()
+        rel_parent = Path(rel_str) if rel_str else Path(".")
+        dst_name = os.path.basename(
+            target_entry.get("target")
+            or target_entry.get("filename")
+            or target_entry["source"]
+        )
+
+        if clean_category == IMAGE_LIBRARY:
+            safe_source = _sanitize_peach_source_tag(source_name) or "未分类"
+            if target_entry.get("peach_image_set") and rel_str:
+                dst_dir = Path(effective_root) / IMAGE_LIBRARY / "套图" / safe_source / rel_parent
+            else:
+                dst_dir = Path(effective_root) / IMAGE_LIBRARY / "散图" / safe_source
+        else:
+            try:
+                dst_dir = video_folder(
+                    Path(effective_root),
+                    clean_category,
+                    source_name=source_name,
+                    relative=rel_parent,
+                    source_tag=source_tag,
+                    by_author=by_author,
+                )
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "message": f"目标路径非法：{exc}",
+                    "entry": None,
+                    "plan": get_plan(config, rebuild=False),
+                }
+
+        new_target = str(dst_dir / dst_name)
+        if not _is_path_within_root(new_target, effective_root):
+            return {
+                "ok": False,
+                "message": "目标路径超出 PeachVault 根目录，已拦截",
+                "entry": None,
+                "plan": get_plan(config, rebuild=False),
+            }
+
+        target_entry["peach_category"] = clean_category
+        target_entry["peach_review"] = False
+        target_entry["confidence"] = 1.0
+        target_entry["target"] = new_target
+
+        orig_stem = Path(target_entry["source"]).stem
+        dst_stem = Path(new_target).stem
+        new_comp_map: Dict[str, str] = {}
+        for comp_str in target_entry.get("peach_companions") or []:
+            comp_name = Path(comp_str).name
+            suffix_part = _peach_companion_suffix(
+                comp_name, orig_stem, Path(comp_str).suffix
+            )
+            new_comp_map[comp_str] = str(Path(new_target).parent / f"{dst_stem}{suffix_part}")
+        target_entry["peach_companion_targets"] = new_comp_map
+
+        _finalize_peach_entry_target(
+            config, target_entry, f"手动指定 Peach 分类：{clean_category}"
+        )
+        updated_snapshot = dict(target_entry)
+
+    _persist_plan(config)
+    return {
+        "ok": True,
+        "message": f"已更新 Peach 分类为「{clean_category}」",
+        "entry": updated_snapshot,
+        "plan": get_plan(config, rebuild=False),
+    }
+
+
 def get_entry_source_path(entry_id: str) -> Optional[Tuple[str, str]]:
     """Return ``(file_path, kind)`` for an existing plan entry for safe preview streaming."""
     with _plan_lock:
@@ -3998,6 +5310,24 @@ def get_entry_thumbnail(
                 pass
 
     extracted: Optional[Tuple[bytes, str]] = None
+    if kind == "image":
+        ext = _file_extension(file_path)
+        mime_map = {
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+            "gif": "image/gif",
+            "bmp": "image/bmp",
+            "avif": "image/avif",
+            "heic": "image/heic",
+            "tiff": "image/tiff",
+        }
+        try:
+            with open(file_path, "rb") as fh:
+                return fh.read(), mime_map.get(ext, "application/octet-stream")
+        except OSError:
+            return None
     if kind == "audio":
         extracted = _extract_audio_cover(file_path)
     else:
@@ -4364,7 +5694,7 @@ def cleanup_backups(
 def _trusted_canonical_authors(config: OrganizeConfig) -> set:
     """Return lowercased canonical authors that already exist in library dirs or explicit rules."""
     trusted = set()
-    for target_root in _all_target_roots(config):
+    for target_root in _all_target_roots(config, include_peach=False):
         for sub_dir in _target_root_sub_dirs(config, target_root):
             root = os.path.join(target_root, sub_dir) if sub_dir else target_root
             if not os.path.isdir(root):
@@ -4426,6 +5756,13 @@ def select_auto_organize_entry_ids(
         if float(entry.get("confidence") or 0.0) < min_conf:
             continue
         layout = entry.get("rule_layout") or "by_author"
+        if layout == "peach_vault":
+            if (
+                not entry.get("peach_review")
+                and entry.get("peach_category") in PEACH_AUTO_ORGANIZE_CATEGORIES
+            ):
+                selected.append(entry["id"])
+            continue
         if layout in ("by_channel", "flat"):
             selected.append(entry["id"])
             continue
