@@ -10,6 +10,7 @@ import type {
   OrganizePlan,
   OrganizeRules,
   OrganizeRuleType,
+  PeachCategory,
 } from '../api/types'
 import { Icon } from '../components/Icon'
 import { OrganizeBadge } from '../components/Badges'
@@ -22,6 +23,22 @@ interface Props {
 }
 
 type SubView = 'plan' | 'profiles' | 'rules' | 'backups'
+
+const PEACH_CATEGORIES: PeachCategory[] = [
+  '01_可刮削影视',
+  '02_素人_社媒',
+  '03_动漫_3D',
+  '04_待整理_Inbox',
+  '99_图片_图集',
+]
+
+const PEACH_CATEGORY_LABELS: Record<PeachCategory, string> = {
+  '01_可刮削影视': '01 可刮削',
+  '02_素人_社媒': '02 素人/社媒',
+  '03_动漫_3D': '03 动漫/3D',
+  '04_待整理_Inbox': '04 待整理',
+  '99_图片_图集': '99 图集',
+}
 
 function canSelectEntry(entry: OrganizeEntry, conflictPolicy: ConflictPolicy): boolean {
   if (entry.status !== 'planned') return false
@@ -95,7 +112,10 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                 e.action === 'move' &&
                 e.status === 'planned' &&
                 !e.conflict &&
-                (Boolean(e.author) || e.rule_layout === 'flat' || e.rule_layout === 'by_channel'),
+                (Boolean(e.author) ||
+                  e.rule_layout === 'flat' ||
+                  e.rule_layout === 'by_channel' ||
+                  (e.rule_layout === 'peach_vault' && !e.peach_review && e.peach_category !== '04_待整理_Inbox')),
             )
             .map((e) => e.id),
         ),
@@ -209,7 +229,10 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
       if (profileFilter === '__default__' && e.profile_id) return false
       if (profileFilter !== 'all' && profileFilter !== '__default__' && e.profile_id !== profileFilter) return false
       if (styleFilter === 'unconfirmed') {
-        return (e.rule_layout || 'by_author') === 'by_author' && !e.author && e.status === 'planned'
+        return (
+          ((e.rule_layout || 'by_author') === 'by_author' && !e.author && e.status === 'planned') ||
+          (e.rule_layout === 'peach_vault' && (Boolean(e.peach_review) || e.peach_category === '04_待整理_Inbox') && e.status === 'planned')
+        )
       }
       if (styleFilter === 'conflict') {
         return e.conflict && e.status === 'planned'
@@ -284,6 +307,30 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   function openPreview(entry: OrganizeEntry) {
     setPreviewEntry(entry)
     setQuickAuthor(entry.author || '')
+  }
+
+  async function handleChangePeachCategory(entry: OrganizeEntry, category: PeachCategory) {
+    setBusy(true)
+    setToast('')
+    try {
+      const res = await api.updateOrganizeEntryCategory(entry.id, category)
+      setToast(res.message)
+      setPlan(res.plan)
+      onCount(res.plan.summary.move + res.plan.summary.conflict + res.plan.summary.pending)
+      if (res.entry && res.entry.status === 'planned' && !res.entry.conflict) {
+        setSelected((prev) => {
+          const next = new Set(prev)
+          next.delete(entry.id)
+          next.add(res.entry!.id)
+          return next
+        })
+      }
+    } catch (e) {
+      if (e instanceof AuthRequiredError) onAuthRequired()
+      else setToast('修改 Peach 分类失败')
+    } finally {
+      setBusy(false)
+    }
   }
 
   async function applyAuthorUpdate(
@@ -449,7 +496,10 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   e.action === 'move' &&
                   e.status === 'planned' &&
                   !e.conflict &&
-                  (Boolean(e.author) || e.rule_layout === 'flat' || e.rule_layout === 'by_channel'),
+                  (Boolean(e.author) ||
+                  e.rule_layout === 'flat' ||
+                  e.rule_layout === 'by_channel' ||
+                  (e.rule_layout === 'peach_vault' && !e.peach_review && e.peach_category !== '04_待整理_Inbox')),
               )
               .map((e) => e.id),
           ),
@@ -934,6 +984,35 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                       {entry.confidence.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}
                                     </span>
                                   </>
+                                ) : entry.rule_layout === 'peach_vault' ? (
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                    {entry.status === 'planned' ? (
+                                      <select
+                                        className="field"
+                                        style={{ height: 26, fontSize: 11, padding: '0 24px 0 8px', width: 'auto', minWidth: 116 }}
+                                        value={entry.peach_category || '04_待整理_Inbox'}
+                                        disabled={busy}
+                                        onChange={(e) => handleChangePeachCategory(entry, e.target.value as PeachCategory)}
+                                      >
+                                        {PEACH_CATEGORIES.map((cat) => (
+                                          <option key={cat} value={cat}>{PEACH_CATEGORY_LABELS[cat]}</option>
+                                        ))}
+                                      </select>
+                                    ) : (
+                                      <span className="badge badge--planned">
+                                        {PEACH_CATEGORY_LABELS[entry.peach_category || '04_待整理_Inbox']}
+                                      </span>
+                                    )}
+                                    {entry.peach_code && (
+                                      <span className="mono" style={{ fontSize: 10, color: 'var(--success)' }}>{entry.peach_code}</span>
+                                    )}
+                                    {entry.peach_review && (
+                                      <span className="badge badge--conflict" style={{ height: 20, fontSize: 10 }}>待核对</span>
+                                    )}
+                                    {entry.peach_companions && entry.peach_companions.length > 0 && (
+                                      <span className="mono muted" style={{ fontSize: 10 }}>+{entry.peach_companions.length}配套</span>
+                                    )}
+                                  </span>
                                 ) : entry.rule_layout && entry.rule_layout !== 'by_author' ? (
                                   <span className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
                                     {entry.rule_name || layoutChipLabel(entry.rule_layout)}
@@ -1159,6 +1238,35 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                       {entry.confidence.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}
                                     </span>
                                   </>
+                                ) : entry.rule_layout === 'peach_vault' ? (
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                    {entry.status === 'planned' ? (
+                                      <select
+                                        className="field"
+                                        style={{ height: 26, fontSize: 11, padding: '0 24px 0 8px', width: 'auto', minWidth: 116 }}
+                                        value={entry.peach_category || '04_待整理_Inbox'}
+                                        disabled={busy}
+                                        onChange={(e) => handleChangePeachCategory(entry, e.target.value as PeachCategory)}
+                                      >
+                                        {PEACH_CATEGORIES.map((cat) => (
+                                          <option key={cat} value={cat}>{PEACH_CATEGORY_LABELS[cat]}</option>
+                                        ))}
+                                      </select>
+                                    ) : (
+                                      <span className="badge badge--planned">
+                                        {PEACH_CATEGORY_LABELS[entry.peach_category || '04_待整理_Inbox']}
+                                      </span>
+                                    )}
+                                    {entry.peach_code && (
+                                      <span className="mono" style={{ fontSize: 10, color: 'var(--success)' }}>{entry.peach_code}</span>
+                                    )}
+                                    {entry.peach_review && (
+                                      <span className="badge badge--conflict" style={{ height: 20, fontSize: 10 }}>待核对</span>
+                                    )}
+                                    {entry.peach_companions && entry.peach_companions.length > 0 && (
+                                      <span className="mono muted" style={{ fontSize: 10 }}>+{entry.peach_companions.length}配套</span>
+                                    )}
+                                  </span>
                                 ) : entry.rule_layout && entry.rule_layout !== 'by_author' ? (
                                   <span
                                     className="mono"
@@ -1174,7 +1282,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                 ) : (
                                   <span className="faint mono" style={{ fontSize: 12 }}>UNCONFIRMED</span>
                                 )}
-                                {entry.status === 'planned' && (
+                                {entry.status === 'planned' && entry.rule_layout !== 'peach_vault' && (
                                   <button
                                     type="button"
                                     className="btn btn--ghost btn--sm"
@@ -1572,6 +1680,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
           <div className="preview-dock__media">
             {previewEntry.kind === 'audio' ? (
               <audio key={previewEntry.id} controls autoPlay src={api.previewOrganizeUrl(previewEntry.id)} />
+            ) : previewEntry.kind === 'image' ? (
+              <img key={previewEntry.id} alt={previewEntry.filename} src={api.previewOrganizeUrl(previewEntry.id)} style={{ maxHeight: 280, maxWidth: '100%', objectFit: 'contain' }} />
             ) : (
               <video key={previewEntry.id} controls autoPlay src={api.previewOrganizeUrl(previewEntry.id)} />
             )}
@@ -1584,6 +1694,22 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
 
 function MediaThumbStrip({ entry, ffmpegAvailable }: { entry: OrganizeEntry; ffmpegAvailable: boolean }) {
   const [failedSlots, setFailedSlots] = useState<Record<number, boolean>>({})
+
+  if (entry.kind === 'image') {
+    return (
+      <div className="thumb-strip" style={{ gridTemplateColumns: '1fr' }}>
+        <div className="thumb-slot" style={{ aspectRatio: '16 / 9' }}>
+          <img
+            src={api.previewOrganizeUrl(entry.id)}
+            alt={entry.filename}
+            loading="lazy"
+            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+          />
+          <span className="thumb-slot__tag">IMG</span>
+        </div>
+      </div>
+    )
+  }
 
   if (entry.kind === 'audio') {
     const coverFailed = Boolean(failedSlots[0])
@@ -1672,6 +1798,7 @@ function confStyle(confidence: number): React.CSSProperties {
 function layoutChipLabel(layout: string): string {
   if (layout === 'by_channel') return '按频道归档'
   if (layout === 'flat') return '平铺归档'
+  if (layout === 'peach_vault') return 'Peach 智能分流'
   if (layout === 'skip') return '规则跳过'
   return '按作者归档'
 }

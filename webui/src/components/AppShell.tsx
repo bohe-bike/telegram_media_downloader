@@ -56,6 +56,12 @@ export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, chil
           <NavLink to="/organize" className={({ isActive }) => (isActive ? 'is-active' : '')}>
             <Icon name="folder-plus" /> 整理计划 <span className="count">{counts.organize}</span>
           </NavLink>
+          <NavLink to="/peach" className={({ isActive }) => (isActive ? 'is-active' : '')}>
+            <Icon name="disk" /> Peach 媒体库
+          </NavLink>
+          <NavLink to="/x-likes" className={({ isActive }) => (isActive ? 'is-active' : '')}>
+            <Icon name="heart" /> X 点赞同步
+          </NavLink>
           <NavLink to="/channels" className={({ isActive }) => (isActive ? 'is-active' : '')}>
             <Icon name="radio" /> 频道订阅 <span className="count">{counts.channels}</span>
           </NavLink>

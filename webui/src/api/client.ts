@@ -32,6 +32,16 @@ import type {
   OrganizeRuleMutationResult,
   OrganizeRules,
   OrganizeRuleType,
+  PeachCategory,
+  PeachMaintenancePayload,
+  PeachPreviewItemsResponse,
+  PeachStatusPayload,
+  PeachStorageProbe,
+  PeachTaskSnapshot,
+  PeachTaskStarted,
+  PeachTrashPayload,
+  PeachUndoResult,
+  PeachWorkbench,
   SaveOrganizeProfilesPayload,
   SaveOrganizeProfilesResult,
   SaveSettingsResult,
@@ -43,6 +53,9 @@ import type {
   TgAuthStatus,
   UpdateOrganizeEntryPayload,
   UpdateOrganizeEntryResult,
+  XLikesActionResult,
+  XLikesSyncStatus,
+  XLikesTweetsResponse,
 } from './types'
 
 /** 统一请求，非 2xx 抛错；遇到登录重定向（HTML）时标记 */
@@ -443,6 +456,223 @@ export const api = {
     const contentType = res.headers.get('content-type') || ''
     if (contentType.includes('text/html')) throw new AuthRequiredError()
     return (await res.json()) as TgAuthActionResult
+  },
+  updateOrganizeEntryCategory(entry_id: string, category: PeachCategory): Promise<UpdateOrganizeEntryResult> {
+    return request<UpdateOrganizeEntryResult>('/update_organize_entry_category', {
+      method: 'POST',
+      body: JSON.stringify({ entry_id, category }),
+    })
+  },
+  // ---- Peach 媒体库维护中心 ----
+  getPeachWorkbench(): Promise<PeachWorkbench> {
+    return request<PeachWorkbench>('/api/peach/workbench')
+  },
+  markPeachWorkbenchStep(step: 'peach_scrape' | 'peach_refresh'): Promise<{ ok: boolean; external_steps: Record<string, number> }> {
+    return request('/api/peach/workbench/step', {
+      method: 'POST',
+      body: JSON.stringify({ step }),
+    })
+  },
+  getPeachStatus(): Promise<PeachStatusPayload> {
+    return request<PeachStatusPayload>('/api/peach/status')
+  },
+  probePeachStorage(): Promise<PeachStorageProbe> {
+    return request<PeachStorageProbe>('/api/peach/storage/probe')
+  },
+  getPeachTasks(): Promise<{
+    active: PeachTaskSnapshot | null
+    recent: PeachTaskSnapshot[]
+    previews: Record<string, any>
+    index: { indexed_files: number; hashed_files: number; cached_nfos: number; roots: Array<Record<string, any>> }
+  }> {
+    return request('/api/peach/tasks')
+  },
+  getPeachTask(taskId: string): Promise<PeachTaskSnapshot> {
+    return request<PeachTaskSnapshot>(`/api/peach/tasks/${encodeURIComponent(taskId)}`)
+  },
+  cancelPeachTask(taskId: string): Promise<{ ok: boolean; id: string; status: string }> {
+    return request(`/api/peach/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+  },
+  getPeachPreviewItems(slot: string, offset = 0, limit = 100, category = ''): Promise<PeachPreviewItemsResponse> {
+    const qs = new URLSearchParams({ offset: String(offset), limit: String(limit) })
+    if (category) qs.set('category', category)
+    return request<PeachPreviewItemsResponse>(`/api/peach/previews/${encodeURIComponent(slot)}/items?${qs.toString()}`)
+  },
+  getPeachPreviewVideos(category = ''): Promise<{ slot: string; preview_id: string; category: string; stale: boolean; total: number; videos: string[] }> {
+    const qs = new URLSearchParams()
+    if (category) qs.set('category', category)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request(`/api/peach/previews/organize/videos${suffix}`)
+  },
+  getPeachLatestOrganize(): Promise<{ task_id?: string; result?: Record<string, any> | null }> {
+    return request('/api/peach/organize/latest')
+  },
+  async startPeachAction(
+    endpoint: 'organize' | 'cleanup' | 'clean-tags' | 'maintenance',
+    payload: Record<string, any>,
+  ): Promise<PeachTaskStarted> {
+    const res = await fetch(`/api/peach/${endpoint}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, background: true }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json()
+    if (!res.ok) {
+      throw new Error(data?.error || `请求失败 ${res.status}`)
+    }
+    return data as PeachTaskStarted
+  },
+  getPeachMaintenance(): Promise<PeachMaintenancePayload> {
+    return request<PeachMaintenancePayload>('/api/peach/maintenance')
+  },
+  getPeachTrash(): Promise<PeachTrashPayload> {
+    return request<PeachTrashPayload>('/api/peach/trash')
+  },
+  async restorePeachTrash(id: string): Promise<{ ok: boolean }> {
+    const res = await fetch('/api/peach/restore', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json()
+    if (!res.ok) throw new Error(data?.error || '恢复失败')
+    return data
+  },
+  getPeachUndoLogs(): Promise<{ logs: string[] }> {
+    return request<{ logs: string[] }>('/api/peach/undo-logs')
+  },
+  async undoPeachLog(log_name: string): Promise<PeachUndoResult> {
+    const res = await fetch('/api/peach/undo', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ log_name }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json()
+    if (!res.ok) throw new Error(data?.error || '回滚失败')
+    return data as PeachUndoResult
+  },
+  getPeachRules(): Promise<Record<string, any>> {
+    return request<Record<string, any>>('/api/peach/rules')
+  },
+  async savePeachRules(rules: Record<string, any>): Promise<{ ok: boolean }> {
+    const res = await fetch('/api/peach/rules', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(rules),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json()
+    if (!res.ok) throw new Error(data?.error || '保存规则失败')
+    return data
+  },
+  // ---- X 点赞自动下载 ----
+  getXLikesStatus(): Promise<XLikesSyncStatus> {
+    return request<XLikesSyncStatus>('/api/x_likes/status')
+  },
+  async startXLikesSync(options: {
+    since?: string
+    until?: string
+    skip_posts?: number
+    max_posts?: number
+    video_only?: boolean
+    fast_stop?: boolean
+    scan_first?: boolean
+  }): Promise<XLikesActionResult> {
+    const res = await fetch('/api/x_likes/sync', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(options),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as XLikesActionResult
+  },
+  async stopXLikesSync(): Promise<XLikesActionResult> {
+    const res = await fetch('/api/x_likes/stop', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as XLikesActionResult
+  },
+  async saveXLikesCookiesTokens(auth_token: string, ct0: string): Promise<XLikesActionResult> {
+    const res = await fetch('/api/x_likes/cookies', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'tokens', auth_token, ct0 }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as XLikesActionResult
+  },
+  async saveXLikesCookiesTxt(content: string): Promise<XLikesActionResult> {
+    const res = await fetch('/api/x_likes/cookies', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'txt', content }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as XLikesActionResult
+  },
+  async clearXLikesCookies(): Promise<XLikesActionResult> {
+    const res = await fetch('/api/x_likes/cookies/clear', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as XLikesActionResult
+  },
+  async testXLikesCookies(): Promise<XLikesActionResult> {
+    const res = await fetch('/api/x_likes/cookies/test', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as XLikesActionResult
+  },
+  async importXLikesArchive(file: File): Promise<XLikesActionResult> {
+    const form = new FormData()
+    form.append('file', file)
+    const res = await fetch('/api/x_likes/archive/import', {
+      method: 'POST',
+      credentials: 'same-origin',
+      body: form,
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as XLikesActionResult
+  },
+  getXLikesTweets(limit = 50, offset = 0, q = ''): Promise<XLikesTweetsResponse> {
+    const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+    if (q) qs.set('q', q)
+    return request<XLikesTweetsResponse>(`/api/x_likes/tweets?${qs.toString()}`)
+  },
+  exportXLikesCsvUrl(): string {
+    return '/api/x_likes/tweets/export'
   },
 }
 

@@ -87,7 +87,13 @@ export type OrganizeStatus = 'planned' | 'done' | 'failed' | 'skipped'
 export type ConflictPolicy = 'skip' | 'rename' | 'dedupe'
 export type VerifyTargetMode = 'sha256' | 'size'
 export type MediaRuleKind = 'audio' | 'video'
-export type MediaRuleLayout = 'by_author' | 'by_channel' | 'flat' | 'skip'
+export type MediaRuleLayout = 'by_author' | 'by_channel' | 'flat' | 'skip' | 'peach_vault'
+export type PeachCategory =
+  | '01_可刮削影视'
+  | '02_素人_社媒'
+  | '03_动漫_3D'
+  | '04_待整理_Inbox'
+  | '99_图片_图集'
 export type MediaRuleResolver =
   | 'pattern'
   | 'tag'
@@ -110,6 +116,10 @@ export interface MediaRule {
   channels?: string[]
   target_root?: string
   pending_dir?: string
+  peach_source_tag?: string
+  peach_clean_names?: boolean
+  peach_include_images?: boolean
+  peach_by_author?: boolean
 }
 
 export interface ChannelProfile {
@@ -146,7 +156,7 @@ export interface OrganizeEntry {
   id: string
   source: string
   filename: string
-  kind: 'audio' | 'video'
+  kind: 'audio' | 'video' | 'image'
   author: string
   confidence: number
   target: string
@@ -168,6 +178,11 @@ export interface OrganizeEntry {
   rule_sub_dir?: string | null
   target_root?: string
   write_audio_tags?: boolean
+  peach_category?: PeachCategory
+  peach_code?: string
+  peach_review?: boolean
+  peach_source_tag?: string
+  peach_companions?: string[]
   backup: string
   message: string
 }
@@ -499,6 +514,310 @@ export interface AppSettings {
   }
   disk_guard: DiskGuardSettings
   archive: ArchiveSettings
+  peach?: PeachSettings
+  x_likes?: XLikesSettings
+}
+
+export interface PeachSettings {
+  enable: boolean
+  library_root: string
+  external_sources_dir: string
+  external_sources: string[]
+  data_dir: string
+  peach_config_path: string
+  peach_db_path: string
+  peach_url: string
+  peach_token_file: string
+  mounts: Record<string, string>
+  legacy_sources_dir: string
+  legacy_target_dir: string
+  auto_organize_minutes: number
+  auto_clean_tags_minutes: number
+  auto_dislike_seconds: number
+  maintenance_hours: number
+}
+
+export interface XLikesSettings {
+  enable: boolean
+  download_dir: string
+  data_dir: string
+  cookies_file: string
+  cookies_from_browser: string
+  video_only: boolean
+  auto_sync_enable: boolean
+  auto_sync_interval_minutes: number
+  auto_sync_max_posts: number
+  sleep_request_min: number
+  sleep_request_max: number
+  archive_by_author: boolean
+}
+
+export interface PeachProgress {
+  stage: string
+  directories: number
+  files: number
+  bytes_read: number
+  cache_hits: number
+  cancel_requested?: boolean
+  planned_files?: number
+  skipped_files?: number
+  succeeded_files?: number
+  failed_files?: number
+  total_bytes?: number
+  archived_bytes?: number
+  copied_bytes?: number
+  current_index?: number
+  current_name?: string
+  current_bytes?: number
+  current_total?: number
+  move_mode?: string
+  fast_moves?: number
+  copy_moves?: number
+  recent_speed_bps?: number
+  eta_seconds?: number | null
+  stall_seconds?: number
+  stall_state?: string
+  speed_mbps?: number
+}
+
+export interface PeachTaskSnapshot {
+  id: string
+  kind?: string
+  mode?: string
+  execute?: boolean
+  status: 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | string
+  progress?: PeachProgress
+  elapsed?: number
+  result?: Record<string, any>
+  error?: string
+  cancelled?: boolean
+  started_at?: number
+  finished_at?: number
+}
+
+export interface PeachPreviewSummary {
+  slot: string
+  task_id: string
+  preview_id: string
+  scope_key: string
+  options: Record<string, any>
+  created_at: number
+  stale: boolean
+  result: Record<string, any>
+}
+
+export interface PeachSyncStatus {
+  checked_at: number | null
+  pending: number
+  skipped: number
+  ready: number
+  error: boolean
+}
+
+export interface PeachWorkbench {
+  active_task: PeachTaskSnapshot | null
+  latest_batch: {
+    preview: PeachPreviewSummary | null
+    last_execute: PeachTaskSnapshot | null
+    undo_count: number
+    latest_undo: string | null
+  }
+  next_step: {
+    id: string
+    title: string
+    detail: string
+    target_page: string
+    action_label: string
+    external_step: string | null
+  }
+  external_steps: Record<string, number>
+  daily: {
+    sync: PeachSyncStatus
+    interval: number
+    configured: boolean
+    trash_count: number
+    earliest_expiry: number | null
+    maintenance: PeachPreviewSummary | null
+  }
+  index: {
+    indexed_files: number
+    hashed_files: number
+    cached_nfos: number
+    roots: Array<Record<string, any>>
+  }
+  journal: Record<string, number>
+}
+
+export interface PeachStatusPayload {
+  sources: string[]
+  source_items: Array<{ name: string; path: string }>
+  target: string
+  auto_organize_minutes: number
+  auto_clean_tags_minutes: number
+  recent_logs: string[]
+  active_task: PeachTaskSnapshot | null
+}
+
+export interface PeachStorageProbe {
+  sources_dir: string
+  target_dir: string
+  same_device: boolean
+  archive_fast: boolean
+  archive_error: string
+  undo_fast: boolean
+  undo_error: string
+  sources_dev?: string
+  target_dev?: string
+}
+
+export interface PeachPreviewItemsResponse {
+  slot: string
+  preview_id?: string
+  category?: string
+  total: number
+  offset: number
+  limit: number
+  stale?: boolean
+  created_at?: number
+  items: Array<Record<string, any>>
+}
+
+export interface PeachTrashItem {
+  id: string
+  original: string
+  created: number
+  disliked: number | boolean
+}
+
+export interface PeachTrashPayload {
+  items: PeachTrashItem[]
+  retention: number
+  grace: number
+  interval: number
+  sync: PeachSyncStatus
+  configured: boolean
+}
+
+export interface PeachMaintenanceSource {
+  root: string
+  online: boolean
+  total: number
+  missing: number
+  personal: number
+  unknown: number
+}
+
+export interface PeachMaintenancePayload {
+  configured: boolean
+  hours: number
+  url: string
+  latest: {
+    created_at: number
+    summary: {
+      created_at: number
+      sources: PeachMaintenanceSource[]
+      unmapped: number
+      vanished: number
+      offline: number
+      missing: number
+      personal: number
+      unknown: number
+    }
+  } | null
+  cache: {
+    status: string
+    files?: number
+    bytes?: number
+  }
+}
+
+export interface PeachTaskStarted {
+  task_id: string
+  reused?: boolean
+}
+
+export interface PeachUndoResult {
+  restored: number
+  failed: number
+  errors: string[]
+}
+
+export interface XLikesCookieStatus {
+  exists: boolean
+  path: string
+  size: number
+  updated_at: number
+  has_auth_token: boolean
+  has_ct0: boolean
+  browser_mode: string
+  source: string
+  ready: boolean
+}
+
+export interface XLikesArchiveStats {
+  path: string
+  exists: boolean
+  count: number
+  size_bytes: number
+}
+
+export interface XLikesGalleryDlInfo {
+  available: boolean
+  version: string
+  command: string[]
+}
+
+export interface XLikesSyncStatus {
+  running: boolean
+  phase: string
+  posts_found: number
+  expected: number
+  done: number
+  skipped: number
+  failed: number
+  current_file: string
+  logs: string[]
+  started_at: number
+  finished_at: number
+  ok: boolean
+  message: string
+  cookies: XLikesCookieStatus
+  archive: XLikesArchiveStats
+  gallery_dl: XLikesGalleryDlInfo
+  scheduler?: Record<string, any>
+}
+
+export interface XLikesTweetItem {
+  tweet_id: string
+  author: string
+  nick: string
+  date: string
+  content: string
+  favorite_count: number
+  retweet_count: number
+  view_count: number
+  url: string
+  filename?: string
+  file_path?: string
+}
+
+export interface XLikesTweetsResponse {
+  total: number
+  offset: number
+  limit: number
+  items: XLikesTweetItem[]
+}
+
+export interface XLikesActionResult {
+  ok: boolean
+  message: string
+  started?: boolean
+  status?: XLikesSyncStatus
+  cookies?: XLikesCookieStatus
+  archive?: XLikesArchiveStats
+  imported?: number
+  skipped?: number
+  total?: number
 }
 
 export interface MeTubeTestResult {

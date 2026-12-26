@@ -13,6 +13,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
   const [markersText, setMarkersText] = useState('')
   const [extraDirsText, setExtraDirsText] = useState('')
   const [archivePasswordsText, setArchivePasswordsText] = useState('')
+  const [peachExtSourcesText, setPeachExtSourcesText] = useState('')
+  const [peachMountsText, setPeachMountsText] = useState('')
   const [tgBotTokenInput, setTgBotTokenInput] = useState('')
   const [embyKeyInput, setEmbyKeyInput] = useState('')
   const [jellyfinKeyInput, setJellyfinKeyInput] = useState('')
@@ -33,6 +35,12 @@ export function SettingsPage({ onAuthRequired }: Props) {
         setMarkersText((data.organize.source_markers || []).join('\n'))
         setExtraDirsText((data.organize.extra_scan_dirs || []).join('\n'))
         setArchivePasswordsText((data.archive?.passwords || []).join('\n'))
+        setPeachExtSourcesText((data.peach?.external_sources || []).join('\n'))
+        setPeachMountsText(
+          Object.entries(data.peach?.mounts || {})
+            .map(([k, v]) => `${k}=${v}`)
+            .join('\n'),
+        )
       })
       .catch((e) => {
         if (e instanceof AuthRequiredError) onAuthRequired()
@@ -65,6 +73,52 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
   function patchArchive<K extends keyof AppSettings['archive']>(key: K, val: AppSettings['archive'][K]) {
     setSettings((prev) => (prev ? { ...prev, archive: { ...prev.archive, [key]: val } } : prev))
+  }
+
+  function patchPeach<K extends keyof NonNullable<AppSettings['peach']>>(key: K, val: NonNullable<AppSettings['peach']>[K]) {
+    setSettings((prev) => {
+      if (!prev) return prev
+      const cur = prev.peach || {
+        enable: false,
+        library_root: '',
+        external_sources_dir: '',
+        external_sources: [],
+        data_dir: 'log/peach',
+        peach_config_path: '/peach/config.toml',
+        peach_db_path: '/peach/database/ledger.db',
+        peach_url: '',
+        peach_token_file: '',
+        mounts: {},
+        legacy_sources_dir: '',
+        legacy_target_dir: '',
+        auto_organize_minutes: 0,
+        auto_clean_tags_minutes: 0,
+        auto_dislike_seconds: 60,
+        maintenance_hours: 24,
+      }
+      return { ...prev, peach: { ...cur, [key]: val } }
+    })
+  }
+
+  function patchXLikes<K extends keyof NonNullable<AppSettings['x_likes']>>(key: K, val: NonNullable<AppSettings['x_likes']>[K]) {
+    setSettings((prev) => {
+      if (!prev) return prev
+      const cur = prev.x_likes || {
+        enable: false,
+        download_dir: '',
+        data_dir: 'log/x_likes',
+        cookies_file: 'sessions/x_cookies.txt',
+        cookies_from_browser: '',
+        video_only: true,
+        auto_sync_enable: false,
+        auto_sync_interval_minutes: 120,
+        auto_sync_max_posts: 80,
+        sleep_request_min: 1.0,
+        sleep_request_max: 2.5,
+        archive_by_author: true,
+      }
+      return { ...prev, x_likes: { ...cur, [key]: val } }
+    })
   }
 
   async function handleExtractArchivesNow() {
@@ -184,6 +238,21 @@ export function SettingsPage({ onAuthRequired }: Props) {
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean)
+      const peachExtSources = peachExtSourcesText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const peachMounts: Record<string, string> = {}
+      for (const rawLine of peachMountsText.split(/\r?\n/)) {
+        const line = rawLine.trim()
+        if (!line) continue
+        const eq = line.indexOf('=')
+        if (eq > 0) {
+          const k = line.slice(0, eq).trim()
+          const v = line.slice(eq + 1).trim()
+          if (k && v) peachMounts[k] = v
+        }
+      }
       const res = await api.saveSettings({
         general: settings.general,
         organize: { ...settings.organize, source_markers: markers, extra_scan_dirs: extraDirs },
@@ -200,11 +269,21 @@ export function SettingsPage({ onAuthRequired }: Props) {
         metube: settings.metube,
         disk_guard: settings.disk_guard,
         archive: { ...settings.archive, passwords: archivePasswords },
+        ...(settings.peach
+          ? { peach: { ...settings.peach, external_sources: peachExtSources, mounts: peachMounts } }
+          : {}),
+        ...(settings.x_likes ? { x_likes: settings.x_likes } : {}),
       })
       setSettings(res.settings)
       setMarkersText((res.settings.organize.source_markers || []).join('\n'))
       setExtraDirsText((res.settings.organize.extra_scan_dirs || []).join('\n'))
       setArchivePasswordsText((res.settings.archive?.passwords || []).join('\n'))
+      setPeachExtSourcesText((res.settings.peach?.external_sources || []).join('\n'))
+      setPeachMountsText(
+        Object.entries(res.settings.peach?.mounts || {})
+          .map(([k, v]) => `${k}=${v}`)
+          .join('\n'),
+      )
       setTgBotTokenInput('')
       setEmbyKeyInput('')
       setJellyfinKeyInput('')
@@ -1027,6 +1106,235 @@ export function SettingsPage({ onAuthRequired }: Props) {
                     <option value="1080">1080p</option>
                     <option value="720">720p</option>
                   </select>
+                </div>
+              </div>
+            </div>
+
+            {/* Peach 媒体库联动配置 */}
+            <div className="card" style={{ padding: '20px 22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>Peach 媒体库联动</h3>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    className="rowcheck"
+                    checked={Boolean(settings.peach?.enable)}
+                    onChange={(e) => patchPeach('enable', e.target.checked)}
+                  />
+                  启用 Peach 后台维护
+                </label>
+              </div>
+              <div className="form-row">
+                <label>PeachVault 媒体库根目录（容器内路径，建议与下载目录同处 /data 下支持硬链接秒移）</label>
+                <input
+                  className="field mono"
+                  value={settings.peach?.library_root || ''}
+                  onChange={(e) => patchPeach('library_root', e.target.value)}
+                  placeholder="/data/PeachVault"
+                />
+              </div>
+              <div className="form-two">
+                <div className="form-row">
+                  <label>Peach config.toml 只读路径</label>
+                  <input
+                    className="field mono"
+                    value={settings.peach?.peach_config_path || ''}
+                    onChange={(e) => patchPeach('peach_config_path', e.target.value)}
+                    placeholder="/peach/config.toml"
+                  />
+                </div>
+                <div className="form-row">
+                  <label>Peach ledger.db 只读路径</label>
+                  <input
+                    className="field mono"
+                    value={settings.peach?.peach_db_path || ''}
+                    onChange={(e) => patchPeach('peach_db_path', e.target.value)}
+                    placeholder="/peach/database/ledger.db"
+                  />
+                </div>
+              </div>
+              <div className="form-two">
+                <div className="form-row">
+                  <label>Peach 访问地址（可选，留空默认当前主机 8900 端口）</label>
+                  <input
+                    className="field mono"
+                    value={settings.peach?.peach_url || ''}
+                    onChange={(e) => patchPeach('peach_url', e.target.value)}
+                    placeholder="http://192.168.1.10:8900"
+                  />
+                </div>
+                <div className="form-row">
+                  <label>可选外部存量来源根目录</label>
+                  <input
+                    className="field mono"
+                    value={settings.peach?.external_sources_dir || ''}
+                    onChange={(e) => patchPeach('external_sources_dir', e.target.value)}
+                    placeholder="/data/other"
+                  />
+                </div>
+              </div>
+              <div className="form-row">
+                <label>额外外部来源目录（每行一个，优先于上方单目录）</label>
+                <textarea
+                  className="field mono"
+                  rows={2}
+                  style={{ height: 'auto', padding: '8px 10px', fontSize: 12 }}
+                  value={peachExtSourcesText}
+                  onChange={(e) => setPeachExtSourcesText(e.target.value)}
+                  placeholder="/data/other/x"
+                />
+              </div>
+              <div className="form-row">
+                <label>Peach 存储根映射（每行格式：Peach容器挂载前缀=本容器路径）</label>
+                <textarea
+                  className="field mono"
+                  rows={3}
+                  style={{ height: 'auto', padding: '8px 10px', fontSize: 12 }}
+                  value={peachMountsText}
+                  onChange={(e) => setPeachMountsText(e.target.value)}
+                  placeholder={'/media/PeachVault=/data/PeachVault\n/media/other=/data/other\n/media/link/teacher=/data/link/teacher'}
+                />
+              </div>
+              <div className="form-two">
+                <div className="form-row">
+                  <label>点踩自动检查间隔（秒，0 关闭）</label>
+                  <input
+                    type="number"
+                    min={0}
+                    className="field mono"
+                    value={settings.peach?.auto_dislike_seconds ?? 60}
+                    onChange={(e) => patchPeach('auto_dislike_seconds', Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
+                <div className="form-row">
+                  <label>馆藏核对间隔（小时，0 仅手动）</label>
+                  <input
+                    type="number"
+                    min={0}
+                    className="field mono"
+                    value={settings.peach?.maintenance_hours ?? 24}
+                    onChange={(e) => patchPeach('maintenance_hours', Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
+              </div>
+              <div className="form-two">
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>外部目录定时整理间隔（分钟，0 关闭）</label>
+                  <input
+                    type="number"
+                    min={0}
+                    className="field mono"
+                    value={settings.peach?.auto_organize_minutes ?? 0}
+                    onChange={(e) => patchPeach('auto_organize_minutes', Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>定时清洗 NFO 标签间隔（分钟，0 关闭）</label>
+                  <input
+                    type="number"
+                    min={0}
+                    className="field mono"
+                    value={settings.peach?.auto_clean_tags_minutes ?? 0}
+                    onChange={(e) => patchPeach('auto_clean_tags_minutes', Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* 内置 X 点赞自动下载器配置 */}
+            <div className="card" style={{ padding: '20px 22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid var(--line-soft)', gap: 10, flexWrap: 'wrap' }}>
+                <h3 className="display" style={{ margin: 0, fontSize: 15, letterSpacing: '0.06em' }}>X 点赞自动下载</h3>
+                <label className="check-line" style={{ fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    className="rowcheck"
+                    checked={Boolean(settings.x_likes?.enable)}
+                    onChange={(e) => patchXLikes('enable', e.target.checked)}
+                  />
+                  启用内置下载器
+                </label>
+              </div>
+              <div className="form-row">
+                <label>下载落盘目录（建议设为 /data/downloads/x-likes 并加入整理「额外扫描目录」）</label>
+                <input
+                  className="field mono"
+                  value={settings.x_likes?.download_dir || ''}
+                  onChange={(e) => patchXLikes('download_dir', e.target.value)}
+                  placeholder="/data/downloads/x-likes"
+                />
+              </div>
+              <div className="form-two">
+                <div className="form-row">
+                  <label>去重与元数据目录</label>
+                  <input
+                    className="field mono"
+                    value={settings.x_likes?.data_dir || 'log/x_likes'}
+                    onChange={(e) => patchXLikes('data_dir', e.target.value)}
+                    placeholder="log/x_likes"
+                  />
+                </div>
+                <div className="form-row">
+                  <label>Cookie 文件路径（在「X 点赞同步」页管理）</label>
+                  <input
+                    className="field mono"
+                    value={settings.x_likes?.cookies_file || 'sessions/x_cookies.txt'}
+                    onChange={(e) => patchXLikes('cookies_file', e.target.value)}
+                    placeholder="sessions/x_cookies.txt"
+                  />
+                </div>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginBottom: 12, fontSize: 12 }}>
+                <label className="check-line">
+                  <input
+                    type="checkbox"
+                    className="rowcheck"
+                    checked={settings.x_likes?.video_only !== false}
+                    onChange={(e) => patchXLikes('video_only', e.target.checked)}
+                  />
+                  仅下载视频（跳过图片）
+                </label>
+                <label className="check-line">
+                  <input
+                    type="checkbox"
+                    className="rowcheck"
+                    checked={Boolean(settings.x_likes?.auto_sync_enable)}
+                    onChange={(e) => patchXLikes('auto_sync_enable', e.target.checked)}
+                  />
+                  开启定时增量同步
+                </label>
+                <label className="check-line">
+                  <input
+                    type="checkbox"
+                    className="rowcheck"
+                    checked={settings.x_likes?.archive_by_author !== false}
+                    onChange={(e) => patchXLikes('archive_by_author', e.target.checked)}
+                  />
+                  默认按 @作者归档
+                </label>
+              </div>
+              <div className="form-two">
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>定时同步间隔（分钟）</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    className="field mono"
+                    value={settings.x_likes?.auto_sync_interval_minutes ?? 120}
+                    onChange={(e) => patchXLikes('auto_sync_interval_minutes', Math.max(5, Number(e.target.value) || 120))}
+                  />
+                </div>
+                <div className="form-row" style={{ marginBottom: 0 }}>
+                  <label>每次最多拉取点赞条数（0 = 全部）</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10000}
+                    className="field mono"
+                    value={settings.x_likes?.auto_sync_max_posts ?? 80}
+                    onChange={(e) => patchXLikes('auto_sync_max_posts', Math.max(0, Number(e.target.value) || 0))}
+                  />
                 </div>
               </div>
             </div>

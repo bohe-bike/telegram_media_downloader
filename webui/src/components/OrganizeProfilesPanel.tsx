@@ -22,6 +22,7 @@ const LAYOUT_LABELS: Record<MediaRuleLayout, string> = {
   by_author: '按作者分目录',
   by_channel: '按频道分目录',
   flat: '平铺到目录',
+  peach_vault: 'Peach 智能分流',
   skip: '跳过不整理',
 }
 
@@ -106,6 +107,11 @@ function detectConflicts(rules: MediaRule[]): RuleConflict[] {
 
 function formatRuleTarget(rule: MediaRule, defaultSyncRoot: string): string {
   if (rule.layout === 'skip') return '不整理（跳过）'
+  if (rule.layout === 'peach_vault') {
+    const root = (rule.target_root || '').trim() || '(Peach 库根目录)'
+    const tag = (rule.peach_source_tag || '').trim() || '自动'
+    return `${root}/01~04 & 99 [来源:${tag}]`
+  }
   const root = (rule.target_root || '').trim() || defaultSyncRoot || '(全局同步库)'
   const sub =
     rule.sub_dir === null
@@ -277,6 +283,10 @@ export function OrganizeProfilesPanel({
       channels: nextChannels,
       target_root: (ruleDraft.target_root || '').trim(),
       pending_dir: (ruleDraft.pending_dir || '').trim(),
+      peach_source_tag: ruleDraft.layout === 'peach_vault' ? (ruleDraft.peach_source_tag || '').trim() : '',
+      peach_clean_names: ruleDraft.layout === 'peach_vault' ? ruleDraft.peach_clean_names !== false : true,
+      peach_include_images: ruleDraft.layout === 'peach_vault' ? ruleDraft.peach_include_images !== false : true,
+      peach_by_author: ruleDraft.layout === 'peach_vault' ? ruleDraft.peach_by_author !== false : true,
     }
 
     setMediaRules((prev) => {
@@ -344,6 +354,10 @@ export function OrganizeProfilesPanel({
       channels: preset.channels || [],
       target_root: preset.target_root || '',
       pending_dir: preset.pending_dir || '',
+      peach_source_tag: preset.peach_source_tag ?? '',
+      peach_clean_names: preset.peach_clean_names ?? true,
+      peach_include_images: preset.peach_include_images ?? true,
+      peach_by_author: preset.peach_by_author ?? true,
     }
     setMediaRules((prev) => [...prev, created])
     setDirty(true)
@@ -728,6 +742,60 @@ export function OrganizeProfilesPanel({
             style={{ height: 26, fontSize: 11 }}
             onClick={() =>
               quickAddPreset({
+                idHint: 'peach_tg_video',
+                name: 'Peach 直通（TG 视频/图集）',
+                kind: 'video',
+                layout: 'peach_vault',
+                sub_dir: '',
+                resolvers: [],
+                write_audio_tags: null,
+                fixed_author: '',
+                source_markers: [],
+                channels: [],
+                target_root: '/data/PeachVault',
+                pending_dir: '',
+                peach_source_tag: 'tg',
+                peach_clean_names: true,
+                peach_include_images: true,
+                peach_by_author: true,
+              })
+            }
+          >
+            + Peach 直通（TG 智能分流）
+          </button>
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
+            style={{ height: 26, fontSize: 11 }}
+            onClick={() =>
+              quickAddPreset({
+                idHint: 'peach_x_video',
+                name: 'Peach 直通（X 点赞）',
+                kind: 'video',
+                layout: 'peach_vault',
+                sub_dir: '',
+                resolvers: [],
+                write_audio_tags: null,
+                fixed_author: '',
+                source_markers: [],
+                channels: ['x-likes'],
+                target_root: '/data/PeachVault',
+                pending_dir: '',
+                peach_source_tag: 'x',
+                peach_clean_names: true,
+                peach_include_images: true,
+                peach_by_author: true,
+              })
+            }
+          >
+            + Peach 直通（X 点赞）
+          </button>
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
+            style={{ height: 26, fontSize: 11 }}
+            onClick={() =>
+              quickAddPreset({
                 idHint: 'skip_audio',
                 name: '跳过音频',
                 kind: 'audio',
@@ -812,6 +880,7 @@ export function OrganizeProfilesPanel({
                   <option value="by_author">按作者分目录（子目录/作者/文件）</option>
                   <option value="by_channel">按频道分目录（子目录/频道/文件）</option>
                   <option value="flat">平铺目录（直接放进目标目录）</option>
+                  <option value="peach_vault">Peach 智能分流（直通 01~04 & 99，同卷硬链接秒移）</option>
                   <option value="skip">跳过不整理</option>
                 </select>
               </label>
@@ -823,13 +892,65 @@ export function OrganizeProfilesPanel({
                     className="field mono"
                     value={ruleDraft.target_root || ''}
                     onChange={(e) => setRuleDraft({ ...ruleDraft, target_root: e.target.value })}
-                    placeholder={defaultSyncRoot ? `留空继承全局：${defaultSyncRoot}` : '如：/vol2/1000/media/other/tg/tg-v'}
+                    placeholder={
+                      ruleDraft.layout === 'peach_vault'
+                        ? '如：/data/PeachVault'
+                        : defaultSyncRoot
+                          ? `留空继承全局：${defaultSyncRoot}`
+                          : '如：/data/asmr'
+                    }
                   />
                 </label>
               )}
             </div>
 
-            {ruleDraft.layout !== 'skip' && (
+            {ruleDraft.layout === 'peach_vault' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '10px 12px', border: '1px solid var(--line)', borderRadius: 8, background: 'var(--surface)' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10 }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                    <span className="muted">Peach 来源标签（决定 02_素人_社媒 子目录与自动打标）</span>
+                    <select
+                      className="field"
+                      value={ruleDraft.peach_source_tag || ''}
+                      onChange={(e) => setRuleDraft({ ...ruleDraft, peach_source_tag: e.target.value })}
+                    >
+                      <option value="tg">TG (02_素人_社媒/tg)</option>
+                      <option value="x">X / Twitter (02_素人_社媒/x)</option>
+                      <option value="youtube">YouTube / MeTube (02_素人_社媒/youtube)</option>
+                      <option value="">自动判断（无明确线索进 04_待整理_Inbox）</option>
+                    </select>
+                  </label>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, fontSize: 12 }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={ruleDraft.peach_clean_names !== false}
+                      onChange={(e) => setRuleDraft({ ...ruleDraft, peach_clean_names: e.target.checked })}
+                    />
+                    清理广告前缀与多余空格
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={ruleDraft.peach_include_images !== false}
+                      onChange={(e) => setRuleDraft({ ...ruleDraft, peach_include_images: e.target.checked })}
+                    />
+                    独立图片自动剥离到 99_图片_图集（视频配套封面随视频移动）
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={ruleDraft.peach_by_author !== false}
+                      onChange={(e) => setRuleDraft({ ...ruleDraft, peach_by_author: e.target.checked })}
+                    />
+                    按频道 / @作者建子目录（关闭则平铺）
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {ruleDraft.layout !== 'skip' && ruleDraft.layout !== 'peach_vault' && (
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
                   <span className="muted" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

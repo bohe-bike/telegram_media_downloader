@@ -4,6 +4,8 @@ import { AppShell } from './components/AppShell'
 import { DashboardPage } from './pages/DashboardPage'
 import { ResultsPage } from './pages/ResultsPage'
 import { OrganizePage } from './pages/OrganizePage'
+import { PeachPage } from './pages/PeachPage'
+import { XLikesPage } from './pages/XLikesPage'
 import { ChannelsPage } from './pages/ChannelsPage'
 import { LogsPage } from './pages/LogsPage'
 import { SettingsPage } from './pages/SettingsPage'
@@ -174,6 +176,8 @@ function AppInner() {
         } />
         <Route path="/results" element={<ResultsPage onAuthRequired={onAuthRequired} />} />
         <Route path="/organize" element={<OrganizePage onAuthRequired={onAuthRequired} onCount={setOrganizeCount} />} />
+        <Route path="/peach" element={<PeachPage onAuthRequired={onAuthRequired} />} />
+        <Route path="/x-likes" element={<XLikesPage onAuthRequired={onAuthRequired} />} />
         <Route path="/channels" element={<ChannelsPage onAuthRequired={onAuthRequired} onCount={setChannelsCount} />} />
         <Route path="/logs" element={<LogsPage onAuthRequired={onAuthRequired} />} />
         <Route path="/settings" element={<SettingsPage onAuthRequired={onAuthRequired} />} />
