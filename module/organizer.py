@@ -2576,6 +2576,30 @@ def _stat_identity_tuple(path: str) -> Optional[Tuple[int, int, int, int]]:
     return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
 
 
+def _compare_media_content_cached(
+    left: str,
+    right: str,
+    *,
+    kind: str = "video",
+    file_index: Any = None,
+) -> Tuple[bool, str]:
+    """Compare media content reusing Peach FileIndex SHA-256 cache for previews."""
+    if file_index is None:
+        return _compare_media_content(left, right, size_only=False)
+    try:
+        left_size = os.path.getsize(left)
+        right_size = os.path.getsize(right)
+        if left_size != right_size:
+            return False, ""
+        left_hash = file_index.get_sha256(Path(left), kind)
+        right_hash = file_index.get_sha256(Path(right), kind)
+        if left_hash and right_hash:
+            return left_hash == right_hash, "sha256" if left_hash == right_hash else ""
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+    return _compare_media_content(left, right, size_only=False)
+
+
 def _compare_media_content_verified(
     left: str, right: str, *, size_only: bool = False
 ) -> Tuple[bool, str, Optional[Tuple[int, int, int, int]], Optional[Tuple[int, int, int, int]]]:
@@ -3065,8 +3089,18 @@ def _finalize_peach_entry_target(
         entry["action"] = "skip"
         entry["reason"] = f"{base_reason}；文件已在目标位置" if base_reason else "文件已在目标位置"
     elif entry["conflict"]:
-        is_dup, _ = _compare_media_content(
-            entry["source"], target, size_only=False
+        peach_index = None
+        try:
+            from module.peach.service import get_service
+
+            peach_index = getattr(get_service(), "file_index", None)
+        except Exception:
+            peach_index = None
+        is_dup, _ = _compare_media_content_cached(
+            entry["source"],
+            target,
+            kind=str(entry.get("kind") or "video"),
+            file_index=peach_index,
         )
         entry["duplicate"] = is_dup
         entry["action"] = "skip"
