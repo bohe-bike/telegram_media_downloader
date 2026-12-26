@@ -1259,3 +1259,43 @@ class OrganizerTestCase(unittest.TestCase):
         self.assertFalse(os.path.exists(src2))
         self.assertTrue(os.path.exists(dst_path))
         self.assertTrue(os.path.isfile(exec_res2["results"][0]["backup"]))
+
+    def test_caption_leading_hashtag_hash_author_and_asmr_filename_prefix(self):
+        os.makedirs(os.path.join(self.sync_root, "mp4", "Nana困薯"), exist_ok=True)
+        idx = organizer._build_author_index(self.config)
+
+        # Filename "<Author>ASMR" pattern works even without captions
+        self.assertEqual(
+            "柔柔",
+            organizer._resolve_filename_author("柔柔ASMR.mp4", idx, self.config.source_markers)[0],
+        )
+        self.assertEqual(
+            "苏恩惠",
+            organizer._resolve_filename_author("苏恩惠ASMR .mp4", idx, self.config.source_markers)[0],
+        )
+        self.assertEqual(
+            "Nana困薯",
+            organizer._resolve_filename_author(
+                "困薯啦ASMR   波点灰丝 刮擦 脚尖弹丝.mp4", idx, self.config.source_markers
+            )[0],
+        )
+
+        # Leading "#Author" captions resolve brand-new authors & existing aliases, ignoring "#未知"
+        cap_cases = [
+            ("#贝拉   含住你的耳朵不松开", "贝拉"),
+            ("#小喵煮面  刺激鼓膜的深海口腔音21min", "小喵煮面"),
+            ("#小灿助眠    12.15教学亲亲", "小灿助眠"),
+            ("#柔柔ASMR    节奏拍手控制", "柔柔"),
+            ("#困薯啦    波点灰丝 刮擦", "Nana困薯"),
+            ("#一色雨   便利店小偷", "一色雨"),
+            ("#蛇蛇   魅魔姐姐的激烈舔耳", "蛇蛇"),
+            ("#richyaya鸭鸭   舌头舔墨镜", "richyaya鸭鸭"),
+            ("#抽象美味蛋黄派   指尖触发", "抽象美味蛋黄派"),
+            ("作者：#Vast3D #Vastt3D\n期数：2026.12.22", "Vast3D"),
+            ("#未知   女友 叫宝宝", ""),
+        ]
+        for caption, expected in cap_cases:
+            author, _, _ = organizer._resolve_caption_author(
+                caption, idx, self.config.source_markers
+            )
+            self.assertEqual(expected, author, f"Failed for caption: {caption}")

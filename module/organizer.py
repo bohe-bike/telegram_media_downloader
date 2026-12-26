@@ -50,6 +50,13 @@ _INVALID_AUTHORS = {
     "n/a",
     "none",
     "null",
+    "未知",
+    "无名",
+    "佚名",
+    "待定",
+    "待确认",
+    "求出处",
+    "求名",
 }
 _NOISE_TAGS = {
     "asmr",
@@ -270,7 +277,7 @@ _LEADING_INDEX_RE = re.compile(r"^(?:#?\d{1,4})(?:[.\-_、\s]+)(?=\S)")
 _LEADING_BRACKET_RE = re.compile(r"^[\[【(（]\s*([^\]】)）]{1,60})\s*[\]】)）]\s*")
 _ANY_BRACKET_RE = re.compile(r"[\[【]\s*([^\]】]{1,60})\s*[\]】]")
 _CAPTION_AUTHOR_RE = re.compile(
-    r"(?:^|[\s\n])(?:cv|作者|主播|声优|歌手|演唱|演播|画师|up主|artist|author)\s*[:：=]\s*([^\n#【\[\]|｜/]{1,50})",
+    r"(?:^|[\s\n])(?:cv|作者|主播|声优|歌手|演唱|演播|画师|up主|artist|author)\s*[:：=]\s*#?([^\s#【\[\]|｜/]{1,40}(?:[ \t]+[^\s#【\[\]|｜/]{1,30})?)",
     re.I,
 )
 _CAPTION_HASHTAG_RE = re.compile(r"#([^\s#\[\]【】()（）/]{2,40})")
@@ -1863,6 +1870,27 @@ def _resolve_filename_author(
                     return t_res, t_conf, f"{t_reason} (标签归一)"
             return resolved, conf, reason
 
+    # 6b) Leading "<Author>ASMR" filename pattern (e.g. "柔柔ASMR.mp4", "苏恩惠ASMR .mp4", "困薯啦ASMR 波点...")
+    asmr_prefix = re.match(
+        r"^([^\s\-–—_·.|/\\\[\]【】()（）#]{2,16}?)asmr(?:$|[\s\-–—_·.|])",
+        cleaned_stem,
+        re.I,
+    )
+    if asmr_prefix:
+        raw_cand = clean_author(asmr_prefix.group(1), markers)
+        if _is_valid_author(raw_cand):
+            resolved, conf, reason = _resolve_canonical(
+                raw_cand, index, 0.8, "文件名 ASMR 作者前缀"
+            )
+            if conf < 0.9:
+                unwrapped = re.sub(r"^(?:其实是|其實是|是)", "", raw_cand)
+                unwrapped = re.sub(r"[啦呀喔哦啊]+$", "", unwrapped).strip()
+                if unwrapped and unwrapped != raw_cand:
+                    u_res, u_conf, u_reason = _resolve_canonical(unwrapped, index, 0.0, "")
+                    if u_conf >= 0.9:
+                        return u_res, u_conf, f"{u_reason} (ASMR 前缀归一)"
+            return resolved, conf, reason
+
     # 7) Standard "Author - Title" prefix
     dashed = re.match(r"^(.{1,60}?)\s*[-–—]\s+\S", cleaned_stem)
     if dashed:
@@ -1931,11 +1959,21 @@ def _resolve_caption_author(
     # 2) Hashtags matching known canonical authors or aliases (high precision).
     for match in _CAPTION_HASHTAG_RE.finditer(caption):
         tag = clean_author(match.group(1), markers)
-        key = _normalize(tag).casefold()
-        if key in index.canonical:
-            return index.canonical[key], 0.95, "消息标签命中已有作者"
-        if key in index.aliases:
-            return index.aliases[key], 0.9, "消息标签命中作者别名"
+        tag_no_asmr = re.sub(r"asmr$", "", tag, flags=re.I).strip(" -_·.|")
+        candidates = [tag]
+        if tag_no_asmr and len(tag_no_asmr) >= 2 and tag_no_asmr != tag:
+            candidates.append(tag_no_asmr)
+        for cand in list(candidates):
+            unwrapped = re.sub(r"^(?:其实是|其實是|是)", "", cand)
+            unwrapped = re.sub(r"[啦呀喔哦啊]+$", "", unwrapped).strip()
+            if unwrapped and len(unwrapped) >= 2 and unwrapped != cand:
+                candidates.append(unwrapped)
+        for cand in candidates:
+            key = _normalize(cand).casefold()
+            if key in index.canonical:
+                return index.canonical[key], 0.95, "消息标签命中已有作者"
+            if key in index.aliases:
+                return index.aliases[key], 0.9, "消息标签命中作者别名"
 
     # 3) Known authors / aliases appearing as bounded tokens in the caption.
     lookup: List[Tuple[str, str, float, str]] = []
@@ -1962,6 +2000,17 @@ def _resolve_caption_author(
             re.I,
         ):
             return canonical, conf, reason
+
+    # 4) Leading "#Author ..." hashtag in Telegram caption for new authors not yet in library.
+    # Skips noise tags / invalid placeholders (e.g. "#未知", "#ASMR").
+    lead_tag_match = re.match(r"^\s*#([^\s#\[\]【】()（）/]{2,30})(?:$|\s)", caption)
+    if lead_tag_match:
+        tag = clean_author(lead_tag_match.group(1), markers)
+        tag_no_asmr = re.sub(r"asmr$", "", tag, flags=re.I).strip(" -_·.|")
+        if tag_no_asmr and len(tag_no_asmr) >= 2:
+            tag = tag_no_asmr
+        if _is_valid_author(tag):
+            return _resolve_canonical(tag, index, 0.85, "消息首行标签作者")
 
     return "", 0.0, ""
 
