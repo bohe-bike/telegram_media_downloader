@@ -1160,6 +1160,7 @@ class OrganizerTestCase(unittest.TestCase):
             "Angel",
             "温舒蕾",
             "兔儿星",
+            "小一熟了",
             "Ku100",
         ):
             os.makedirs(os.path.join(self.sync_root, "mp4", name), exist_ok=True)
@@ -1184,6 +1185,7 @@ class OrganizerTestCase(unittest.TestCase):
             ("4245 - Angel闭上眼睛，很快就能睡着.mp4", "Angel"),
             ("温舒蕾ASMR剧情.mp4", "温舒蕾"),
             ("兔儿星黑色qq服 .mp4", "兔儿星"),
+            ("超火：小一熟了《上门回收》.mp4", "小一熟了"),
         ]
         for filename, expected in cases:
             author, _, _ = organizer._resolve_filename_author(

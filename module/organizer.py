@@ -1741,7 +1741,7 @@ def _match_existing_author(
             # 4) Mid-string bounded token (require >=2 CJK or >=3 Latin to avoid false positives)
             if (is_latin_only and len(pat) >= 3) or (not is_latin_only and len(pat) >= 2):
                 if re.search(
-                    r"(?:^|[\s\-–—_·.|#\[【(（])" + name + r"(?:$|[\s\-–—_·.|\]】)）])",
+                    r"(?:^|[\s\-–—_·.|#\[【(（:：《])" + name + r"(?:$|[\s\-–—_·.|\]】)）:：《》])",
                     target_stem,
                     re.I,
                 ):
