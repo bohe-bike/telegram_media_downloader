@@ -31,19 +31,22 @@ SCAN_ACTION_METHODS: Dict[str, str] = {
     "organize": "organize",
     "clean-tags": "clean_tags",
     "cleanup": "clean_media",
+    "inbox": "scan_inbox",
 }
 
 _auth_checker: Optional[Callable[[], bool]] = None
 
 try:
-    from flask import Blueprint, current_app, jsonify, request
+    from flask import Blueprint, Response, current_app, jsonify, request, send_file
 
     HAS_FLASK = True
 except ImportError:  # pragma: no cover - 无 Flask 环境仅保留纯 Python 辅助函数
     Blueprint = None  # type: ignore[assignment]
+    Response = None  # type: ignore[assignment]
     current_app = None  # type: ignore[assignment]
     jsonify = None  # type: ignore[assignment]
     request = None  # type: ignore[assignment]
+    send_file = None  # type: ignore[assignment]
     HAS_FLASK = False
 
 
@@ -336,6 +339,93 @@ if HAS_FLASK:
     def rules_save() -> Any:
         body = _read_json_body()
         return jsonify(get_service().save_rules(body))
+
+    def _valid_inbox_id(item_id: str) -> bool:
+        return bool(item_id) and len(item_id) <= 40 and all(c in "0123456789abcdef" for c in item_id)
+
+    @peach_bp.route("/inbox/scan", methods=["POST"])
+    @_json_errors
+    def inbox_scan() -> Any:
+        payload, code = dispatch_scan_action(get_service(), "inbox", _read_json_body())
+        return jsonify(payload), code
+
+    @peach_bp.route("/inbox/groups", methods=["GET"])
+    @_json_errors
+    def inbox_groups() -> Any:
+        view = request.args.get("view", "dir")
+        dir_filter = request.args.get("dir", "")
+        status_filter = request.args.get("status", "")
+        try:
+            sample_seed = max(0, int(request.args.get("sample_seed", "0") or 0))
+        except ValueError:
+            sample_seed = 0
+        return jsonify(
+            get_service().get_inbox_groups(
+                view=view,
+                dir_filter=dir_filter,
+                status_filter=status_filter,
+                sample_seed=sample_seed,
+            )
+        )
+
+    @peach_bp.route("/inbox/items", methods=["GET"])
+    @_json_errors
+    def inbox_items() -> Any:
+        offset, limit = parse_pagination_args(
+            request.args.get("offset"),
+            request.args.get("limit"),
+        )
+        return jsonify(
+            get_service().get_inbox_items(
+                view=request.args.get("view", "dir"),
+                dir_filter=request.args.get("dir", ""),
+                group_key=request.args.get("group_key", ""),
+                status_filter=request.args.get("status", ""),
+                offset=offset,
+                limit=limit,
+            )
+        )
+
+    @peach_bp.route("/inbox/items/<item_id>/thumbnail", methods=["GET"])
+    @_json_errors
+    def inbox_item_thumbnail(item_id: str) -> Any:
+        if not _valid_inbox_id(item_id):
+            return jsonify({"error": "非法条目 ID"}), 400
+        try:
+            slot = max(0, min(int(request.args.get("slot", "0") or 0), 2))
+        except ValueError:
+            slot = 0
+        thumb = get_service().get_inbox_item_thumbnail(item_id, slot=slot)
+        if thumb is None:
+            return jsonify({"error": "无法生成缩略图"}), 404
+        return Response(thumb[0], mimetype=thumb[1])
+
+    @peach_bp.route("/inbox/items/<item_id>/preview", methods=["GET"])
+    @_json_errors
+    def inbox_item_preview(item_id: str) -> Any:
+        if not _valid_inbox_id(item_id):
+            return jsonify({"error": "非法条目 ID"}), 400
+        file_path = get_service().get_inbox_item_video_path(item_id)
+        return send_file(str(file_path), conditional=True)
+
+    @peach_bp.route("/inbox/draft", methods=["POST"])
+    @_json_errors
+    def inbox_draft() -> Any:
+        return jsonify(get_service().save_inbox_draft(_read_json_body()))
+
+    @peach_bp.route("/inbox/preview", methods=["POST"])
+    @_json_errors
+    def inbox_preview() -> Any:
+        return jsonify(get_service().preview_inbox(_read_json_body()))
+
+    @peach_bp.route("/inbox/execute", methods=["POST"])
+    @_json_errors
+    def inbox_execute() -> Any:
+        _read_json_body()
+        return jsonify({
+            "error": "当前为 P0-A 只读分拣阶段，尚未启用媒体移动；请先核对分组效果后进入 P0-B。",
+            "execution_enabled": False,
+        }), 501
 else:  # pragma: no cover - 无 Flask 环境
     peach_bp = None  # type: ignore[assignment]
 

@@ -14,7 +14,7 @@ import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 
 from .classifier import (
@@ -28,6 +28,19 @@ from .classifier import (
 from .cleanup import Cleanup, GRACE, RETENTION, duplicate_analysis
 from .config import PeachConfig, resolve_mounts
 from .file_index import FileIndex
+from .inbox import (
+    VALID_ANIME_SUBCATEGORIES,
+    VALID_TARGET_MODES,
+    VALID_VIEWS,
+    _group_key_for_item,
+    build_inbox_groups_payload,
+    extract_inbox_thumbnail,
+    resolve_group_item_ids,
+    resolve_inbox_item_file,
+    resolve_selected_item_ids,
+    scan_inbox as run_inbox_scan,
+    suggest_target_rel_path,
+)
 from .maintenance import inspect_library, peach_base_url, read_cache_report
 from .tag_cleaner import (
     load_rules,
@@ -1443,6 +1456,357 @@ class PeachService:
             if was_completed and after_state.get("status") == "completed":
                 out["already_undone"] = True
             return out
+
+    # ==================== 待整理工作台（P0-A 只读分拣） ====================
+
+    def scan_inbox(
+        self,
+        body: Dict[str, Any],
+        progress: ScanProgress | None = None,
+        *,
+        task_id: str = "",
+    ) -> Dict[str, Any]:
+        del task_id
+        progress = progress or ScanProgress()
+        target_dir = self._require_library_root()
+        force_full = bool(body.get("force_recheck", False))
+        res = run_inbox_scan(
+            target_dir,
+            file_index=self.file_index,
+            task_store=self.task_store,
+            progress=progress,
+            force_full=force_full,
+        )
+        stats = res["stats"]
+        self.record_log(
+            f"[待整理分组] 共 {stats['total_videos']} 部视频（复用 {stats['reused_items']}，"
+            f"重读NFO {stats['nfo_parsed']}，缓存命中 {stats['nfo_cache_hits']}，冲突 {stats['conflict_items']}）"
+        )
+        return {
+            "version": res["version"],
+            "stats": stats,
+            "total": stats["total_videos"],
+            "read_only": True,
+        }
+
+    def get_inbox_groups(
+        self,
+        *,
+        view: str = "dir",
+        dir_filter: str = "",
+        status_filter: str = "",
+        sample_seed: int = 0,
+    ) -> Dict[str, Any]:
+        version, updated_at, stats, items = self.task_store.load_inbox_snapshot()
+        draft = self.task_store.get_inbox_draft()
+        safe_draft = {k: v for k, v in draft.items() if k != "history"}
+        safe_draft["can_undo"] = bool(draft.get("history"))
+        return build_inbox_groups_payload(
+            items,
+            view=view,
+            dir_filter=dir_filter,
+            status_filter=status_filter,
+            draft=safe_draft,
+            version=version,
+            updated_at=updated_at,
+            stats=stats,
+            sample_seed=sample_seed,
+        )
+
+    def get_inbox_items(
+        self,
+        *,
+        view: str = "dir",
+        dir_filter: str = "",
+        group_key: str = "",
+        status_filter: str = "",
+        offset: int = 0,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        safe_view = view if view in VALID_VIEWS else "dir"
+        version, _, _, items = self.task_store.load_inbox_snapshot()
+        draft = self.task_store.get_inbox_draft()
+        selected_item_ids = resolve_selected_item_ids(items, draft)
+        excluded_items = set(str(x) for x in (draft.get("excluded_items") or []))
+        deferred_items = set(str(x) for x in (draft.get("deferred_items") or []))
+        item_overrides = dict(draft.get("item_overrides") or {})
+
+        matched: List[Dict[str, Any]] = []
+        for it in items:
+            iid = str(it["item_id"])
+            g_key, g_label, _ = _group_key_for_item(it, safe_view)
+            top = "." if str(it.get("parent_rel") or ".") == "." else str(it["parent_rel"]).split("/", 1)[0]
+            if dir_filter and dir_filter != "all" and top != dir_filter:
+                continue
+            if group_key and g_key != group_key:
+                continue
+            is_def = iid in deferred_items
+            is_conf = bool(it.get("is_conflict"))
+            is_sel = iid in selected_item_ids and iid not in excluded_items and not is_def
+            if status_filter == "conflict" and not is_conf:
+                continue
+            if status_filter == "deferred" and not is_def:
+                continue
+            if status_filter == "pending" and is_def:
+                continue
+            if status_filter == "selected" and not is_sel:
+                continue
+
+            nfo_raw = it.get("nfo") or {}
+            matched.append({
+                "item_id": iid,
+                "group_key": g_key,
+                "group_label": g_label,
+                "rel_path": it.get("rel_path", ""),
+                "parent_rel": it.get("parent_rel", "."),
+                "filename": it.get("filename", ""),
+                "size": int(it.get("size") or 0),
+                "companions": list(it.get("companions") or []),
+                "shared_companions": list(it.get("shared_companions") or []),
+                "accounts": list(it.get("accounts") or []),
+                "platform_hint": it.get("platform_hint", ""),
+                "account_notes": list(it.get("account_notes") or []),
+                "actors": list(it.get("actors") or []),
+                "nfo": {
+                    "title": nfo_raw.get("title", ""),
+                    "actors": list(nfo_raw.get("actors") or []),
+                    "tags": list(nfo_raw.get("tags") or []),
+                    "num": nfo_raw.get("num", ""),
+                    "error": nfo_raw.get("error", ""),
+                },
+                "classifier_category": it.get("classifier_category", ""),
+                "classifier_reason": it.get("classifier_reason", ""),
+                "detected_code": it.get("detected_code", ""),
+                "source_hint": dict(it.get("source_hint") or {}),
+                "conflict_reason": it.get("conflict_reason", ""),
+                "is_conflict": is_conf,
+                "is_loose": bool(it.get("is_loose")),
+                "selected": is_sel,
+                "excluded": iid in excluded_items,
+                "deferred": is_def,
+                "override": item_overrides.get(iid),
+            })
+
+        total = len(matched)
+        page = matched[offset : offset + limit]
+        return {
+            "version": version,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "items": page,
+        }
+
+    def save_inbox_draft(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(body, dict):
+            raise ValueError("草稿请求体应为 JSON 对象")
+        current = self.task_store.get_inbox_draft()
+        history = list(current.get("history") or [])
+
+        if body.get("action") == "undo":
+            if not history:
+                safe = {k: v for k, v in current.items() if k != "history"}
+                safe["can_undo"] = False
+                return {"ok": True, "undone": False, "draft": safe}
+            prev = history.pop()
+            prev["history"] = history
+            saved = self.task_store.save_inbox_draft(prev)
+            safe = {k: v for k, v in saved.items() if k != "history"}
+            safe["can_undo"] = bool(history)
+            return {"ok": True, "undone": True, "draft": safe}
+
+        version, _, _, items = self.task_store.load_inbox_snapshot()
+        valid_ids = {str(it["item_id"]) for it in items}
+
+        def _clean_choice(raw_choice: Any, fallback: Dict[str, Any]) -> Dict[str, Any]:
+            if not isinstance(raw_choice, dict):
+                return dict(fallback)
+            cat = str(raw_choice.get("category") or fallback.get("category") or "02_素人_社媒").strip()
+            if cat not in VIDEO_CATEGORIES:
+                raise ValueError(f"不支持的目标大类: {cat}")
+            mode = str(raw_choice.get("mode") or fallback.get("mode") or "keep_collection").strip()
+            if mode not in VALID_TARGET_MODES:
+                raise ValueError(f"不支持的归档模式: {mode}")
+            sub = str(raw_choice.get("subcategory") or "").strip()
+            if sub and sub not in VALID_ANIME_SUBCATEGORIES:
+                raise ValueError(f"不支持的动漫/3D 子类: {sub}")
+            for text_key in ("source", "folder_name"):
+                val = str(raw_choice.get(text_key) or "").strip()
+                if val.startswith(("/", "\\")) or ".." in val or ":" in val:
+                    raise ValueError(f"{text_key} 不能包含绝对路径或越界字符")
+            return {
+                "category": cat,
+                "mode": mode,
+                "source": str(raw_choice.get("source") or "").strip()[:64],
+                "subcategory": sub,
+                "folder_name": str(raw_choice.get("folder_name") or "").strip()[:96],
+            }
+
+        snap_prev = {k: v for k, v in current.items() if k != "history"}
+        history.append(snap_prev)
+        if len(history) > 20:
+            history = history[-20:]
+
+        prev_selected_groups = [str(g) for g in (current.get("selected_groups") or []) if isinstance(g, str) and g]
+        prev_selected_set = set(prev_selected_groups)
+        if "selected_items" in current and isinstance(current.get("selected_items"), (list, set, tuple)):
+            prev_selected_items = {str(x) for x in current["selected_items"] if x}
+        else:
+            prev_selected_items = resolve_selected_item_ids(items, current)
+
+        selected_groups = list(
+            dict.fromkeys(
+                str(g)
+                for g in (body.get("selected_groups") if "selected_groups" in body else prev_selected_groups)
+                if isinstance(g, str) and g
+            )
+        )
+        if "selected_items" in body and isinstance(body.get("selected_items"), (list, set, tuple)):
+            next_selected_items = {
+                str(x) for x in body["selected_items"] if x and (str(x) in valid_ids or not valid_ids)
+            }
+        elif "selected_groups" in body:
+            new_selected_set = set(selected_groups)
+            added_groups = [g for g in selected_groups if g not in prev_selected_set]
+            removed_groups = [g for g in prev_selected_groups if g not in new_selected_set]
+            next_selected_items = {
+                x for x in prev_selected_items if x in valid_ids or not valid_ids
+            }
+            if removed_groups:
+                removed_ids: Set[str] = set()
+                for gk in removed_groups:
+                    removed_ids |= resolve_group_item_ids(items, gk)
+                remaining_ids: Set[str] = set()
+                for gk in selected_groups:
+                    remaining_ids |= resolve_group_item_ids(items, gk)
+                next_selected_items -= (removed_ids - remaining_ids)
+            for gk in added_groups:
+                next_selected_items |= resolve_group_item_ids(items, gk)
+        else:
+            next_selected_items = {
+                x for x in prev_selected_items if x in valid_ids or not valid_ids
+            }
+
+        excluded_raw = body.get("excluded_items") if "excluded_items" in body else current.get("excluded_items") or []
+        deferred_raw = body.get("deferred_items") if "deferred_items" in body else current.get("deferred_items") or []
+        excluded_items = sorted({str(x) for x in excluded_raw if str(x) in valid_ids or not valid_ids})
+        deferred_items = sorted({str(x) for x in deferred_raw if str(x) in valid_ids or not valid_ids})
+
+        overrides_in = body.get("item_overrides") if "item_overrides" in body else current.get("item_overrides") or {}
+        clean_overrides: Dict[str, Any] = {}
+        if isinstance(overrides_in, dict):
+            for iid, raw_ov in overrides_in.items():
+                if valid_ids and str(iid) not in valid_ids:
+                    continue
+                if raw_ov is None:
+                    continue
+                clean_overrides[str(iid)] = _clean_choice(raw_ov, current.get("target_choice") or {})
+
+        new_choice = _clean_choice(
+            body.get("target_choice") if "target_choice" in body else current.get("target_choice"),
+            current.get("target_choice") or {"category": "02_素人_社媒", "mode": "split_by_account"},
+        )
+        new_draft = {
+            "version": int(body.get("version") or version or 0),
+            "selected_groups": selected_groups,
+            "selected_items": sorted(next_selected_items),
+            "excluded_items": excluded_items,
+            "deferred_items": deferred_items,
+            "item_overrides": clean_overrides,
+            "target_choice": new_choice,
+            "history": history,
+        }
+        saved = self.task_store.save_inbox_draft(new_draft)
+        safe = {k: v for k, v in saved.items() if k != "history"}
+        safe["can_undo"] = bool(history)
+        return {"ok": True, "draft": safe}
+
+    def preview_inbox(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        safe_view = str((body or {}).get("view") or "dir")
+        if safe_view not in VALID_VIEWS:
+            safe_view = "dir"
+        version, _, _, items = self.task_store.load_inbox_snapshot()
+        draft = self.task_store.get_inbox_draft()
+        selected_item_ids = resolve_selected_item_ids(items, draft)
+        excluded_items = set(str(x) for x in (draft.get("excluded_items") or []))
+        deferred_items = set(str(x) for x in (draft.get("deferred_items") or []))
+        item_overrides = dict(draft.get("item_overrides") or {})
+        base_choice = dict(draft.get("target_choice") or {})
+
+        rows: List[Dict[str, Any]] = []
+        seen_ids: Set[str] = set()
+        companion_total = 0
+        conflict_total = 0
+        digest = hashlib.sha256()
+
+        for it in items:
+            iid = str(it["item_id"])
+            if iid in seen_ids or iid in excluded_items or iid in deferred_items:
+                continue
+            has_override = iid in item_overrides
+            if iid not in selected_item_ids and not has_override:
+                continue
+            seen_ids.add(iid)
+            choice = dict(item_overrides[iid]) if has_override else base_choice
+            dst_rel, reason = suggest_target_rel_path(it, choice)
+            comps = list(it.get("companions") or [])
+            companion_total += len(comps)
+            if it.get("is_conflict"):
+                conflict_total += 1
+            digest.update(
+                f"{iid}\0{it.get('dev')}\0{it.get('ino')}\0{it.get('size')}\0{it.get('mtime_ns')}\0{dst_rel}\0".encode("utf-8")
+            )
+            rows.append({
+                "item_id": iid,
+                "src_rel": f"04_待整理_Inbox/{it.get('rel_path')}",
+                "dst_rel": dst_rel,
+                "reason": reason,
+                "companions": comps,
+                "shared_companions": list(it.get("shared_companions") or []),
+                "is_conflict": bool(it.get("is_conflict")),
+                "conflict_reason": it.get("conflict_reason", ""),
+                "move_mode": "fast",
+            })
+
+        return {
+            "version": version,
+            "preview_id": digest.hexdigest(),
+            "view": safe_view,
+            "video_count": len(rows),
+            "companion_count": companion_total,
+            "conflict_count": conflict_total,
+            "excluded_count": len(excluded_items),
+            "deferred_count": len(deferred_items),
+            "read_only": True,
+            "execution_enabled": False,
+            "notice": "当前为 P0-A 只读分拣阶段：已生成路径预览，未写入或移动任何媒体文件；确认分组效果后接入 P0-B 执行与回滚。",
+            "items": rows[:300],
+            "truncated": len(rows) > 300,
+        }
+
+    def get_inbox_item_video_path(self, item_id: str) -> Path:
+        target_dir = self._require_library_root()
+        item = self.task_store.get_inbox_item(item_id)
+        if item is None:
+            raise ValueError("待整理条目不存在或清单已更新")
+        return resolve_inbox_item_file(target_dir, item)
+
+    def get_inbox_item_thumbnail(self, item_id: str, slot: int = 0) -> Optional[Tuple[bytes, str]]:
+        target_dir = self._require_library_root()
+        item = self.task_store.get_inbox_item(item_id)
+        if item is None:
+            return None
+        file_path = resolve_inbox_item_file(target_dir, item)
+        st = file_path.stat(follow_symlinks=False)
+        return extract_inbox_thumbnail(
+            file_path,
+            self.data_dir / "inbox_thumbs",
+            dev=str(st.st_dev),
+            ino=str(st.st_ino),
+            size=int(st.st_size),
+            mtime_ns=int(st.st_mtime_ns),
+            slot=slot,
+        )
 
     def get_rules(self) -> Dict[str, Any]:
         if self.rules_path.exists():

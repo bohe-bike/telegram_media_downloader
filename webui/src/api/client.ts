@@ -33,6 +33,11 @@ import type {
   OrganizeRules,
   OrganizeRuleType,
   PeachCategory,
+  PeachInboxDraft,
+  PeachInboxGroupsResponse,
+  PeachInboxItemsResponse,
+  PeachInboxPreviewResponse,
+  PeachInboxView,
   PeachMaintenancePayload,
   PeachPreviewItemsResponse,
   PeachStatusPayload,
@@ -579,6 +584,80 @@ export const api = {
     const data = await res.json()
     if (!res.ok) throw new Error(data?.error || '保存规则失败')
     return data
+  },
+  // ---- Peach 待整理工作台（P0-A 只读） ----
+  async scanPeachInbox(force_recheck = false): Promise<PeachTaskStarted> {
+    const res = await fetch('/api/peach/inbox/scan', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ background: true, force_recheck }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json()
+    if (!res.ok) throw new Error(data?.error || '启动待整理分组扫描失败')
+    return data as PeachTaskStarted
+  },
+  getPeachInboxGroups(params: {
+    view: PeachInboxView
+    dir?: string
+    status?: string
+    sample_seed?: number
+  }): Promise<PeachInboxGroupsResponse> {
+    const qs = new URLSearchParams({ view: params.view })
+    if (params.dir) qs.set('dir', params.dir)
+    if (params.status) qs.set('status', params.status)
+    if (params.sample_seed) qs.set('sample_seed', String(params.sample_seed))
+    return request<PeachInboxGroupsResponse>(`/api/peach/inbox/groups?${qs.toString()}`)
+  },
+  getPeachInboxItems(params: {
+    view: PeachInboxView
+    dir?: string
+    group_key?: string
+    status?: string
+    offset?: number
+    limit?: number
+  }): Promise<PeachInboxItemsResponse> {
+    const qs = new URLSearchParams({ view: params.view })
+    if (params.dir) qs.set('dir', params.dir)
+    if (params.group_key) qs.set('group_key', params.group_key)
+    if (params.status) qs.set('status', params.status)
+    qs.set('offset', String(params.offset ?? 0))
+    qs.set('limit', String(params.limit ?? 50))
+    return request<PeachInboxItemsResponse>(`/api/peach/inbox/items?${qs.toString()}`)
+  },
+  async savePeachInboxDraft(payload: Partial<PeachInboxDraft> & { action?: 'undo' }): Promise<{ ok: boolean; undone?: boolean; draft: PeachInboxDraft }> {
+    const res = await fetch('/api/peach/inbox/draft', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json()
+    if (!res.ok) throw new Error(data?.error || '保存草稿失败')
+    return data
+  },
+  async previewPeachInbox(view: PeachInboxView): Promise<PeachInboxPreviewResponse> {
+    const res = await fetch('/api/peach/inbox/preview', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ view }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json()
+    if (!res.ok) throw new Error(data?.error || '生成只读预览失败')
+    return data as PeachInboxPreviewResponse
+  },
+  peachInboxThumbnailUrl(itemId: string, slot = 0): string {
+    return `/api/peach/inbox/items/${encodeURIComponent(itemId)}/thumbnail?slot=${slot}`
+  },
+  peachInboxPreviewUrl(itemId: string): string {
+    return `/api/peach/inbox/items/${encodeURIComponent(itemId)}/preview`
   },
   // ---- X 点赞自动下载 ----
   getXLikesStatus(): Promise<XLikesSyncStatus> {

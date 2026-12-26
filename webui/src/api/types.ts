@@ -1040,3 +1040,145 @@ export interface FingerprintsResponse {
   items: FingerprintItem[]
   total: number
 }
+
+export type PeachInboxView = 'dir' | 'account' | 'collection' | 'actor' | 'loose'
+export type PeachInboxTargetMode = 'keep_collection' | 'split_by_account' | 'direct'
+
+export interface PeachInboxTargetChoice {
+  category: string
+  mode: PeachInboxTargetMode
+  source: string
+  subcategory: string
+  folder_name: string
+}
+
+export interface PeachInboxDraft {
+  version: number
+  selected_groups: string[]
+  selected_items?: string[]
+  excluded_items: string[]
+  deferred_items: string[]
+  item_overrides: Record<string, PeachInboxTargetChoice>
+  target_choice: PeachInboxTargetChoice
+  can_undo?: boolean
+  updated_at?: number
+}
+
+export interface PeachInboxDirNode {
+  key: string
+  label: string
+  count: number
+  is_loose: boolean
+}
+
+export interface PeachInboxGroup {
+  group_key: string
+  label: string
+  reason: string
+  video_count: number
+  companion_count: number
+  conflict_count: number
+  deferred_count: number
+  excluded_count: number
+  selected_count?: number
+  selected: boolean
+  dirs: string[]
+  nicknames: string[]
+  top_tags: string[]
+  suggested_category: string
+  notes: string[]
+  sample_ids: string[]
+}
+
+export interface PeachInboxGroupsResponse {
+  version: number
+  updated_at: number
+  view: PeachInboxView
+  dir_filter: string
+  status_filter: string
+  stats: Record<string, any>
+  counts: {
+    total: number
+    pending: number
+    selected: number
+    conflict: number
+    deferred: number
+    loose: number
+    excluded: number
+    override: number
+  }
+  dir_tree: PeachInboxDirNode[]
+  groups: PeachInboxGroup[]
+  draft: PeachInboxDraft
+  unknown_platform_dir: string
+}
+
+export interface PeachInboxItem {
+  item_id: string
+  group_key: string
+  group_label: string
+  rel_path: string
+  parent_rel: string
+  filename: string
+  size: number
+  companions: string[]
+  shared_companions: string[]
+  accounts: string[]
+  platform_hint: string
+  account_notes: string[]
+  actors: string[]
+  nfo: {
+    title: string
+    actors: string[]
+    tags: string[]
+    num: string
+    error: string
+  }
+  classifier_category: string
+  classifier_reason: string
+  detected_code: string
+  source_hint: Record<string, any>
+  conflict_reason: string
+  is_conflict: boolean
+  is_loose: boolean
+  selected: boolean
+  excluded: boolean
+  deferred: boolean
+  override?: PeachInboxTargetChoice | null
+}
+
+export interface PeachInboxItemsResponse {
+  version: number
+  total: number
+  offset: number
+  limit: number
+  items: PeachInboxItem[]
+}
+
+export interface PeachInboxPreviewItem {
+  item_id: string
+  src_rel: string
+  dst_rel: string
+  reason: string
+  companions: string[]
+  shared_companions: string[]
+  is_conflict: boolean
+  conflict_reason: string
+  move_mode: string
+}
+
+export interface PeachInboxPreviewResponse {
+  version: number
+  preview_id: string
+  view: PeachInboxView
+  video_count: number
+  companion_count: number
+  conflict_count: number
+  excluded_count: number
+  deferred_count: number
+  read_only: boolean
+  execution_enabled: boolean
+  notice: string
+  items: PeachInboxPreviewItem[]
+  truncated: boolean
+}

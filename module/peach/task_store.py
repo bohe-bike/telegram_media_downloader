@@ -267,6 +267,43 @@ class TaskStore:
                 """
             )
             conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inbox_meta (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inbox_items (
+                    item_id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL DEFAULT 0,
+                    rel_path TEXT NOT NULL,
+                    parent_rel TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    dev TEXT NOT NULL DEFAULT '',
+                    ino TEXT NOT NULL DEFAULT '',
+                    size INTEGER NOT NULL DEFAULT 0,
+                    mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_items_parent ON inbox_items(parent_rel)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inbox_draft (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    version INTEGER NOT NULL DEFAULT 0,
+                    draft_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_archive_metadata_orig ON archive_metadata(original_path)"
             )
 
@@ -1584,3 +1621,133 @@ class TaskStore:
             data["manual_override"] = bool(data.get("manual_override"))
             out[data["current_path"]] = data
         return out
+
+    def save_inbox_snapshot(
+        self,
+        version: int,
+        items: List[Dict[str, Any]],
+        stats: Dict[str, Any],
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM inbox_items")
+            conn.executemany(
+                """
+                INSERT INTO inbox_items(
+                    item_id, version, rel_path, parent_rel, filename,
+                    dev, ino, size, mtime_ns, payload_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(it["item_id"]),
+                        int(version),
+                        str(it["rel_path"]),
+                        str(it.get("parent_rel") or "."),
+                        str(it.get("filename") or ""),
+                        str(it.get("dev") or ""),
+                        str(it.get("ino") or ""),
+                        int(it.get("size") or 0),
+                        int(it.get("mtime_ns") or 0),
+                        json.dumps(it, ensure_ascii=False),
+                        now,
+                    )
+                    for it in items
+                ],
+            )
+            conn.execute(
+                """
+                INSERT INTO inbox_meta(key, value_json, updated_at)
+                VALUES ('snapshot', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (json.dumps({"version": int(version), "stats": stats, "updated_at": now}, ensure_ascii=False), now),
+            )
+
+    def load_inbox_snapshot(self) -> tuple:
+        with self._lock, closing(self._connect()) as conn:
+            meta_row = conn.execute("SELECT value_json, updated_at FROM inbox_meta WHERE key = 'snapshot'").fetchone()
+            item_rows = conn.execute("SELECT payload_json FROM inbox_items ORDER BY rel_path ASC").fetchall()
+        version = 0
+        updated_at = 0.0
+        stats: Dict[str, Any] = {}
+        if meta_row:
+            try:
+                meta = json.loads(meta_row["value_json"] or "{}")
+                version = int(meta.get("version") or 0)
+                updated_at = float(meta.get("updated_at") or meta_row["updated_at"] or 0.0)
+                stats = dict(meta.get("stats") or {})
+            except ValueError:
+                pass
+        items: List[Dict[str, Any]] = []
+        for r in item_rows:
+            try:
+                data = json.loads(r["payload_json"])
+                if isinstance(data, dict):
+                    items.append(data)
+            except ValueError:
+                continue
+        return version, updated_at, stats, items
+
+    def get_inbox_item(self, item_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute("SELECT payload_json FROM inbox_items WHERE item_id = ?", (str(item_id),)).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row["payload_json"])
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+
+    def get_inbox_draft(self) -> Dict[str, Any]:
+        default: Dict[str, Any] = {
+            "version": 0,
+            "selected_groups": [],
+            "selected_items": [],
+            "excluded_items": [],
+            "deferred_items": [],
+            "item_overrides": {},
+            "target_choice": {
+                "category": "02_素人_社媒",
+                "mode": "split_by_account",
+                "source": "",
+                "subcategory": "",
+                "folder_name": "",
+            },
+            "history": [],
+            "updated_at": 0.0,
+        }
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute("SELECT version, draft_json, updated_at FROM inbox_draft WHERE id = 1").fetchone()
+        if not row:
+            return default
+        try:
+            parsed = json.loads(row["draft_json"] or "{}")
+            if isinstance(parsed, dict):
+                default.update(parsed)
+                default["version"] = int(row["version"] or 0)
+                default["updated_at"] = float(row["updated_at"] or 0.0)
+        except ValueError:
+            pass
+        return default
+
+    def save_inbox_draft(self, draft: Dict[str, Any]) -> Dict[str, Any]:
+        now = time.time()
+        version = int(draft.get("version") or 0)
+        clean = dict(draft)
+        clean["updated_at"] = now
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO inbox_draft(id, version, draft_json, updated_at)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    version = excluded.version,
+                    draft_json = excluded.draft_json,
+                    updated_at = excluded.updated_at
+                """,
+                (version, json.dumps(clean, ensure_ascii=False), now),
+            )
+        return clean

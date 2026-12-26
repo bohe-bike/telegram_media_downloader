@@ -1,0 +1,969 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Peach 待整理工作台（P0-A 只读分组与草稿引擎，纯标准库）。
+
+严格约束：
+- 仅枚举 ``<library_root>/04_待整理_Inbox`` 内的普通文件（跳过隐藏目录、回收站、符号链接）。
+- P0-A 阶段对媒体目录保持零写入，绝不移动、删除、改名或补写 NFO。
+- 默认不计算视频完整哈希，NFO 通过 ``FileIndex.get_nfo_parsed()`` 按文件身份缓存复用。
+- 对外只暴露匿名 ``item_id`` 与库内相对路径，禁止暴露或接收任意绝对路径。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import stat
+import subprocess
+import threading
+import time
+import unicodedata
+import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from .classifier import (
+    ANIMATION,
+    COMPANION_EXTS,
+    IMAGE_EXTS,
+    INBOX,
+    SCRAPABLE,
+    SOCIAL,
+    VIDEO_CATEGORIES,
+    VIDEO_EXTS,
+    _sanitize_segment,
+    index_companions,
+    video_type,
+)
+from .transfer import ScanProgress
+
+UNKNOWN_PLATFORM_DIR = "其他来源"
+LOOSE_ROOT_LABEL = "根目录散件"
+
+VALID_VIEWS = ("dir", "account", "collection", "actor", "loose")
+VALID_TARGET_MODES = ("keep_collection", "split_by_account", "direct")
+VALID_ANIME_SUBCATEGORIES = ("", "MMD", "3D", "2D", "游戏动画")
+
+_IGNORE_DIR_NAMES = {"@eadir", ".peach-tidy-trash", "$recycle.bin", "system volume information"}
+
+_PURE_DIGIT_RE = re.compile(r"^\d+$")
+_GENERIC_SEQ_RE = re.compile(
+    r"^(?:img|dsc|mov|vid|mvi|dcim|clip|video|pxl|wp|screen|record|rec|file|c)[_\-\s]*\d+(?:[_\-\s]*\(\d+\))?$",
+    re.I,
+)
+_TRAILING_SEQ_RE = re.compile(
+    r"(?:[\s_\-]*[\(\[（【]\s*\d+\s*[\)\]）】]|[\s_\-]+\d{1,3})$"
+)
+_ACCOUNT_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_.\-]{2,40})")
+_DOMAIN_LIKE_RE = re.compile(
+    r"^(?:www|http|https|t\.me|twitter\.com|x\.com|[a-z0-9-]+\.(?:com|net|org|xyz|tv|cc|vip|top|site|io|me|cn|jp))$",
+    re.I,
+)
+_WATERMARK_ACCOUNTS = frozenset({"gmail", "qq", "163", "outlook", "hotmail", "telegram", "bot"})
+
+_PLATFORM_KEYWORDS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<![a-z0-9])(?:twitter|x-v|x-likes)(?![a-z0-9])|推特", re.I), "x"),
+    (re.compile(r"(?<![a-z0-9])(?:onlyfans|fansly)(?![a-z0-9])", re.I), "onlyfans"),
+    (re.compile(r"(?<![a-z0-9])(?:tg|telegram|tg-v)(?![a-z0-9])|电报", re.I), "tg"),
+    (re.compile(r"(?<![a-z0-9])(?:youtube|youtu\.be)(?![a-z0-9])|油管", re.I), "youtube"),
+)
+
+_THUMB_SEMAPHORE = threading.Semaphore(2)
+MAX_INBOX_THUMB_CACHE = 800
+
+
+def anonymous_item_id(rel_path: str) -> str:
+    norm = str(rel_path).replace("\\", "/").strip("/")
+    return hashlib.sha256(f"inbox:{norm}".encode("utf-8")).hexdigest()[:20]
+
+
+def normalize_collection_name(stem: str) -> str:
+    """仅用于分组比较的名称归一化（全半角、空格、去末尾括号/数字流水号），不修改真实文件名。"""
+    text = unicodedata.normalize("NFKC", str(stem or "")).strip()
+    if not text:
+        return ""
+    prev = None
+    while prev != text:
+        prev = text
+        text = _TRAILING_SEQ_RE.sub("", text).strip(" _-.")
+    text = re.sub(r"\s+", " ", text)
+    return text.lower()
+
+
+def is_generic_filename(stem: str) -> bool:
+    norm = unicodedata.normalize("NFKC", str(stem or "")).strip()
+    return bool(not norm or _PURE_DIGIT_RE.match(norm) or _GENERIC_SEQ_RE.match(norm))
+
+
+def _detect_platform_hint(
+    rel_parts: Tuple[str, ...],
+    meta: Optional[Dict[str, Any]],
+) -> str:
+    if meta:
+        src_tag = str(meta.get("source_tag") or "").strip().lower()
+        if src_tag in {"tg", "x", "youtube", "onlyfans"}:
+            return src_tag
+        hint_text = " ".join(
+            str(meta.get(k) or "") for k in ("channel_folder", "source_name", "extra_hint")
+        )
+        for pat, label in _PLATFORM_KEYWORDS:
+            if pat.search(hint_text):
+                return label
+    joined_dirs = " ".join(rel_parts[:-1])
+    for pat, label in _PLATFORM_KEYWORDS:
+        if pat.search(joined_dirs):
+            return label
+    return ""
+
+
+def extract_account_clues(
+    stem: str,
+    rel_parts: Tuple[str, ...],
+    meta: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[str], str, List[str]]:
+    """提取候选账号（优先下载元数据，其次稳定 ``@账号`` 结构），排除水印与孤立 ``@``。"""
+    notes: List[str] = []
+    platform = _detect_platform_hint(rel_parts, meta)
+    accounts: List[str] = []
+
+    if meta:
+        src_name = str(meta.get("source_name") or "").strip()
+        if src_name.startswith("@") and len(src_name) >= 3:
+            cleaned = src_name[1:].strip(" ._-")
+            if cleaned and not _DOMAIN_LIKE_RE.match(cleaned) and cleaned.lower() not in _WATERMARK_ACCOUNTS:
+                accounts.append(cleaned)
+
+    norm_stem = unicodedata.normalize("NFKC", stem)
+    for m in _ACCOUNT_RE.finditer(norm_stem):
+        raw_acc = m.group(1).strip(" ._-")
+        if len(raw_acc) < 2:
+            continue
+        if _DOMAIN_LIKE_RE.match(raw_acc) or raw_acc.lower() in _WATERMARK_ACCOUNTS:
+            continue
+        if raw_acc.lower() in {"com", "net", "org"} or _PURE_DIGIT_RE.match(raw_acc):
+            continue
+        if raw_acc not in accounts:
+            accounts.append(raw_acc)
+
+    # 检测同 stem 内是否含多个 @账号 线索
+    if len(accounts) > 1:
+        notes.append(f"含多个候选账号（{' / '.join('@' + a for a in accounts[:3])}），待人工确认")
+    elif accounts and not platform:
+        notes.append("仅在文件名发现 @账号，未确认所属平台（按原目录隔离，不推断为 X）")
+    return accounts, platform, notes
+
+
+def _parse_nfo_xml(nfo_path: Path) -> Dict[str, Any]:
+    """只读解析同名 NFO 中的标题、演员、标签与已有编号，损坏 XML 返回错误信息而不抛异常。"""
+    result: Dict[str, Any] = {
+        "title": "",
+        "actors": [],
+        "tags": [],
+        "num": "",
+        "error": "",
+    }
+    try:
+        raw = nfo_path.read_text(encoding="utf-8-sig", errors="replace")
+        root = ET.fromstring(raw)
+    except (OSError, ET.ParseError) as exc:
+        result["error"] = f"NFO 解析失败: {type(exc).__name__}"
+        return result
+
+    title = (root.findtext("title") or "").strip()
+    result["title"] = title[:160]
+
+    actors: List[str] = []
+    for actor_el in root.findall("actor"):
+        name = (actor_el.findtext("name") or "").strip()
+        if name and name not in actors:
+            actors.append(name)
+    result["actors"] = actors[:20]
+
+    tags: List[str] = []
+    for tag_name in ("tag", "genre"):
+        for el in root.findall(tag_name):
+            val = (el.text or "").strip()
+            if val and val not in tags:
+                tags.append(val)
+    result["tags"] = tags[:30]
+
+    num = (
+        root.findtext("num")
+        or root.findtext("id")
+        or ""
+    ).strip()
+    if not num:
+        for uid_el in root.findall("uniqueid"):
+            val = (uid_el.text or "").strip()
+            if val:
+                num = val
+                break
+    result["num"] = num[:64]
+    return result
+
+
+def read_nfo_clues(
+    nfo_path: Path,
+    *,
+    file_index: Any = None,
+    progress: ScanProgress | None = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """读取 NFO 线索并优先命中 FileIndex 缓存；返回 ``(data, cache_hit)``。"""
+    before_hits = int(getattr(progress, "cache_hits", 0) or 0) if progress is not None else 0
+    if file_index is not None and hasattr(file_index, "get_nfo_parsed"):
+        try:
+            data = file_index.get_nfo_parsed(nfo_path, _parse_nfo_xml, progress=progress)
+            after_hits = int(getattr(progress, "cache_hits", 0) or 0) if progress is not None else 0
+            return dict(data), (after_hits > before_hits)
+        except Exception:
+            pass
+    return _parse_nfo_xml(nfo_path), False
+
+
+def _top_dir_of(parent_rel: str) -> str:
+    if not parent_rel or parent_rel == ".":
+        return "."
+    return parent_rel.replace("\\", "/").split("/", 1)[0]
+
+
+def _extract_nickname_prefix(stem: str, account: str) -> str:
+    """尝试提取 `@账号` 前的稳定昵称片段，用于提示同账号多昵称不一致。"""
+    norm = unicodedata.normalize("NFKC", stem)
+    idx = norm.lower().find(f"@{account.lower()}")
+    if idx <= 0:
+        return ""
+    prefix = norm[:idx].strip(" _-·|,，[]()【】（）")
+    if len(prefix) > 32:
+        prefix = prefix[-32:].strip()
+    return prefix
+
+
+def scan_inbox(
+    library_root: Path,
+    *,
+    file_index: Any = None,
+    task_store: Any = None,
+    progress: ScanProgress | None = None,
+    force_full: bool = False,
+) -> Dict[str, Any]:
+    """只读枚举 ``04_待整理_Inbox``，生成分组清单与统计并保存至 SQLite。"""
+    t0 = time.monotonic()
+    progress = progress or ScanProgress()
+    progress.stage = "扫描待整理目录"
+    lib_root = library_root.resolve()
+    inbox_root = lib_root / INBOX
+    stats: Dict[str, Any] = {
+        "scanned_dirs": 0,
+        "total_videos": 0,
+        "loose_videos": 0,
+        "reused_items": 0,
+        "changed_items": 0,
+        "removed_items": 0,
+        "nfo_parsed": 0,
+        "nfo_cache_hits": 0,
+        "video_hash_bytes": 0,
+        "conflict_items": 0,
+        "shared_companion_items": 0,
+        "elapsed_ms": 0,
+    }
+    if not inbox_root.is_dir() or inbox_root.is_symlink():
+        version = int(time.time() * 1000)
+        if task_store is not None and hasattr(task_store, "save_inbox_snapshot"):
+            task_store.save_inbox_snapshot(version, [], stats)
+        return {"version": version, "stats": stats, "items": []}
+
+    prev_items_by_rel: Dict[str, Dict[str, Any]] = {}
+    if not force_full and task_store is not None and hasattr(task_store, "load_inbox_snapshot"):
+        try:
+            _, _, _, prev_list = task_store.load_inbox_snapshot()
+            for row in prev_list:
+                prev_items_by_rel[str(row["rel_path"])] = row
+        except Exception:
+            prev_items_by_rel = {}
+
+    archive_meta: Dict[str, Dict[str, Any]] = {}
+    if task_store is not None and hasattr(task_store, "list_archive_metadata"):
+        try:
+            raw_meta = task_store.list_archive_metadata() or {}
+            for k, v in raw_meta.items():
+                try:
+                    archive_meta[str(Path(k).resolve())] = v
+                except OSError:
+                    archive_meta[str(k)] = v
+        except Exception:
+            archive_meta = {}
+
+    items: List[Dict[str, Any]] = []
+    seen_rels: Set[str] = set()
+
+    for dirpath, dirnames, filenames in os.walk(inbox_root, followlinks=False):
+        progress.check_cancelled()
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and d.lower() not in _IGNORE_DIR_NAMES
+        )
+        parent = Path(dirpath)
+        if parent.is_symlink():
+            dirnames[:] = []
+            continue
+        try:
+            if parent.resolve(strict=True) != parent:
+                dirnames[:] = []
+                continue
+        except OSError:
+            dirnames[:] = []
+            continue
+        stats["scanned_dirs"] += 1
+        progress.directories += 1
+
+        files: List[Path] = []
+        for name in sorted(filenames):
+            if name.startswith("."):
+                continue
+            cand = parent / name
+            try:
+                st = cand.stat(follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if cand.resolve(strict=True) != cand:
+                    continue
+            except OSError:
+                continue
+            files.append(cand)
+
+        videos = [f for f in files if f.suffix.lower() in VIDEO_EXTS]
+        if not videos:
+            continue
+        non_videos = [f for f in files if f.suffix.lower() not in VIDEO_EXTS]
+        stem_counts = Counter(v.stem.lower() for v in videos)
+        comp_map = index_companions(videos, non_videos)
+
+        # 检测被多个主视频共同认领的旁车文件（同名多格式等情况）
+        comp_claimants: Dict[Path, List[str]] = defaultdict(list)
+        for v in videos:
+            for cp in comp_map.get(v.stem.lower(), []):
+                comp_claimants[cp].append(v.name)
+
+        rel_parent_path = parent.relative_to(inbox_root)
+        parent_rel = "." if not rel_parent_path.parts else str(rel_parent_path).replace("\\", "/")
+        is_loose = parent_rel == "."
+
+        for video in videos:
+            progress.check_cancelled()
+            progress.files += 1
+            rel_path = str(video.relative_to(inbox_root)).replace("\\", "/")
+            seen_rels.add(rel_path)
+            item_id = anonymous_item_id(rel_path)
+            v_st = video.stat(follow_symlinks=False)
+
+            all_comps = comp_map.get(video.stem.lower(), [])
+            exclusive_comps: List[str] = []
+            shared_comps: List[str] = []
+            for cp in all_comps:
+                cp_rel = str(cp.relative_to(inbox_root)).replace("\\", "/")
+                if stem_counts[video.stem.lower()] > 1 or len(comp_claimants.get(cp, ())) > 1:
+                    shared_comps.append(cp_rel)
+                else:
+                    exclusive_comps.append(cp_rel)
+            if shared_comps:
+                stats["shared_companion_items"] += 1
+
+            # 检查同名 NFO 文件状态（用于判断能否直接复用缓存）
+            nfo_path: Optional[Path] = None
+            for cp in all_comps:
+                if cp.suffix.lower() == ".nfo" and cp.stem.lower() == video.stem.lower():
+                    nfo_path = cp
+                    break
+            nfo_sig = ""
+            if nfo_path is not None:
+                try:
+                    nst = nfo_path.stat(follow_symlinks=False)
+                    nfo_sig = f"{nst.st_dev}:{nst.st_ino}:{nst.st_size}:{nst.st_mtime_ns}"
+                except OSError:
+                    nfo_sig = ""
+
+            prev = prev_items_by_rel.get(rel_path)
+            if (
+                not force_full
+                and prev is not None
+                and str(prev.get("dev")) == str(v_st.st_dev)
+                and str(prev.get("ino")) == str(v_st.st_ino)
+                and int(prev.get("size") or 0) == int(v_st.st_size)
+                and int(prev.get("mtime_ns") or 0) == int(v_st.st_mtime_ns)
+                and list(prev.get("companions") or []) == exclusive_comps
+                and list(prev.get("shared_companions") or []) == shared_comps
+                and str((prev.get("nfo") or {}).get("_sig") or "") == nfo_sig
+            ):
+                reused = dict(prev)
+                reused["item_id"] = item_id
+                items.append(reused)
+                stats["reused_items"] += 1
+                if nfo_path is not None:
+                    stats["nfo_cache_hits"] += 1
+                if reused.get("is_conflict"):
+                    stats["conflict_items"] += 1
+                if is_loose:
+                    stats["loose_videos"] += 1
+                continue
+
+            stats["changed_items"] += 1
+            nfo_data: Dict[str, Any] = {"title": "", "actors": [], "tags": [], "num": "", "error": "", "_sig": nfo_sig}
+            if nfo_path is not None:
+                parsed_nfo, hit = read_nfo_clues(nfo_path, file_index=file_index, progress=progress)
+                nfo_data.update(parsed_nfo)
+                nfo_data["_sig"] = nfo_sig
+                if hit:
+                    stats["nfo_cache_hits"] += 1
+                else:
+                    stats["nfo_parsed"] += 1
+
+            meta = archive_meta.get(str(video))
+            source_hint = {
+                "source_tag": str(meta.get("source_tag") or "") if meta else "",
+                "channel_folder": str(meta.get("channel_folder") or "") if meta else "",
+                "source_name": str(meta.get("source_name") or "") if meta else "",
+                "extra_hint": str(meta.get("extra_hint") or "") if meta else "",
+                "manual_override": bool(meta.get("manual_override")) if meta else False,
+            }
+            rel_parts = tuple(video.relative_to(inbox_root).parts)
+            accounts, platform_hint, account_notes = extract_account_clues(video.stem, rel_parts, meta)
+            extra_dirs = rel_parts[:-1]
+            if meta:
+                extra_dirs += tuple(
+                    d for d in (
+                        source_hint["source_tag"],
+                        source_hint["channel_folder"],
+                        source_hint["source_name"],
+                    ) if d
+                )
+            vt = video_type(
+                video.stem,
+                extra_dirs,
+                archived_category=INBOX,
+                extra_hint=source_hint["extra_hint"],
+            )
+            collection_key = ""
+            if not is_generic_filename(video.stem):
+                collection_key = normalize_collection_name(video.stem)
+
+            conflict_reasons: List[str] = []
+            if vt.review:
+                conflict_reasons.append(vt.reason or "存在多番号或分类冲突")
+            if len(accounts) > 1:
+                conflict_reasons.append("检测到多个候选 @账号")
+            if stem_counts[video.stem.lower()] > 1:
+                conflict_reasons.append("同目录存在同名不同格式视频")
+            if shared_comps:
+                conflict_reasons.append("存在归属不明/共用的旁车文件")
+            if nfo_data.get("error"):
+                conflict_reasons.append(str(nfo_data["error"]))
+            if vt.code and vt.category == SCRAPABLE and is_generic_filename(video.stem):
+                conflict_reasons.append("文件名疑似流水号，疑似误识别番号")
+
+            is_conflict = bool(conflict_reasons)
+            if is_conflict:
+                stats["conflict_items"] += 1
+            if is_loose:
+                stats["loose_videos"] += 1
+
+            items.append({
+                "item_id": item_id,
+                "rel_path": rel_path,
+                "parent_rel": parent_rel,
+                "filename": video.name,
+                "dev": str(v_st.st_dev),
+                "ino": str(v_st.st_ino),
+                "size": int(v_st.st_size),
+                "mtime_ns": int(v_st.st_mtime_ns),
+                "companions": exclusive_comps,
+                "shared_companions": shared_comps,
+                "accounts": accounts,
+                "platform_hint": platform_hint,
+                "account_notes": account_notes,
+                "collection_key": collection_key,
+                "actors": list(nfo_data.get("actors") or []),
+                "nfo": nfo_data,
+                "nfo_error": str(nfo_data.get("error") or ""),
+                "classifier_category": vt.category,
+                "classifier_reason": vt.reason,
+                "detected_code": vt.code,
+                "source_hint": source_hint,
+                "conflict_reason": "；".join(conflict_reasons),
+                "is_conflict": is_conflict,
+                "is_loose": is_loose,
+                "is_generic": is_generic_filename(video.stem),
+            })
+
+    stats["total_videos"] = len(items)
+    stats["removed_items"] = max(0, len(set(prev_items_by_rel.keys()) - seen_rels))
+    stats["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+
+    version = int(time.time() * 1000)
+    if task_store is not None and hasattr(task_store, "save_inbox_snapshot"):
+        task_store.save_inbox_snapshot(version, items, stats)
+    return {"version": version, "stats": stats, "items": items}
+
+
+def _select_samples(group_items: List[Dict[str, Any]], max_samples: int = 3, seed_offset: int = 0) -> List[str]:
+    """抽取首、中、尾各一部；跨多子目录时优先覆盖不同子目录。"""
+    if not group_items:
+        return []
+    ordered = sorted(group_items, key=lambda it: str(it.get("rel_path") or ""))
+    if len(ordered) <= max_samples:
+        return [str(it["item_id"]) for it in ordered]
+
+    by_dir: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for it in ordered:
+        by_dir[str(it.get("parent_rel") or ".")].append(it)
+    if len(by_dir) > 1:
+        dirs = sorted(by_dir.keys())
+        shifted_dirs = dirs[seed_offset % len(dirs) :] + dirs[: seed_offset % len(dirs)]
+        picks: List[str] = []
+        for d in shifted_dirs:
+            bucket = by_dir[d]
+            pick_idx = (seed_offset // len(dirs)) % len(bucket)
+            picks.append(str(bucket[pick_idx]["item_id"]))
+            if len(picks) >= max_samples:
+                return picks
+        for it in ordered:
+            iid = str(it["item_id"])
+            if iid not in picks:
+                picks.append(iid)
+                if len(picks) >= max_samples:
+                    break
+        return picks
+
+    n = len(ordered)
+    if seed_offset > 0:
+        indices = sorted({(seed_offset + k * max(1, n // max_samples)) % n for k in range(max_samples)})
+        while len(indices) < max_samples:
+            nxt = (indices[-1] + 1) % n
+            if nxt not in indices:
+                indices.append(nxt)
+    else:
+        indices = [0, n // 2, n - 1]
+    out: List[str] = []
+    for idx in indices:
+        iid = str(ordered[idx]["item_id"])
+        if iid not in out:
+            out.append(iid)
+    return out
+
+
+def _group_key_for_item(item: Dict[str, Any], view: str) -> Tuple[str, str, str]:
+    """返回 ``(group_key, label, reason)``。"""
+    parent_rel = str(item.get("parent_rel") or ".")
+    top_dir = _top_dir_of(parent_rel)
+    if view == "loose":
+        if item.get("is_loose"):
+            return "loose::root", LOOSE_ROOT_LABEL, "位于待整理根目录的散件视频"
+        if item.get("is_generic"):
+            return f"loose::generic::{parent_rel}", f"通用/纯数字 · {parent_rel}", "文件名疑似纯数字或 IMG 通用序号"
+        return f"loose::single::{parent_rel}", parent_rel, "按原目录浏览"
+    if view == "account":
+        accounts = list(item.get("accounts") or [])
+        if not accounts:
+            return f"acc::none::{top_dir}", f"未识别账号 · {LOOSE_ROOT_LABEL if top_dir == '.' else top_dir}", "未检测到稳定 @账号 或来源作者线索"
+        if len(accounts) > 1:
+            return f"acc::multi::{top_dir}", f"多账号待确认 · {top_dir}", "同一文件名含多个 @账号"
+        acc = accounts[0]
+        platform = str(item.get("platform_hint") or "").strip().lower()
+        scope = platform if platform else f"dir:{top_dir}"
+        scope_label = platform if platform else f"{LOOSE_ROOT_LABEL if top_dir == '.' else top_dir}（未确认平台）"
+        return f"acc::{scope}::@{acc.lower()}", f"@{acc} · {scope_label}", (
+            f"平台范围 {platform} 下按账号聚合" if platform else "未知平台按原目录隔离，防止跨平台同名误合并"
+        )
+    if view == "collection":
+        col = str(item.get("collection_key") or "").strip()
+        if not col:
+            return f"col::generic::{parent_rel}", f"通用序号 · {LOOSE_ROOT_LABEL if parent_rel == '.' else parent_rel}", "纯数字或 IMG 通用序号不参与去序号合组"
+        return f"col::{parent_rel}::{col}", f"{col} · {LOOSE_ROOT_LABEL if parent_rel == '.' else parent_rel}", "同目录内按全半角、空格及去末尾括号序号归一化"
+    if view == "actor":
+        actors = list(item.get("actors") or [])
+        if len(actors) == 1:
+            return f"actor::{top_dir}::{actors[0].lower()}", f"演员：{actors[0]} · {top_dir}", "同名 NFO 中含单个演员名（仅作聚合线索，不直接当发布账号）"
+        if len(actors) > 1:
+            return f"actor::multi::{top_dir}", f"多演员 NFO · {top_dir}", "同名 NFO 含多名演员，需结合封面判断"
+        return f"actor::none::{top_dir}", f"无演员线索 · {LOOSE_ROOT_LABEL if top_dir == '.' else top_dir}", "无可用 NFO 演员名"
+    # 默认 view == "dir"
+    if parent_rel == ".":
+        return "dir::.", LOOSE_ROOT_LABEL, "直接位于 04_待整理_Inbox 根目录"
+    return f"dir::{parent_rel}", parent_rel, "按原目录层级聚合"
+
+
+def view_for_group_key(group_key: str) -> str:
+    prefix = str(group_key or "").split("::", 1)[0]
+    if prefix == "acc":
+        return "account"
+    if prefix == "col":
+        return "collection"
+    if prefix == "actor":
+        return "actor"
+    if prefix == "loose":
+        return "loose"
+    return "dir"
+
+
+def resolve_group_item_ids(items: List[Dict[str, Any]], group_key: str) -> Set[str]:
+    target_view = view_for_group_key(group_key)
+    out: Set[str] = set()
+    for it in items:
+        if _group_key_for_item(it, target_view)[0] == group_key:
+            out.add(str(it["item_id"]))
+    return out
+
+
+def resolve_selected_item_ids(items: List[Dict[str, Any]], draft: Dict[str, Any]) -> Set[str]:
+    """返回草稿中选中的主视频 ID 集合；优先使用冻结的 ``selected_items``，兼容旧草稿的 ``selected_groups``。"""
+    if "selected_items" in draft and isinstance(draft.get("selected_items"), (list, set, tuple)):
+        return {str(x) for x in draft["selected_items"] if x}
+    selected_groups = [str(x) for x in (draft.get("selected_groups") or []) if x]
+    if not selected_groups:
+        return set()
+    out: Set[str] = set()
+    for gk in selected_groups:
+        out |= resolve_group_item_ids(items, gk)
+    return out
+
+
+def build_inbox_groups_payload(
+    items: List[Dict[str, Any]],
+    *,
+    view: str = "dir",
+    dir_filter: str = "",
+    status_filter: str = "",
+    draft: Optional[Dict[str, Any]] = None,
+    version: int = 0,
+    updated_at: float = 0.0,
+    stats: Optional[Dict[str, Any]] = None,
+    sample_seed: int = 0,
+) -> Dict[str, Any]:
+    """纯粹基于 SQLite 本地清单快照组装左侧目录树、分组列表与顶部统计（零磁盘遍历）。"""
+    safe_view = view if view in VALID_VIEWS else "dir"
+    draft_data = draft or {}
+    selected_groups = set(str(x) for x in (draft_data.get("selected_groups") or []))
+    selected_item_ids = resolve_selected_item_ids(items, draft_data)
+    excluded_items = set(str(x) for x in (draft_data.get("excluded_items") or []))
+    deferred_items = set(str(x) for x in (draft_data.get("deferred_items") or []))
+    item_overrides = dict(draft_data.get("item_overrides") or {})
+
+    # 左侧原目录树（按数量降序，根目录散件单独标记）
+    dir_counts: Counter[str] = Counter()
+    for it in items:
+        top = _top_dir_of(str(it.get("parent_rel") or "."))
+        dir_counts[top] += 1
+    dir_tree = [
+        {"key": k, "label": LOOSE_ROOT_LABEL if k == "." else k, "count": cnt, "is_loose": k == "."}
+        for k, cnt in sorted(dir_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    # 按视图先构建全量组以统计顶部四项数量（按主视频去重计数）
+    buckets: Dict[str, Dict[str, Any]] = {}
+    selected_video_ids: Set[str] = set()
+    conflict_video_ids: Set[str] = set()
+    deferred_video_ids: Set[str] = set()
+    pending_video_ids: Set[str] = set()
+
+    for it in items:
+        iid = str(it["item_id"])
+        is_def = iid in deferred_items
+        is_conf = bool(it.get("is_conflict"))
+        is_sel = iid in selected_item_ids and iid not in excluded_items and not is_def
+        if is_def:
+            deferred_video_ids.add(iid)
+        else:
+            pending_video_ids.add(iid)
+        if is_conf and not is_def:
+            conflict_video_ids.add(iid)
+
+        g_key, g_label, g_reason = _group_key_for_item(it, safe_view)
+        if is_sel:
+            selected_video_ids.add(iid)
+
+        top = _top_dir_of(str(it.get("parent_rel") or "."))
+        if dir_filter and dir_filter != "all" and top != dir_filter:
+            continue
+        if status_filter == "conflict" and not is_conf:
+            continue
+        if status_filter == "deferred" and not is_def:
+            continue
+        if status_filter == "pending" and is_def:
+            continue
+        if status_filter == "selected" and not is_sel:
+            continue
+
+        b = buckets.get(g_key)
+        if b is None:
+            b = {
+                "group_key": g_key,
+                "label": g_label,
+                "reason": g_reason,
+                "items": [],
+                "nicknames": set(),
+                "dirs": set(),
+                "tags": Counter(),
+                "suggested_categories": Counter(),
+                "companion_count": 0,
+                "conflict_count": 0,
+                "deferred_count": 0,
+                "excluded_count": 0,
+                "selected_count": 0,
+            }
+            buckets[g_key] = b
+        b["items"].append(it)
+        b["dirs"].add(str(it.get("parent_rel") or "."))
+        b["companion_count"] += len(it.get("companions") or [])
+        if is_conf:
+            b["conflict_count"] += 1
+        if is_def:
+            b["deferred_count"] += 1
+        if iid in excluded_items:
+            b["excluded_count"] += 1
+        if is_sel:
+            b["selected_count"] += 1
+        if it.get("classifier_category"):
+            b["suggested_categories"][str(it["classifier_category"])] += 1
+        for tg in (it.get("nfo") or {}).get("tags") or []:
+            b["tags"][str(tg)] += 1
+        if safe_view == "account" and len(it.get("accounts") or []) == 1:
+            nick = _extract_nickname_prefix(Path(str(it["filename"])).stem, it["accounts"][0])
+            if nick:
+                b["nicknames"].add(nick)
+
+    groups_out: List[Dict[str, Any]] = []
+    for g_key, b in buckets.items():
+        g_items = b["items"]
+        notes: List[str] = []
+        if len(b["nicknames"]) > 1:
+            notes.append(f"同账号存在 {len(b['nicknames'])} 种昵称前缀（{' / '.join(sorted(b['nicknames'])[:3])}）")
+        if b["conflict_count"] > 0:
+            notes.append(f"{b['conflict_count']} 部存在分类/账号/旁车冲突")
+        top_cat = b["suggested_categories"].most_common(1)[0][0] if b["suggested_categories"] else INBOX
+        groups_out.append({
+            "group_key": g_key,
+            "label": b["label"],
+            "reason": b["reason"],
+            "video_count": len(g_items),
+            "companion_count": b["companion_count"],
+            "conflict_count": b["conflict_count"],
+            "deferred_count": b["deferred_count"],
+            "excluded_count": b["excluded_count"],
+            "selected_count": b["selected_count"],
+            "selected": g_key in selected_groups,
+            "dirs": sorted(b["dirs"])[:8],
+            "nicknames": sorted(b["nicknames"])[:6],
+            "top_tags": [t for t, _ in b["tags"].most_common(5)],
+            "suggested_category": top_cat,
+            "notes": notes,
+            "sample_ids": _select_samples(g_items, max_samples=3, seed_offset=sample_seed),
+        })
+
+    groups_out.sort(key=lambda g: (-int(g["video_count"]), str(g["label"])))
+
+    return {
+        "version": int(version or 0),
+        "updated_at": float(updated_at or 0.0),
+        "view": safe_view,
+        "dir_filter": dir_filter,
+        "status_filter": status_filter,
+        "stats": stats or {},
+        "counts": {
+            "total": len(items),
+            "pending": len(pending_video_ids),
+            "selected": len(selected_video_ids),
+            "conflict": len(conflict_video_ids),
+            "deferred": len(deferred_video_ids),
+            "loose": sum(1 for it in items if it.get("is_loose")),
+            "excluded": len(excluded_items & {str(it["item_id"]) for it in items}),
+            "override": len(set(item_overrides.keys()) & {str(it["item_id"]) for it in items}),
+        },
+        "dir_tree": dir_tree,
+        "groups": groups_out,
+        "draft": draft_data,
+        "unknown_platform_dir": UNKNOWN_PLATFORM_DIR,
+    }
+
+
+def suggest_target_rel_path(item: Dict[str, Any], choice: Dict[str, Any]) -> Tuple[str, str]:
+    """根据用户右侧目标选择计算只读目标相对路径示例（不创建目录，不触碰磁盘）。"""
+    category = str(choice.get("category") or "").strip()
+    if category not in VIDEO_CATEGORIES:
+        category = INBOX
+    filename = str(item.get("filename") or Path(str(item.get("rel_path") or "video.mp4")).name)
+    if category == INBOX:
+        return f"{INBOX}/{item.get('rel_path')}", "保留在待整理目录"
+
+    mode = str(choice.get("mode") or "keep_collection").strip()
+    if mode not in VALID_TARGET_MODES:
+        mode = "keep_collection"
+    source_label = _sanitize_segment(str(choice.get("source") or "").strip())
+    custom_name = _sanitize_segment(str(choice.get("folder_name") or "").strip())
+    subcategory = str(choice.get("subcategory") or "").strip()
+    parent_rel = str(item.get("parent_rel") or ".")
+    top_dir = _sanitize_segment(_top_dir_of(parent_rel)) if parent_rel != "." else ""
+
+    if category == SCRAPABLE:
+        code = _sanitize_segment(str(item.get("detected_code") or custom_name or "").strip())
+        if mode == "direct":
+            folder = f"{SCRAPABLE}/{custom_name}" if custom_name else SCRAPABLE
+        elif code:
+            folder = f"{SCRAPABLE}/{code}"
+        elif top_dir:
+            folder = f"{SCRAPABLE}/{top_dir}"
+        else:
+            folder = SCRAPABLE
+        return f"{folder}/{filename}", "可刮削影视（仅建议路径，保留原文件名）"
+
+    if category == SOCIAL:
+        platform = str(item.get("platform_hint") or "").strip().lower()
+        base_source = source_label or (platform if platform else UNKNOWN_PLATFORM_DIR)
+        base_source = _sanitize_segment(base_source) or UNKNOWN_PLATFORM_DIR
+        accounts = list(item.get("accounts") or [])
+        if mode == "split_by_account" and len(accounts) == 1:
+            acc_seg = _sanitize_segment(f"@{accounts[0]}")
+            return f"{SOCIAL}/{base_source}/{acc_seg}/{filename}", f"按账号拆分（来源：{base_source}）"
+        if mode == "direct":
+            folder = f"{SOCIAL}/{base_source}"
+            if custom_name:
+                folder = f"{folder}/{custom_name}"
+            return f"{folder}/{filename}", "直接归入社媒所选目录"
+        coll = custom_name or top_dir
+        folder = f"{SOCIAL}/{base_source}/{coll}" if coll else f"{SOCIAL}/{base_source}"
+        return f"{folder}/{filename}", "保留合集归入社媒目录"
+
+    # category == ANIMATION
+    sub = _sanitize_segment(subcategory) if subcategory in VALID_ANIME_SUBCATEGORIES else ""
+    parts = [ANIMATION]
+    if sub:
+        parts.append(sub)
+    if mode != "direct":
+        coll = custom_name or top_dir
+        if coll:
+            parts.append(coll)
+    elif custom_name:
+        parts.append(custom_name)
+    return f"{'/'.join(parts)}/{filename}", "动漫 / 3D（保留原文件名）"
+
+
+def resolve_inbox_item_file(library_root: Path, item: Dict[str, Any]) -> Path:
+    """严格校验已登记条目仍位于 ``<library_root>/04_待整理_Inbox`` 内且非符号链接。"""
+    lib_root = library_root.resolve()
+    inbox_root = (lib_root / INBOX).resolve()
+    rel_text = str(item.get("rel_path") or "").replace("\\", "/")
+    if not rel_text or rel_text.startswith("/") or ".." in Path(rel_text).parts:
+        raise ValueError("条目相对路径非法")
+    candidate = inbox_root / rel_text
+    if candidate.is_symlink():
+        raise ValueError("拒绝访问符号链接")
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_relative_to(inbox_root):
+        raise ValueError("条目超出待整理目录范围")
+    st = resolved.stat(follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("目标不是普通文件")
+    return resolved
+
+
+def _prune_inbox_thumb_cache(cache_dir: Path, max_files: int = MAX_INBOX_THUMB_CACHE) -> None:
+    try:
+        entries = []
+        with os.scandir(cache_dir) as it:
+            for de in it:
+                if de.is_file() and de.name.endswith(".jpg"):
+                    try:
+                        entries.append((de.stat().st_mtime, de.path))
+                    except OSError:
+                        pass
+        if len(entries) <= max_files:
+            return
+        entries.sort(key=lambda x: x[0])
+        keep = max(100, int(max_files * 0.8))
+        for _, p in entries[: len(entries) - keep]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def extract_inbox_thumbnail(
+    file_path: Path,
+    cache_dir: Path,
+    *,
+    dev: str,
+    ino: str,
+    size: int,
+    mtime_ns: int,
+    slot: int = 0,
+) -> Optional[Tuple[bytes, str]]:
+    """按文件身份缓存并低并发抽取 320px JPEG 样图（不依赖下载计划条目 ID）。"""
+    safe_slot = max(0, min(int(slot), 2))
+    key = hashlib.sha256(
+        f"{dev}:{ino}:{size}:{mtime_ns}:{safe_slot}".encode("utf-8")
+    ).hexdigest()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"{key}.jpg"
+    if cache_path.is_file():
+        try:
+            data = cache_path.read_bytes()
+            if data:
+                return data, "image/jpeg"
+        except OSError:
+            pass
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    fallbacks = (1.5, 25.0, 90.0)
+    seek_sec = fallbacks[safe_slot]
+
+    def _run_at(ts: float) -> Optional[bytes]:
+        try:
+            with _THUMB_SEMAPHORE:
+                proc = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        f"{ts:.2f}",
+                        "-i",
+                        str(file_path),
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=320:-2",
+                        "-q:v",
+                        "6",
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "mjpeg",
+                        "pipe:1",
+                    ],
+                    capture_output=True,
+                    timeout=12,
+                    check=False,
+                )
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 200:
+                return proc.stdout
+        except Exception:
+            return None
+        return None
+
+    img = _run_at(seek_sec) or (_run_at(0.0) if seek_sec > 0 else None)
+    if not img:
+        return None
+    try:
+        tmp = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+        tmp.write_bytes(img)
+        os.replace(tmp, cache_path)
+        _prune_inbox_thumb_cache(cache_dir)
+    except OSError:
+        pass
+    return img, "image/jpeg"

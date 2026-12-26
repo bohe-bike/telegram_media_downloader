@@ -13,12 +13,13 @@ import type {
   PeachWorkbench,
 } from '../api/types'
 import { Icon } from '../components/Icon'
+import { PeachInboxTab } from '../components/PeachInboxTab'
 
 interface Props {
   onAuthRequired: () => void
 }
 
-type PeachTab = 'workbench' | 'organize' | 'cleanup' | 'tags' | 'maintenance' | 'undo'
+type PeachTab = 'workbench' | 'inbox' | 'organize' | 'cleanup' | 'tags' | 'maintenance' | 'undo'
 type PreviewSlot = 'organize' | 'cleanup:duplicate' | 'cleanup:dislike' | 'clean-tags'
 type CleanupMode = 'duplicate' | 'dislike'
 type TagFilter = 'ALL' | 'UPDATE_NFO' | 'CREATE_NFO' | 'ERROR'
@@ -69,6 +70,7 @@ const ORGANIZE_CATEGORIES: Array<{ key: string; label: string; desc: string }> =
 ]
 
 const KIND_LABELS: Record<string, string> = {
+  inbox: '待整理分组',
   organize: '归档整理',
   cleanup: '媒体清理',
   'clean-tags': '标签清洗',
@@ -93,6 +95,7 @@ function readInitialPrivacy(): boolean {
 }
 
 function kindToTab(kind?: string): PeachTab {
+  if (kind === 'inbox') return 'inbox'
   if (kind === 'organize') return 'organize'
   if (kind === 'cleanup') return 'cleanup'
   if (kind === 'clean-tags') return 'tags'
@@ -101,7 +104,7 @@ function kindToTab(kind?: string): PeachTab {
 }
 
 function mapTargetPage(target?: string): PeachTab {
-  if (target === 'workbench' || target === 'organize' || target === 'cleanup' || target === 'tags' || target === 'maintenance' || target === 'undo') {
+  if (target === 'workbench' || target === 'inbox' || target === 'organize' || target === 'cleanup' || target === 'tags' || target === 'maintenance' || target === 'undo') {
     return target
   }
   if (target === 'rules') return 'tags'
@@ -253,6 +256,7 @@ export function PeachPage({ onAuthRequired }: Props) {
   const [workbench, setWorkbench] = useState<PeachWorkbench | null>(null)
   const [activeTask, setActiveTask] = useState<PeachTaskSnapshot | null>(null)
   const [cancelRequested, setCancelRequested] = useState(false)
+  const [inboxRefreshTick, setInboxRefreshTick] = useState(0)
   const [results, setResults] = useState<Partial<Record<PreviewSlot, ResultEntry>>>({})
   const [pagedData, setPagedData] = useState<Partial<Record<PreviewSlot, PeachPreviewItemsResponse>>>({})
   const [loadingPage, setLoadingPage] = useState<PreviewSlot | null>(null)
@@ -569,7 +573,8 @@ export function PeachPage({ onAuthRequired }: Props) {
     try {
       await Promise.all([loadStatus(), loadWorkbench(), restoreTasksAndPreviews()])
       const curTab = tabRef.current
-      if (curTab === 'cleanup') await loadTrash()
+      if (curTab === 'inbox') setInboxRefreshTick((t) => t + 1)
+      else if (curTab === 'cleanup') await loadTrash()
       else if (curTab === 'maintenance') await loadMaintenance()
       else if (curTab === 'undo') await loadUndoLogs()
       else if (curTab === 'tags' && !privacyRef.current && !rulesDirty) await loadRules(false)
@@ -644,6 +649,9 @@ export function PeachPage({ onAuthRequired }: Props) {
         } else if (kind === 'maintenance') {
           setNotice({ kind: 'success', message: '馆藏维护检查已完成' })
           await loadMaintenance()
+        } else if (kind === 'inbox') {
+          setInboxRefreshTick((t) => t + 1)
+          setNotice({ kind: 'success', message: '待整理分组扫描完成' })
         } else {
           const slot: PreviewSlot | null =
             kind === 'organize'
@@ -3287,11 +3295,15 @@ export function PeachPage({ onAuthRequired }: Props) {
       {/* 全局运行中任务进度条 */}
       {renderActiveTaskBar()}
 
-      {/* 6 个子 Tab */}
+      {/* 子 Tab */}
       <nav className="subnav" aria-label="Peach 媒体库功能导航" style={{ flexWrap: 'wrap' }}>
         <button type="button" className={tab === 'workbench' ? 'subnav__btn is-active' : 'subnav__btn'} onClick={() => setTab('workbench')}>
           <Icon name="activity" size={15} />
           工作台
+        </button>
+        <button type="button" className={tab === 'inbox' ? 'subnav__btn is-active' : 'subnav__btn'} onClick={() => setTab('inbox')}>
+          <Icon name="inbox" size={15} />
+          待整理
         </button>
         <button type="button" className={tab === 'organize' ? 'subnav__btn is-active' : 'subnav__btn'} onClick={() => setTab('organize')}>
           <Icon name="folder" size={15} />
@@ -3316,6 +3328,27 @@ export function PeachPage({ onAuthRequired }: Props) {
       </nav>
 
       {tab === 'workbench' && renderWorkbenchTab()}
+      {tab === 'inbox' && (
+        <PeachInboxTab
+          privacyMode={privacyMode}
+          busy={activeTask?.status === 'running' || startingAction}
+          refreshTick={inboxRefreshTick}
+          onScanStarted={(taskId, reused) => {
+            setCancelRequested(false)
+            setActiveTask({
+              id: taskId,
+              kind: 'inbox',
+              execute: false,
+              status: 'running',
+              progress: { stage: '扫描待整理目录', directories: 0, files: 0, bytes_read: 0, cache_hits: 0 },
+              elapsed: 0,
+            })
+            setNotice({ kind: 'info', message: reused ? '已有相同扫描正在运行，已接管进度' : '已启动待整理只读分组扫描' })
+          }}
+          onNotice={(kind, message) => setNotice({ kind, message })}
+          onAuthRequired={onAuthRequired}
+        />
+      )}
       {tab === 'organize' && renderOrganizeTab()}
       {tab === 'cleanup' && renderCleanupTab()}
       {tab === 'tags' && renderTagsTab()}
