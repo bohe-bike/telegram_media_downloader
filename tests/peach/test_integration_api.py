@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Peach 服务与 Flask API 端到端集成测试（覆盖第三轮审核全部场景）。
+
+无 Flask 环境也会通过与 Blueprint 完全一致的 ``dispatch_scan_action`` + ``PeachService``
+入口实跑全部 7 组集成场景；有 Flask 时额外跑真实 ``test_client()`` HTTP 路由校验。
+"""
+
+from __future__ import annotations
+
+import csv
+import os
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+if "loguru" not in sys.modules:
+    _loguru_stub = types.ModuleType("loguru")
+
+    class _DummyLogger:
+        def add(self, *args, **kwargs):
+            return 0
+
+        def remove(self, *args, **kwargs):
+            return None
+
+        def __getattr__(self, _name):
+            return lambda *args, **kwargs: None
+
+    _loguru_stub.logger = _DummyLogger()
+    sys.modules["loguru"] = _loguru_stub
+
+ROOT = str(Path(__file__).resolve().parents[2])
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from module import history_store, organizer
+from module.peach import service as peach_service
+from module.peach.config import PeachConfig
+from module.peach.routes import (
+    HAS_FLASK,
+    dispatch_scan_action,
+    peach_bp,
+    register_auth_checker,
+)
+from module.peach.transfer import (
+    _UNDO_DEDUP_CACHE,
+    append_undo_row_dedup,
+    move_exclusive as real_move_exclusive,
+    reconcile_interrupted_moves,
+)
+
+if HAS_FLASK:
+    from flask import Flask
+
+
+class _IntegrationMixin:
+    use_flask_client = False
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.downloads = self.root / "downloads"
+        self.asmr_root = self.root / "asmr_library"
+        self.library = self.root / "PeachVault"
+        self.data_dir = self.root / "peach_data"
+        self.downloads.mkdir(parents=True)
+        self.asmr_root.mkdir(parents=True)
+        self.library.mkdir(parents=True)
+        self.data_dir.mkdir(parents=True)
+
+        self.peach_cfg = PeachConfig(
+            enable=True,
+            library_root=str(self.library),
+            external_sources_dir=str(self.downloads),
+            rollback_roots=[str(self.downloads)],
+            data_dir=str(self.data_dir),
+            mounts={
+                "/media/PeachVault": str(self.library),
+                "/media/other": str(self.downloads),
+            },
+            auto_dislike_seconds=0,
+            auto_organize_minutes=0,
+            auto_clean_tags_minutes=0,
+            maintenance_hours=0,
+        )
+        self.svc = peach_service.configure(self.peach_cfg)
+        self.svc.ensure_rules_file()
+
+        self.org_cfg = organizer.OrganizeConfig()
+        self.org_cfg.enable = True
+        self.org_cfg.sync_root = str(self.asmr_root)
+        self.org_cfg.download_root = str(self.downloads)
+        self.org_cfg.backup_dir = ".organize_backup"
+        self.org_cfg.plan_file = str(self.root / "plan.json")
+        self.org_cfg.meta_file = str(self.root / "meta.json")
+        self.org_cfg.rules_file = str(self.root / "rules.json")
+        self.org_cfg.scan_download_root = True
+        self.org_cfg.scan_library_roots = True
+        self.org_cfg.auto_learn_aliases = False
+        self.org_cfg.media_rules.append(
+            organizer.normalize_media_rule(
+                {
+                    "id": "peach_tg",
+                    "name": "Peach TG",
+                    "kind": "video",
+                    "layout": "peach_vault",
+                    "channels": ["TGChan"],
+                    "target_root": str(self.library),
+                    "peach_source_tag": "tg",
+                    "peach_clean_names": True,
+                    "peach_include_images": True,
+                    "peach_by_author": True,
+                }
+            )
+        )
+        history_store.configure(str(self.root / "history.db"))
+        organizer.configure(self.org_cfg)
+        organizer.reset()
+
+        self.client = None
+        if self.use_flask_client and HAS_FLASK:
+            register_auth_checker(lambda: True)
+            app = Flask(__name__)
+            app.config["TESTING"] = True
+            app.config["LOGIN_DISABLED"] = True
+            app.register_blueprint(peach_bp)
+            self.client = app.test_client()
+
+    def tearDown(self) -> None:
+        if self.use_flask_client and HAS_FLASK:
+            register_auth_checker(None)
+        organizer.reset()
+        peach_service.reset()
+        history_store.close()
+        self.tmp.cleanup()
+
+    def _touch(self, path: Path, content: bytes = b"data") -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+    def _post_action(self, kind: str, payload: dict) -> tuple[dict, int]:
+        if self.client is not None:
+            resp = self.client.post(f"/api/peach/{kind}", json=payload)
+            return resp.get_json(), resp.status_code
+        return dispatch_scan_action(self.svc, kind, payload)
+
+    def _get_undo_logs(self) -> dict:
+        if self.client is not None:
+            resp = self.client.get("/api/peach/undo-logs")
+            self.assertEqual(resp.status_code, 200)
+            return resp.get_json()
+        return self.svc.get_undo_logs()
+
+    def _post_undo(self, log_name: str) -> tuple[dict, int]:
+        if self.client is not None:
+            resp = self.client.post("/api/peach/undo", json={"log_name": log_name})
+            return resp.get_json(), resp.status_code
+        result = self.svc.run_undo_log(log_name)
+        return result, (409 if result.get("batch_running") else 200)
+
+    def _poll_task(self, task_id: str, timeout: float = 5.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.client is not None:
+                resp = self.client.get(f"/api/peach/tasks/{task_id}")
+                self.assertEqual(resp.status_code, 200)
+                data = resp.get_json()
+            else:
+                data = self.svc.get_task_snapshot(task_id)
+                self.assertIsNotNone(data)
+            if data.get("status") in {"completed", "failed", "cancelled"}:
+                return data
+            time.sleep(0.05)
+        self.fail(f"task {task_id} timed out")
+
+    def test_all_background_preview_endpoints_including_review_codes(self) -> None:
+        (self.downloads / "TGChan").mkdir(parents=True, exist_ok=True)
+        self._touch(self.downloads / "TGChan" / "sample.mp4", b"video-sample")
+        self._touch(self.library / "02_素人_社媒" / "tg" / "SSIS-123.mp4", b"needs-review")
+
+        for kind, payload in (
+            ("organize", {"background": True, "execute": False}),
+            ("cleanup", {"background": True, "execute": False, "mode": "duplicate"}),
+            ("clean-tags", {"background": True, "execute": False}),
+            ("organize", {"background": True, "execute": False, "review_codes": True}),
+        ):
+            with self.subTest(kind=kind, payload=payload):
+                body, code = self._post_action(kind, payload)
+                self.assertEqual(code, 202, body)
+                done = self._poll_task(body["task_id"])
+                self.assertEqual(done["status"], "completed", done)
+
+        review_body, review_code = self._post_action(
+            "organize", {"background": True, "execute": False, "review_codes": True}
+        )
+        self.assertEqual(review_code, 202)
+        review_done = self._poll_task(review_body["task_id"])
+        self.assertEqual(review_done["result"]["candidate_videos"], 1)
+
+    def test_running_batch_rejects_undo_until_completed(self) -> None:
+        v1 = self._touch(self.downloads / "TGChan" / "first.mp4", b"first-bytes")
+        v2 = self._touch(self.downloads / "TGChan" / "second.mp4", b"second-bytes")
+        organizer.build_plan(self.org_cfg)
+
+        first_done = threading.Event()
+        allow_second = threading.Event()
+        call_count = {"n": 0}
+
+        def _gated_move(src, dst, *args, **kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 2:
+                first_done.set()
+                allow_second.wait(timeout=5.0)
+            return real_move_exclusive(src, dst, *args, **kwargs)
+
+        with mock.patch("module.peach.transfer.move_exclusive", side_effect=_gated_move):
+            start_res = organizer.start_execute_plan(self.org_cfg)
+            self.assertTrue(start_res["started"])
+            self.assertTrue(first_done.wait(timeout=5.0))
+
+            logs_data = self._get_undo_logs()
+            self.assertEqual(len(logs_data["logs"]), 1)
+            log_name = logs_data["logs"][0]
+            self.assertEqual(logs_data["statuses"][log_name]["status"], "running")
+
+            # 执行中点击回滚 -> 必须 409 拒绝，已归档的第一个视频不动
+            mid_body, mid_code = self._post_undo(log_name)
+            self.assertEqual(mid_code, 409, mid_body)
+            self.assertTrue(mid_body["batch_running"])
+            self.assertFalse(v1.exists())
+
+            allow_second.set()
+            deadline = time.monotonic() + 5.0
+            while organizer.get_execute_status()["running"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(organizer.get_execute_status()["running"])
+
+        logs_after = self._get_undo_logs()
+        self.assertEqual(logs_after["statuses"][log_name]["status"], "ready")
+
+        body, code = self._post_undo(log_name)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["restored"], 2)
+        self.assertEqual(body["failed"], 0)
+        self.assertEqual(body["status"], "completed")
+        self.assertTrue(v1.is_file() and v2.is_file())
+
+    def test_migrated_legacy_2col_undo_csv_safety_and_journal_basename_match(self) -> None:
+        # 场景 A：无 move_journal 匹配的旧 2 列 CSV -> 拒绝自动回滚，保护新视频
+        unverified_dst = self._touch(
+            self.library / "02_素人_社媒" / "tg" / "TGChan" / "replacement.mp4",
+            b"new-video-B",
+        )
+        unverified_orig = self.downloads / "TGChan" / "replacement.mp4"
+        legacy_csv_a = self.data_dir / "undo_log_legacy_unverified.csv"
+        with legacy_csv_a.open("w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.writer(fh)
+            w.writerow(["current_path", "original_path"])
+            w.writerow([str(unverified_dst), str(unverified_orig)])
+
+        body_a, code_a = self._post_undo(legacy_csv_a.name)
+        self.assertEqual(code_a, 200)
+        self.assertEqual(body_a["restored"], 0)
+        self.assertEqual(body_a["failed"], 1)
+        self.assertEqual(body_a["status"], "needs_review")
+        self.assertTrue(unverified_dst.is_file())
+
+        # 场景 B：move_journal 记录了旧容器路径 /logs/undo_log_migrated.csv，按文件名回查并拦截替换文件
+        migrated_dst = self._touch(
+            self.library / "02_素人_社媒" / "tg" / "TGChan" / "migrated.mp4",
+            b"replaced-bytes",
+        )
+        migrated_orig = self.downloads / "TGChan" / "migrated.mp4"
+        self.svc.task_store.journal_intent(
+            "old-task",
+            1,
+            src=str(migrated_orig),
+            dst=str(migrated_dst),
+            src_dev="999",
+            src_ino="888",
+            src_size=123456,
+            src_mtime_ns=111,
+            undo_log="/logs/undo_log_migrated.csv",
+        )
+        self.svc.task_store.journal_update(
+            "old-task", 1, stage="committed", dst_dev="999", dst_ino="888"
+        )
+        legacy_csv_b = self.data_dir / "undo_log_migrated.csv"
+        with legacy_csv_b.open("w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.writer(fh)
+            w.writerow(["current_path", "original_path"])
+            w.writerow([str(migrated_dst), str(migrated_orig)])
+
+        body_b, _ = self._post_undo(legacy_csv_b.name)
+        self.assertEqual(body_b["restored"], 0)
+        self.assertEqual(body_b["failed"], 1)
+        self.assertTrue(any("身份" in e for e in body_b["errors"]))
+        self.assertTrue(migrated_dst.is_file())
+
+    def test_temporarily_missing_file_waits_for_retry_then_restores(self) -> None:
+        src = self._touch(self.downloads / "TGChan" / "flaky.mp4", b"flaky-bytes")
+        organizer.build_plan(self.org_cfg)
+        exec_res = organizer.execute_plan(self.org_cfg)
+        self.assertTrue(exec_res["ok"])
+        dst = Path(exec_res["results"][0]["target"])
+        log_name = Path(exec_res["results"][0]["backup"]).name
+
+        # 模拟文件暂时不可见
+        temp_hold = self.root / "flaky_offline.mp4"
+        os.replace(dst, temp_hold)
+        body1, _ = self._post_undo(log_name)
+        self.assertEqual(body1["restored"], 0)
+        self.assertEqual(body1["failed"], 0)
+        self.assertEqual(body1["status"], "waiting_retry")
+
+        # 恢复文件可见后再次回滚 -> 必须成功完成
+        os.replace(temp_hold, dst)
+        body2, _ = self._post_undo(log_name)
+        self.assertEqual(body2["restored"], 1)
+        self.assertEqual(body2["failed"], 0)
+        self.assertEqual(body2["status"], "completed")
+        self.assertTrue(src.is_file())
+        self.assertFalse(dst.exists())
+
+    def test_tag_clean_then_undo_restores_video_and_nfo_and_rejects_tampered_group(self) -> None:
+        # 场景 A：整理 -> 标签清洗重写 NFO（生成 .nfo.bak）-> 回滚：视频和 NFO 同步恢复，.nfo.bak 被清理
+        vid = self._touch(self.downloads / "TGChan" / "clean_me.mp4", b"clean-vid")
+        nfo = self._touch(
+            self.downloads / "TGChan" / "clean_me.nfo",
+            b"<movie><title>clean_me</title><tag>HD</tag><tag>   </tag><genre>POV</genre></movie>",
+        )
+        organizer.build_plan(self.org_cfg)
+        exec_res = organizer.execute_plan(self.org_cfg)
+        self.assertTrue(exec_res["ok"])
+        dst_vid = Path(exec_res["results"][0]["target"])
+        dst_nfo = dst_vid.with_suffix(".nfo")
+        log_name = Path(exec_res["results"][0]["backup"]).name
+
+        prev_body, prev_code = self._post_action(
+            "clean-tags",
+            {"background": True, "execute": False, "create_missing_nfo": False, "backup_nfo": True},
+        )
+        self.assertEqual(prev_code, 202)
+        prev_done = self._poll_task(prev_body["task_id"])
+        self.assertEqual(prev_done["result"]["stats"]["updated_nfo"], 1)
+        preview_id = prev_done["result"]["preview_id"]
+
+        exec_body, exec_code = self._post_action(
+            "clean-tags",
+            {
+                "background": True,
+                "execute": True,
+                "create_missing_nfo": False,
+                "backup_nfo": True,
+                "preview_id": preview_id,
+            },
+        )
+        self.assertEqual(exec_code, 202)
+        clean_done = self._poll_task(exec_body["task_id"])
+        self.assertEqual(clean_done["result"]["stats"]["updated_nfo"], 1)
+        bak_nfo = dst_nfo.with_suffix(".nfo.bak")
+        self.assertTrue(bak_nfo.is_file())
+
+        undo_body, _ = self._post_undo(log_name)
+        self.assertEqual(undo_body["restored"], 2, undo_body)
+        self.assertEqual(undo_body["failed"], 0, undo_body)
+        self.assertEqual(undo_body["status"], "completed")
+        self.assertTrue(vid.is_file() and nfo.is_file())
+        self.assertFalse(dst_vid.exists() or dst_nfo.exists() or bak_nfo.exists())
+
+        # 场景 B：NFO 被外部篡改 -> 整组拒绝回滚，避免视频与 NFO 分离
+    def test_externally_tampered_nfo_blocks_entire_video_group_rollback(self) -> None:
+        vid2 = self._touch(self.downloads / "TGChan" / "tamper.mp4", b"tamper-vid")
+        nfo2 = self._touch(self.downloads / "TGChan" / "tamper.nfo", b"<movie><tag>OK</tag></movie>")
+        organizer.build_plan(self.org_cfg)
+        exec_res2 = organizer.execute_plan(self.org_cfg)
+        self.assertTrue(exec_res2["ok"])
+        dst_vid2 = Path(exec_res2["results"][0]["target"])
+        dst_nfo2 = dst_vid2.with_suffix(".nfo")
+        log_name2 = Path(exec_res2["results"][0]["backup"]).name
+
+        dst_nfo2.write_bytes(b"<movie><tag>EXTERNALLY_MODIFIED</tag></movie>")
+        undo_body2, _ = self._post_undo(log_name2)
+        self.assertEqual(undo_body2["restored"], 0)
+        self.assertEqual(undo_body2["failed"], 1)
+        self.assertTrue(dst_vid2.is_file() and dst_nfo2.is_file())
+        self.assertFalse(vid2.exists() or nfo2.exists())
+
+    def test_crash_recovery_preserves_archive_metadata_for_review_codes(self) -> None:
+        clip = self._touch(self.downloads / "TGChan" / "clip.mp4", b"caption-code-video")
+        organizer.enqueue_downloaded_file(str(clip), "TGChan", caption="SSIS-123")
+        organizer.build_plan(self.org_cfg)
+
+        with mock.patch(
+            "module.peach.transfer.append_undo_row_dedup",
+            side_effect=OSError("disk full on csv"),
+        ):
+            exec_res = organizer.execute_plan(self.org_cfg)
+        self.assertFalse(exec_res["ok"])
+        dst_clip = Path(exec_res["results"][0]["target"])
+        self.assertTrue(dst_clip.is_file())
+        self.assertEqual(dst_clip.parent.name, "01_可刮削影视")
+
+        rec = reconcile_interrupted_moves(self.svc.task_store, self.svc.file_index)
+        self.assertEqual(rec["committed"], 1)
+
+        review_body, review_code = self._post_action(
+            "organize",
+            {"background": True, "execute": False, "review_codes": True},
+        )
+        self.assertEqual(review_code, 202)
+        review_done = self._poll_task(review_body["task_id"])
+        self.assertEqual(review_done["status"], "completed")
+        self.assertEqual(review_done["result"]["candidate_videos"], 0)
+
+    def test_append_undo_row_dedup_avoids_quadratic_rereads(self) -> None:
+        _UNDO_DEDUP_CACHE.clear()
+        log_path = self.data_dir / "undo_log_perf.csv"
+        real_open = Path.open
+        read_opens = {"count": 0}
+
+        def _counting_open(path_self, mode="r", *args, **kwargs):
+            if path_self == log_path and "r" in mode:
+                read_opens["count"] += 1
+            return real_open(path_self, mode, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", _counting_open):
+            for i in range(200):
+                append_undo_row_dedup(
+                    log_path,
+                    str(self.library / f"v_{i}.mp4"),
+                    str(self.downloads / f"v_{i}.mp4"),
+                    dst_dev="1",
+                    dst_ino=str(i + 1),
+                    dst_size=100,
+                    dst_mtime_ns=200,
+                )
+        self.assertLessEqual(read_opens["count"], 1)
+
+
+class PeachServiceIntegrationTests(_IntegrationMixin, unittest.TestCase):
+    use_flask_client = False
+
+
+@unittest.skipUnless(HAS_FLASK, "flask not installed")
+class PeachFlaskBlueprintIntegrationTests(_IntegrationMixin, unittest.TestCase):
+    use_flask_client = True
+
+
+if __name__ == "__main__":
+    unittest.main()

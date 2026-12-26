@@ -4156,7 +4156,21 @@ def _execute_peach_entry(
             mtime_ns=int(planned_stat.get("mtime_ns", before_st.st_mtime_ns)),
         )
 
-        # 先持久化移动意图日志，再执行移动；写回滚 CSV 失败时保留 published 状态待恢复
+        # 先持久化移动意图日志（含分类依据），再执行移动；写回滚 CSV 失败时保留 published 状态待恢复
+        archive_meta_payload = (
+            {
+                "source_tag": str(entry.get("peach_source_tag") or ""),
+                "channel_folder": str(entry.get("channel_folder") or ""),
+                "source_name": str(entry.get("peach_source_name") or ""),
+                "extra_hint": str(entry.get("peach_extra_hint") or ""),
+                "detected_code": str(entry.get("peach_code") or ""),
+                "category": str(entry.get("peach_category") or ""),
+                "reason": str(entry.get("peach_base_reason") or entry.get("reason") or ""),
+                "manual_override": bool(entry.get("peach_manual_override")),
+            }
+            if entry.get("kind") == "video"
+            else None
+        )
         seq = svc.task_store.next_journal_seq(journal_task_id)
         try:
             svc.task_store.journal_intent(
@@ -4169,6 +4183,7 @@ def _execute_peach_entry(
                 src_size=int(before_st.st_size),
                 src_mtime_ns=int(before_st.st_mtime_ns),
                 undo_log=str(undo_log_path),
+                meta=archive_meta_payload,
             )
         except Exception as exc:
             entry["status"] = "failed"
@@ -4635,6 +4650,52 @@ def _execute_entry(
     return entry
 
 
+def _peach_undo_log_for_batch(backup_root: str) -> Optional[Path]:
+    try:
+        from module.peach.service import get_service
+
+        raw_data_dir = getattr(getattr(get_service(), "config", None), "data_dir", "") or os.path.join(
+            "log", "peach"
+        )
+        return Path(raw_data_dir) / f"undo_log_{os.path.basename(backup_root)}.csv"
+    except Exception:
+        return None
+
+
+def _begin_peach_batch(selected: List[dict], backup_root: str) -> Optional[Path]:
+    if not any(item.get("rule_layout") == "peach_vault" for item in selected):
+        return None
+    undo_log_path = _peach_undo_log_for_batch(backup_root)
+    if undo_log_path is None:
+        return None
+    try:
+        from module.peach.transfer import mark_undo_batch_status
+
+        mark_undo_batch_status(
+            undo_log_path,
+            "running",
+            extra={"batch_id": os.path.basename(backup_root)},
+        )
+    except Exception:
+        return None
+    return undo_log_path
+
+
+def _finish_peach_batch(undo_log_path: Optional[Path]) -> None:
+    if undo_log_path is None:
+        return
+    try:
+        from module.peach.transfer import mark_undo_batch_status
+
+        if undo_log_path.is_file() and undo_log_path.stat().st_size > 0:
+            mark_undo_batch_status(undo_log_path, "ready")
+        else:
+            state_path = undo_log_path.with_name(f"{undo_log_path.name}.state.json")
+            state_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def execute_plan(
     config: Optional[OrganizeConfig] = None,
     entry_ids: Optional[List[str]] = None,
@@ -4684,16 +4745,20 @@ def execute_plan(
         }
 
     backup_root = _backup_root(config)
-    results = [
-        _execute_entry(
-            config,
-            entry,
-            backup_root,
-            conflict_policy=conflict_policy,
-            fallback_move_on_tag_error=fallback_move_on_tag_error,
-        )
-        for entry in selected
-    ]
+    peach_undo_log = _begin_peach_batch(selected, backup_root)
+    try:
+        results = [
+            _execute_entry(
+                config,
+                entry,
+                backup_root,
+                conflict_policy=conflict_policy,
+                fallback_move_on_tag_error=fallback_move_on_tag_error,
+            )
+            for entry in selected
+        ]
+    finally:
+        _finish_peach_batch(peach_undo_log)
 
     with _plan_lock:
         result_map = {entry["id"]: entry for entry in results}
@@ -4807,6 +4872,7 @@ def start_execute_plan(
 
     def _worker() -> None:
         backup_root = _backup_root(config)
+        peach_undo_log = _begin_peach_batch(selected, backup_root)
         done_sources: List[str] = []
         collected_results: List[dict] = []
         try:
@@ -4847,6 +4913,7 @@ def start_execute_plan(
                 _exec_state["ok"] = False
                 _exec_state["message"] = f"执行异常中断: {exc}"
         finally:
+            _finish_peach_batch(peach_undo_log)
             _write_backup_manifest(backup_root, collected_results)
             _prune_source_meta(config, done_sources)
             _persist_plan(config)

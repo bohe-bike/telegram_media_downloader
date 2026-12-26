@@ -319,7 +319,9 @@ if HAS_FLASK:
     @_json_errors
     def undo_route() -> Any:
         body = _read_json_body()
-        return jsonify(get_service().run_undo_log(str(body.get("log_name", ""))))
+        result = get_service().run_undo_log(str(body.get("log_name", "")))
+        status_code = 409 if result.get("batch_running") else 200
+        return jsonify(result), status_code
 
     @peach_bp.route("/rules", methods=["GET"])
     @_json_errors

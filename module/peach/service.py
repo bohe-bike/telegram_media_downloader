@@ -43,7 +43,9 @@ from .transfer import (
     ScanProgress,
     execute_plans,
     probe_move_capability,
+    read_undo_batch_status,
     reconcile_interrupted_moves,
+    review_archived_codes,
     run_undo,
 )
 
@@ -852,6 +854,7 @@ class PeachService:
                 collect_all=not execute,
                 expected_preview_id=body.get("preview_id") if execute else None,
                 metadata_provider=self._nfo_metadata_provider,
+                task_store=self.task_store,
             )
         except ValueError as exc:
             if "重新预览" in str(exc):
@@ -1346,12 +1349,8 @@ class PeachService:
         ) if self.data_dir.exists() else []
         statuses: Dict[str, Dict[str, Any]] = {}
         for name in logs:
-            state_path = self.data_dir / f"{name}.state.json"
-            if state_path.is_file():
-                try:
-                    statuses[name] = json.loads(state_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    pass
+            state = read_undo_batch_status(self.data_dir / name)
+            statuses[name] = state
         return {"logs": logs, "statuses": statuses}
 
     def run_undo_log(self, log_name: str) -> Dict[str, Any]:
@@ -1362,13 +1361,17 @@ class PeachService:
         with self.task_lock:
             self.latest_preview_path.unlink(missing_ok=True)
             log_path = self.data_dir / safe_name
-            state_path = self.data_dir / f"{safe_name}.state.json"
-            was_completed = False
-            if state_path.is_file():
-                try:
-                    was_completed = bool(json.loads(state_path.read_text(encoding="utf-8")).get("completed"))
-                except (OSError, ValueError):
-                    was_completed = False
+            before_state = read_undo_batch_status(log_path)
+            before_status = str(before_state.get("status") or "")
+            if before_status == "running":
+                return {
+                    "restored": 0,
+                    "failed": 1,
+                    "batch_running": True,
+                    "status": "running",
+                    "errors": ["该整理批次仍在执行中，请等待批次结束后再回滚"],
+                }
+            was_completed = bool(before_state.get("completed")) or before_status == "completed"
             restored, failed, errors = run_undo(
                 log_path,
                 self._fallback_source_root(),
@@ -1379,9 +1382,15 @@ class PeachService:
                 allowed_source_roots=self.allowed_rollback_roots(),
                 task_store=self.task_store,
             )
+            after_state = read_undo_batch_status(log_path)
             self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance"])
             self.record_log(f"[撤销回滚] {safe_name}: 恢复 {restored} 个，失败 {failed} 个")
-            out: Dict[str, Any] = {"restored": restored, "failed": failed, "errors": errors[:50]}
+            out: Dict[str, Any] = {
+                "restored": restored,
+                "failed": failed,
+                "status": after_state.get("status", ""),
+                "errors": errors[:50],
+            }
             if was_completed:
                 out["already_undone"] = True
             return out

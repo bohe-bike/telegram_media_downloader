@@ -249,6 +249,7 @@ def process_library_tags(
     collect_all: bool = False,
     expected_preview_id: str | None = None,
     metadata_provider: Callable[[Path], Optional[Dict[str, Any]]] | None = None,
+    task_store: Any = None,
 ) -> Dict[str, Any]:
     """扫描媒体库，清洗已有 .nfo 的标签，并可选为无 .nfo 视频创建基础 .nfo。"""
     if execute and expected_preview_id:
@@ -303,15 +304,25 @@ def process_library_tags(
             return
         create = change.action == "CREATE_NFO"
         try:
+            prev_st = None
+            if not create and path.exists():
+                prev_st = path.stat(follow_symlinks=False)
             if root is None:
                 tree = ET.parse(path)
                 root = tree.getroot()
+            created_backup = False
+            backup_path = path.with_suffix(".nfo.bak")
+            backup_st = None
             if backup_nfo and not create:
-                backup = path.with_suffix(".nfo.bak")
-                if backup.is_symlink() or (backup.exists() and not backup.is_file()):
+                if backup_path.is_symlink() or (backup_path.exists() and not backup_path.is_file()):
                     raise OSError("备份位置不是普通文件")
-                if not backup.exists():
-                    write_atomic(backup, path.read_bytes(), create=True, mode_from=path)
+                if not backup_path.exists():
+                    write_atomic(backup_path, path.read_bytes(), create=True, mode_from=path)
+                    created_backup = True
+                    try:
+                        backup_st = backup_path.stat(follow_symlinks=False)
+                    except OSError:
+                        backup_st = None
             for name in fields:
                 for el in root.findall(name):
                     root.remove(el)
@@ -319,6 +330,28 @@ def process_library_tags(
                 ET.SubElement(root, tag_field).text = tag
             _indent_xml(root)
             write_atomic(path, ET.tostring(root, encoding="utf-8", xml_declaration=True), create=create)
+            if task_store is not None and not create and prev_st is not None:
+                try:
+                    new_st = path.stat(follow_symlinks=False)
+                    task_store.record_file_mutation(
+                        path=str(path),
+                        kind="tag_clean",
+                        prev_dev=str(prev_st.st_dev),
+                        prev_ino=str(prev_st.st_ino),
+                        prev_size=int(prev_st.st_size),
+                        prev_mtime_ns=int(prev_st.st_mtime_ns),
+                        new_dev=str(new_st.st_dev),
+                        new_ino=str(new_st.st_ino),
+                        new_size=int(new_st.st_size),
+                        new_mtime_ns=int(new_st.st_mtime_ns),
+                        backup_path=str(backup_path) if created_backup else "",
+                        backup_dev=str(backup_st.st_dev) if backup_st is not None else "",
+                        backup_ino=str(backup_st.st_ino) if backup_st is not None else "",
+                        backup_size=int(backup_st.st_size) if backup_st is not None else 0,
+                        backup_mtime_ns=int(backup_st.st_mtime_ns) if backup_st is not None else 0,
+                    )
+                except Exception:
+                    pass
             if file_index is not None:
                 try:
                     file_index.record_nfo_write(path)

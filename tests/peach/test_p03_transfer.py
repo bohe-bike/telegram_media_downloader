@@ -185,12 +185,27 @@ class P03TransferTests(unittest.TestCase):
             w.writerow(["current_path", "original_path"])
             w.writerow([str(Path("/old_lib/03_动漫_3D/legacy.mp4")), str(Path("/old_src/3D/legacy.mp4"))])
 
+        # 默认安全策略：缺少文件身份信息且无 move_journal 记录的旧 2 列 CSV 必须拒绝自动回滚
+        blocked_r, blocked_f, blocked_errs = run_undo(
+            undo_csv,
+            self.sources,
+            self.library,
+            legacy_source_root=Path("/old_src"),
+            legacy_target_root=Path("/old_lib"),
+        )
+        self.assertEqual(blocked_r, 0)
+        self.assertEqual(blocked_f, 1)
+        self.assertTrue(any("人工核对" in e for e in blocked_errs))
+        self.assertTrue(dst.exists())
+
+        # 显式 allow_unverified_legacy=True 时仍支持人工确认后按旧路径映射回滚
         restored, failed, errors = run_undo(
             undo_csv,
             self.sources,
             self.library,
             legacy_source_root=Path("/old_src"),
             legacy_target_root=Path("/old_lib"),
+            allow_unverified_legacy=True,
         )
         self.assertEqual(restored, 1)
         self.assertEqual(failed, 0)

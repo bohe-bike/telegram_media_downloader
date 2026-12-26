@@ -100,12 +100,40 @@ class TaskStore:
                     stage TEXT NOT NULL,
                     undo_log TEXT NOT NULL DEFAULT '',
                     error TEXT NOT NULL DEFAULT '',
+                    meta_json TEXT NOT NULL DEFAULT '',
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (task_id, seq)
                 )
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(move_journal)").fetchall()}
+            if "meta_json" not in cols:
+                conn.execute("ALTER TABLE move_journal ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_move_journal_stage ON move_journal(stage)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS file_mutations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    prev_dev TEXT NOT NULL DEFAULT '',
+                    prev_ino TEXT NOT NULL DEFAULT '',
+                    prev_size INTEGER NOT NULL DEFAULT 0,
+                    prev_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    new_dev TEXT NOT NULL DEFAULT '',
+                    new_ino TEXT NOT NULL DEFAULT '',
+                    new_size INTEGER NOT NULL DEFAULT 0,
+                    new_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    backup_path TEXT NOT NULL DEFAULT '',
+                    backup_dev TEXT NOT NULL DEFAULT '',
+                    backup_ino TEXT NOT NULL DEFAULT '',
+                    backup_size INTEGER NOT NULL DEFAULT 0,
+                    backup_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_file_mutations_path ON file_mutations(path)")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS archive_metadata (
@@ -429,22 +457,25 @@ class TaskStore:
         src_size: int,
         src_mtime_ns: int,
         undo_log: str,
+        meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         now = time.time()
+        meta_json = json.dumps(meta, ensure_ascii=False) if meta else ""
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO move_journal(
                     task_id, seq, src, dst, src_dev, src_ino, src_size, src_mtime_ns,
-                    stage, undo_log, updated_at
+                    stage, undo_log, meta_json, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?, ?)
                 ON CONFLICT(task_id, seq) DO UPDATE SET
                     stage = 'intent',
                     error = '',
+                    meta_json = CASE WHEN excluded.meta_json != '' THEN excluded.meta_json ELSE move_journal.meta_json END,
                     updated_at = excluded.updated_at
                 """,
-                (task_id, seq, src, dst, src_dev, src_ino, src_size, src_mtime_ns, undo_log, now),
+                (task_id, seq, src, dst, src_dev, src_ino, src_size, src_mtime_ns, undo_log, meta_json, now),
             )
 
     def journal_update(
@@ -510,8 +541,16 @@ class TaskStore:
             ).fetchall()
         return {r["stage"]: r["cnt"] for r in rows}
 
-    def lookup_journal_identity(self, undo_log: str, dst: str, src: str) -> Optional[Dict[str, Any]]:
-        """Lookup recorded destination identity from move_journal for legacy 2-column undo CSVs."""
+    def lookup_journal_identity(
+        self,
+        undo_log: str,
+        dst: str,
+        src: str,
+        *,
+        raw_dst: str = "",
+        raw_src: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Lookup recorded destination identity from move_journal (supports migrated log paths & remapped dirs)."""
         with self._lock, closing(self._connect()) as conn:
             row = conn.execute(
                 """
@@ -523,7 +562,135 @@ class TaskStore:
                 """,
                 (undo_log, dst, src),
             ).fetchone()
-        return dict(row) if row else None
+            if row:
+                return dict(row)
+
+            # 迁移后容器路径可能变化（如 /logs/undo_log_x.csv -> log/peach/undo_log_x.csv），按日志文件名 + 路径回退匹配
+            log_name = Path(undo_log).name
+            dst_candidates = {d for d in (dst, raw_dst) if d}
+            src_candidates = {s for s in (src, raw_src) if s}
+            rows = conn.execute(
+                """
+                SELECT undo_log, dst, src, dst_dev, dst_ino, src_size, src_mtime_ns
+                  FROM move_journal
+                 WHERE dst_dev != '' AND dst_ino != ''
+                 ORDER BY updated_at DESC
+                """
+            ).fetchall()
+            for candidate in rows:
+                cand_log = str(candidate["undo_log"] or "")
+                if Path(cand_log).name != log_name:
+                    continue
+                if candidate["dst"] in dst_candidates and candidate["src"] in src_candidates:
+                    return {
+                        "dst_dev": candidate["dst_dev"],
+                        "dst_ino": candidate["dst_ino"],
+                        "src_size": candidate["src_size"],
+                        "src_mtime_ns": candidate["src_mtime_ns"],
+                    }
+        return None
+
+    def record_file_mutation(
+        self,
+        *,
+        path: str,
+        kind: str,
+        prev_dev: str,
+        prev_ino: str,
+        prev_size: int,
+        prev_mtime_ns: int,
+        new_dev: str,
+        new_ino: str,
+        new_size: int,
+        new_mtime_ns: int,
+        backup_path: str = "",
+        backup_dev: str = "",
+        backup_ino: str = "",
+        backup_size: int = 0,
+        backup_mtime_ns: int = 0,
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO file_mutations(
+                    path, kind,
+                    prev_dev, prev_ino, prev_size, prev_mtime_ns,
+                    new_dev, new_ino, new_size, new_mtime_ns,
+                    backup_path, backup_dev, backup_ino, backup_size, backup_mtime_ns,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    path,
+                    kind,
+                    str(prev_dev),
+                    str(prev_ino),
+                    int(prev_size),
+                    int(prev_mtime_ns),
+                    str(new_dev),
+                    str(new_ino),
+                    int(new_size),
+                    int(new_mtime_ns),
+                    backup_path,
+                    str(backup_dev),
+                    str(backup_ino),
+                    int(backup_size),
+                    int(backup_mtime_ns),
+                    now,
+                ),
+            )
+
+    def resolve_trusted_identity(
+        self,
+        path: str,
+        *,
+        cur_dev: str,
+        cur_ino: str,
+        cur_size: int,
+        cur_mtime_ns: int,
+        expected_dev: str,
+        expected_ino: str,
+        expected_size: Optional[int],
+        expected_mtime_ns: Optional[int],
+    ) -> Tuple[bool, List[Dict[str, Any]]]:
+        """沿着服务自身（如标签清洗）记录的修改链，验证当前文件身份是否可信。"""
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM file_mutations WHERE path = ? ORDER BY id ASC",
+                (path,),
+            ).fetchall()
+        if not rows:
+            return False, []
+        chain: List[Dict[str, Any]] = []
+        state_dev = str(expected_dev)
+        state_ino = str(expected_ino)
+        state_size = expected_size
+        state_mtime = expected_mtime_ns
+        for raw in rows:
+            r = dict(raw)
+            if state_dev and r["prev_dev"] != state_dev:
+                continue
+            if state_ino and r["prev_ino"] != state_ino:
+                continue
+            if state_size is not None and int(r["prev_size"]) != int(state_size):
+                continue
+            if state_mtime is not None and int(r["prev_mtime_ns"]) != int(state_mtime):
+                continue
+            chain.append(r)
+            state_dev = str(r["new_dev"])
+            state_ino = str(r["new_ino"])
+            state_size = int(r["new_size"])
+            state_mtime = int(r["new_mtime_ns"])
+            if (
+                state_dev == str(cur_dev)
+                and state_ino == str(cur_ino)
+                and state_size == int(cur_size)
+                and state_mtime == int(cur_mtime_ns)
+            ):
+                return True, chain
+        return False, []
 
     def record_archive_metadata(
         self,
