@@ -4174,6 +4174,102 @@ def _execute_peach_entry(
                         entry["message"] = f"清理重复源文件失败: {exc}"
                         return entry
 
+                # 若重复视频附带独有配套文件（如字幕/封面），且目标旁无同名文件，则按完整事务自动归入并支持回滚
+                moved_unique_companions = 0
+                skipped_dup_companions = 0
+                unique_comp_errors: List[str] = []
+                if is_identical and entry.get("kind") == "video" and entry.get("peach_companions"):
+                    planned_comp_stats = entry.get("peach_companion_stats") or {}
+                    orig_stem = src_path.stem
+                    dst_stem = target_path.stem
+                    dst_parent = target_path.parent
+                    matched_roots = []
+                    for r_root in svc.allowed_rollback_roots():
+                        try:
+                            src_path.resolve().relative_to(r_root)
+                            matched_roots.append(r_root)
+                        except ValueError:
+                            continue
+                    owning_root = max(matched_roots, key=lambda r: len(r.parts)) if matched_roots else None
+                    for comp_str in entry.get("peach_companions") or []:
+                        comp_src = Path(comp_str)
+                        if not comp_src.is_file():
+                            continue
+                        c_ok, c_err = _verify_file_stat(comp_str, planned_comp_stats.get(comp_str))
+                        if not c_ok:
+                            unique_comp_errors.append(f"{comp_src.name}: {c_err}")
+                            continue
+                        suffix_part = _peach_companion_suffix(comp_src.name, orig_stem, comp_src.suffix)
+                        comp_dst = dst_parent / f"{dst_stem}{suffix_part}"
+                        if effective_root and not _is_path_within_root(str(comp_dst), effective_root):
+                            unique_comp_errors.append(f"{comp_src.name}: 目标越界")
+                            continue
+                        if os.path.lexists(str(comp_dst)):
+                            skipped_dup_companions += 1
+                            continue
+                        try:
+                            comp_st = comp_src.stat(follow_symlinks=False)
+                            if owning_root is not None and owning_root.is_dir():
+                                rst = owning_root.stat(follow_symlinks=False)
+                                if hasattr(svc.task_store, "record_batch_root_identity"):
+                                    svc.task_store.record_batch_root_identity(
+                                        undo_log_path.name, str(owning_root), dev=str(rst.st_dev), ino=str(rst.st_ino)
+                                    )
+                            c_seq = svc.task_store.next_journal_seq(journal_task_id)
+                            svc.task_store.journal_intent(
+                                journal_task_id,
+                                c_seq,
+                                src=str(comp_src),
+                                dst=str(comp_dst),
+                                src_dev=str(comp_st.st_dev),
+                                src_ino=str(comp_st.st_ino),
+                                src_size=int(comp_st.st_size),
+                                src_mtime_ns=int(comp_st.st_mtime_ns),
+                                undo_log=str(undo_log_path),
+                                group_key=f"dup-comp-{journal_task_id}-{c_seq}",
+                            )
+                            comp_pub: Dict[str, Any] = {}
+
+                            def _comp_hook(**kw: Any) -> None:
+                                if kw.get("stage") == "published":
+                                    comp_pub.update(kw)
+                                svc.task_store.journal_update(journal_task_id, c_seq, **kw)
+
+                            move_exclusive(
+                                comp_src,
+                                comp_dst,
+                                expected_dev=str(comp_st.st_dev),
+                                expected_ino=str(comp_st.st_ino),
+                                expected_size=int(comp_st.st_size),
+                                expected_mtime_ns=int(comp_st.st_mtime_ns),
+                                journal_hook=_comp_hook,
+                            )
+                            d_dev = str(comp_pub.get("dst_dev") or "")
+                            d_ino = str(comp_pub.get("dst_ino") or "")
+                            d_size = int(comp_pub["dst_size"]) if comp_pub.get("dst_size") is not None else None
+                            d_mtime = int(comp_pub["dst_mtime_ns"]) if comp_pub.get("dst_mtime_ns") is not None else None
+                            if not d_dev or not d_ino:
+                                c_after = comp_dst.stat(follow_symlinks=False)
+                                d_dev, d_ino = str(c_after.st_dev), str(c_after.st_ino)
+                                d_size, d_mtime = int(c_after.st_size), int(c_after.st_mtime_ns)
+                            append_undo_row_dedup(
+                                undo_log_path,
+                                str(comp_dst),
+                                str(comp_src),
+                                dst_dev=d_dev,
+                                dst_ino=d_ino,
+                                dst_size=d_size,
+                                dst_mtime_ns=d_mtime,
+                            )
+                            svc.task_store.commit_journal_and_metadata(journal_task_id, c_seq)
+                            try:
+                                svc.file_index.record_move(comp_src, comp_dst)
+                            except Exception:
+                                pass
+                            moved_unique_companions += 1
+                        except Exception as exc:
+                            unique_comp_errors.append(f"{comp_src.name}: {exc}")
+
                 try:
                     svc.task_store.mark_stale(
                         ["cleanup:duplicate", "clean-tags", "maintenance"]
@@ -4194,6 +4290,12 @@ def _execute_peach_entry(
                         entry["message"] = f"已保留库内文件并移除待整理源文件（备份至 {backup_ref}）"
                     else:
                         entry["message"] = f"与目标文件内容一致，已清理重复源文件（备份至 {backup_ref}）"
+                if moved_unique_companions:
+                    entry["message"] += f"（同步归入独有配套文件 {moved_unique_companions} 个）"
+                if skipped_dup_companions:
+                    entry["message"] += f"（跳过目标已存在同名配套文件 {skipped_dup_companions} 个）"
+                if unique_comp_errors:
+                    entry["message"] += f"；配套文件未归入 {len(unique_comp_errors)} 个：{'，'.join(unique_comp_errors[:3])}"
                 with _plan_lock:
                     _pending_sources.pop(source, None)
                 history_store.record_organize(

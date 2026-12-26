@@ -140,6 +140,44 @@ class Round8OptimizationTests(unittest.TestCase):
         self.assertFalse(src.exists())
         self.assertEqual(len(self.svc.cleanup.trash()), 1)
 
+    def test_duplicate_video_carries_over_unique_companions_without_overwrite(self) -> None:
+        src = self.downloads / "TGChan" / "SSIS-999.mp4"
+        src_srt = self.downloads / "TGChan" / "SSIS-999.srt"
+        src_nfo = self.downloads / "TGChan" / "SSIS-999.nfo"
+        dst = self.library / "01_可刮削影视" / "SSIS-999.mp4"
+        dst_nfo = self.library / "01_可刮削影视" / "SSIS-999.nfo"
+        dst_srt = self.library / "01_可刮削影视" / "SSIS-999.srt"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(b"SAME-VIDEO")
+        dst.write_bytes(b"SAME-VIDEO")
+        src_srt.write_bytes(b"UNIQUE-SUB")
+        src_nfo.write_bytes(b"<new-nfo/>")
+        dst_nfo.write_bytes(b"<keep-existing/>")
+
+        plan = organizer.build_plan(self.org_cfg)
+        self.assertTrue(plan["entries"][0]["duplicate"])
+        exec_res = organizer.execute_plan(self.org_cfg, [plan["entries"][0]["id"]], conflict_policy="dedupe")
+        self.assertTrue(exec_res["ok"])
+        msg = exec_res["results"][0]["message"]
+        self.assertIn("独有配套文件 1 个", msg)
+        self.assertIn("跳过目标已存在同名配套文件 1 个", msg)
+
+        # 重复视频进回收站；独有字幕归入库内；已有 NFO 不覆盖
+        self.assertFalse(src.exists())
+        self.assertEqual(len(self.svc.cleanup.trash()), 1)
+        self.assertTrue(dst_srt.is_file() and dst_srt.read_bytes() == b"UNIQUE-SUB")
+        self.assertFalse(src_srt.exists())
+        self.assertEqual(dst_nfo.read_bytes(), b"<keep-existing/>")
+        self.assertTrue(src_nfo.is_file() and src_nfo.read_bytes() == b"<new-nfo/>")
+
+        # 归入的独有字幕同样支持回滚
+        logs = self.svc.get_undo_logs()["logs"]
+        self.assertEqual(len(logs), 1)
+        undo_res = self.svc.run_undo_log(logs[0])
+        self.assertEqual((undo_res["restored"], undo_res["failed"], undo_res["status"]), (1, 0, "completed"))
+        self.assertTrue(src_srt.is_file() and not dst_srt.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
