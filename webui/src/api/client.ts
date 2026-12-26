@@ -39,6 +39,8 @@ import type {
   StartExecuteResult,
   SyncAllChannelsResult,
   TaskActionResult,
+  TgAuthActionResult,
+  TgAuthStatus,
   UpdateOrganizeEntryPayload,
   UpdateOrganizeEntryResult,
 } from './types'
@@ -395,6 +397,52 @@ export const api = {
     const contentType = res.headers.get('content-type') || ''
     if (contentType.includes('text/html')) throw new AuthRequiredError()
     return (await res.json()) as ArchiveExtractResult
+  },
+  getTgAuthStatus(): Promise<TgAuthStatus> {
+    return request<TgAuthStatus>('/tg_auth_status')
+  },
+  async tgAuthSendCode(phone_number: string): Promise<TgAuthActionResult> {
+    const res = await fetch('/tg_auth_send_code', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone_number }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as TgAuthActionResult
+  },
+  async tgAuthSignIn(code: string): Promise<TgAuthActionResult> {
+    const res = await fetch('/tg_auth_sign_in', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as TgAuthActionResult
+  },
+  async tgAuthPassword(password: string): Promise<TgAuthActionResult> {
+    const res = await fetch('/tg_auth_password', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as TgAuthActionResult
+  },
+  async tgAuthCancel(): Promise<TgAuthActionResult> {
+    const res = await fetch('/tg_auth_cancel', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    return (await res.json()) as TgAuthActionResult
   },
 }
 

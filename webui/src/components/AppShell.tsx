@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { NavLink } from 'react-router-dom'
+import { Link, NavLink } from 'react-router-dom'
 import { Icon } from './Icon'
 import type { Theme } from '../lib/useTheme'
 
@@ -7,22 +7,32 @@ interface ShellProps {
   theme: Theme
   setTheme: (t: Theme) => void
   counts: { active: number; results: number; organize: number; channels: number }
-  systemStatus: { paused: boolean; downloading: number; queued: number; completed: number }
+  systemStatus: {
+    paused: boolean
+    downloading: number
+    queued: number
+    completed: number
+    tgAuthRequired?: boolean
+  }
   onLogout?: () => void
   children: ReactNode
 }
 
 export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, children }: ShellProps) {
-  const statusLabel = systemStatus.paused
-    ? 'PAUSED // 已暂停'
-    : systemStatus.downloading > 0
-      ? 'ACTIVE // 下载中'
-      : 'ONLINE // 待机'
-  const statusColor = systemStatus.paused
-    ? 'var(--warning)'
-    : systemStatus.downloading > 0
-      ? 'var(--success)'
-      : 'var(--accent)'
+  const statusLabel = systemStatus.tgAuthRequired
+    ? 'AUTH_REQ // 需重登'
+    : systemStatus.paused
+      ? 'PAUSED // 已暂停'
+      : systemStatus.downloading > 0
+        ? 'ACTIVE // 下载中'
+        : 'ONLINE // 待机'
+  const statusColor = systemStatus.tgAuthRequired
+    ? 'var(--danger)'
+    : systemStatus.paused
+      ? 'var(--warning)'
+      : systemStatus.downloading > 0
+        ? 'var(--success)'
+        : 'var(--accent)'
 
   return (
     <div className="app">
@@ -91,7 +101,38 @@ export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, chil
         </div>
       </aside>
 
-      <main className="main">{children}</main>
+      <main className="main">
+        {systemStatus.tgAuthRequired && (
+          <div
+            className="card mono"
+            style={{
+              padding: '10px 14px',
+              marginBottom: 14,
+              borderColor: 'var(--warning)',
+              background: 'rgba(255, 196, 0, 0.08)',
+              color: 'var(--warning)',
+              fontSize: 12,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span>
+              [TG.AUTH] Telegram 登录会话已失效，当前为降级模式（Web / 整理 / MeTube 正常）
+            </span>
+            <Link
+              to="/settings"
+              className="btn btn--sm"
+              style={{ borderColor: 'var(--warning)', color: 'var(--warning)', height: 26 }}
+            >
+              前往重新登录 →
+            </Link>
+          </div>
+        )}
+        {children}
+      </main>
     </div>
   )
 }

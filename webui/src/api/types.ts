@@ -46,12 +46,36 @@ export interface DiskStatus {
   checked_at?: number
 }
 
+export interface TgAuthSummary {
+  connected: boolean
+  auth_required: boolean
+  error: string
+  user_name: string
+}
+
+export interface TgAuthStatus extends TgAuthSummary {
+  step: 'idle' | 'code_sent' | 'password_required' | 'authenticated'
+  phone_masked: string
+  code_type: string
+  user_id: string
+  can_login: boolean
+}
+
+export interface TgAuthActionResult {
+  ok: boolean
+  need_password?: boolean
+  restarted_needed?: boolean
+  message: string
+  status: TgAuthStatus
+}
+
 export interface DownloadStatus {
   download_speed: string
   upload_speed: string
   download_state?: 'pause' | 'continue'
   is_paused?: boolean
   disk?: DiskStatus
+  tg_auth?: TgAuthSummary
 }
 
 export interface AuthStatus {

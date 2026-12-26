@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
 import type { AppSettings, ConflictPolicy, VerifyTargetMode } from '../api/types'
 import { Icon } from '../components/Icon'
+import { TelegramAuthCard } from '../components/TelegramAuthCard'
 
 interface Props {
   onAuthRequired: () => void
@@ -218,7 +219,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
   }
 
   return (
-    <form onSubmit={handleSave}>
+    <>
       <div className="topbar">
         <div className="topbar__title">
           <span className="hud-kicker">SYS // 06 · NODE CONFIG</span>
@@ -227,11 +228,14 @@ export function SettingsPage({ onAuthRequired }: Props) {
         </div>
         <div className="topbar__spacer" />
         {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
-        <button className="btn btn--primary" type="submit" disabled={saving || !settings}>
+        <button className="btn btn--primary" type="submit" form="settings-form" disabled={saving || !settings}>
           <Icon name="check-circle" size={15} /> {saving ? 'SAVING…' : '保存并生效'}
         </button>
       </div>
 
+      <TelegramAuthCard onAuthRequired={onAuthRequired} />
+
+      <form id="settings-form" onSubmit={handleSave}>
       {!settings ? (
         <div className="card empty">[ LOADING // 正在读取节点配置… ]</div>
       ) : (
@@ -1029,6 +1033,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
           </div>
         </div>
       )}
-    </form>
+      </form>
+    </>
   )
 }

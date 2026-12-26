@@ -9,7 +9,7 @@ import { LogsPage } from './pages/LogsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { LoginPage } from './pages/LoginPage'
 import { api, AuthRequiredError, probeAuth } from './api/client'
-import type { DiskStatus, DownloadSummary } from './api/types'
+import type { DiskStatus, DownloadSummary, TgAuthSummary } from './api/types'
 import { useTheme } from './lib/useTheme'
 
 type AuthState = 'checking' | 'authenticated' | 'login_required' | 'open'
@@ -24,6 +24,7 @@ function AppInner() {
   const [uploadSpeed, setUploadSpeed] = useState('0.00 B/s')
   const [downloadState, setDownloadState] = useState<'pause' | 'continue'>('pause')
   const [diskStatus, setDiskStatus] = useState<DiskStatus | undefined>(undefined)
+  const [tgAuth, setTgAuth] = useState<TgAuthSummary | undefined>(undefined)
   const [organizeCount, setOrganizeCount] = useState(0)
   const [resultsCount, setResultsCount] = useState(0)
   const [channelsCount, setChannelsCount] = useState(0)
@@ -47,6 +48,7 @@ function AppInner() {
         setSpeed(st.download_speed)
         setUploadSpeed(st.upload_speed)
         if (st.disk) setDiskStatus(st.disk)
+        if (st.tg_auth) setTgAuth(st.tg_auth)
         if (st.download_state === 'pause' || st.download_state === 'continue') {
           setDownloadState(st.download_state)
         }
@@ -147,6 +149,7 @@ function AppInner() {
     downloading: summary.downloading,
     queued: summary.queued,
     completed: summary.success + summary.failed + summary.skipped,
+    tgAuthRequired: Boolean(tgAuth?.auth_required),
   }
 
   return (
