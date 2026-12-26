@@ -275,6 +275,7 @@ _CAPTION_AUTHOR_RE = re.compile(
 )
 _CAPTION_HASHTAG_RE = re.compile(r"#([^\s#\[\]【】()（）/]{2,40})")
 VALID_CONFLICT_POLICIES = {"skip", "rename", "dedupe"}
+VALID_EXEC_CONFLICT_POLICIES = {"skip", "rename", "dedupe", "drop_source"}
 VALID_VERIFY_MODES = {"sha256", "size"}
 VALID_RULE_LAYOUTS = {"by_author", "by_channel", "flat", "skip"}
 VALID_RULE_RESOLVERS = (
@@ -2215,18 +2216,98 @@ def check_mount_health(config: Optional[OrganizeConfig] = None) -> dict:
     return {"ok": True, "checked": True, "error": "", "warnings": warnings}
 
 
+def _mp3_audio_span(path: str) -> Optional[Tuple[int, int]]:
+    """Return ``(start, end)`` byte span of raw MP3 audio payload excluding ID3v2/ID3v1 tags."""
+    try:
+        size = os.path.getsize(path)
+        start = 0
+        end = size
+        with open(path, "rb") as fh:
+            # Skip up to 3 stacked ID3v2 headers.
+            for _ in range(3):
+                if size - start < 10:
+                    break
+                fh.seek(start)
+                hdr = fh.read(10)
+                if len(hdr) < 10 or hdr[:3] != b"ID3":
+                    break
+                tag_size = (
+                    ((hdr[6] & 0x7F) << 21)
+                    | ((hdr[7] & 0x7F) << 14)
+                    | ((hdr[8] & 0x7F) << 7)
+                    | (hdr[9] & 0x7F)
+                )
+                footer = 10 if (hdr[5] & 0x10) else 0
+                start += 10 + tag_size + footer
+            if size - start >= 128:
+                fh.seek(size - 128)
+                if fh.read(3) == b"TAG":
+                    end = size - 128
+        if 0 <= start < end <= size:
+            return (start, end)
+        return None
+    except OSError:
+        return None
+
+
+def _span_sha256(path: str, start: int, end: int) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        remaining = end - start
+        while remaining > 0:
+            chunk = fh.read(min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest.hexdigest()
+
+
+def _compare_media_content(
+    left: str, right: str, *, size_only: bool = False
+) -> Tuple[bool, str]:
+    """Compare two media files; returns ``(is_identical, mode)``.
+
+    For MP3 files whose sizes differ (typically because ID3 tags or cover art
+    were written to the archived library copy), compares the raw audio frame
+    payload after stripping ID3v2 headers and ID3v1 footers.
+    """
+    try:
+        left_size = os.path.getsize(left)
+        right_size = os.path.getsize(right)
+        if left_size == right_size:
+            if size_only:
+                return True, "size"
+            if _sha256(left) == _sha256(right):
+                return True, "sha256"
+            return False, ""
+        if (
+            not size_only
+            and _file_extension(left) == "mp3"
+            and _file_extension(right) == "mp3"
+        ):
+            left_span = _mp3_audio_span(left)
+            right_span = _mp3_audio_span(right)
+            if (
+                left_span is not None
+                and right_span is not None
+                and (left_span[1] - left_span[0]) == (right_span[1] - right_span[0])
+                and _span_sha256(left, left_span[0], left_span[1])
+                == _span_sha256(right, right_span[0], right_span[1])
+            ):
+                return True, "mp3_audio"
+        return False, ""
+    except OSError:
+        return False, ""
+
+
 def _files_have_identical_content(
     left: str, right: str, *, size_only: bool = False
 ) -> bool:
-    """Return True if two distinct paths match by size (and SHA-256 unless size_only)."""
-    try:
-        if os.path.getsize(left) != os.path.getsize(right):
-            return False
-        if size_only:
-            return True
-        return _sha256(left) == _sha256(right)
-    except OSError:
-        return False
+    """Return True if two distinct paths match by content (ignoring MP3 ID3 tag diffs)."""
+    is_dup, _ = _compare_media_content(left, right, size_only=size_only)
+    return is_dup
 
 
 def _unique_target_path(target: str) -> str:
@@ -2314,17 +2395,18 @@ def _apply_author(
         entry["action"] = "skip"
         entry["reason"] = f"{reason}；文件已在目标位置"
     elif entry["conflict"]:
-        is_dup = _files_have_identical_content(
+        is_dup, match_mode = _compare_media_content(
             entry["source"], entry["target"], size_only=config.remote_mount_mode
         )
         entry["duplicate"] = is_dup
         entry["action"] = "skip"
         if is_dup:
-            entry["reason"] = (
-                f"{reason}；与库内同名文件大小一致（远程挂载模式未回源校验哈希）"
-                if config.remote_mount_mode
-                else f"{reason}；与库内文件完全重复"
-            )
+            if match_mode == "mp3_audio":
+                entry["reason"] = f"{reason}；与库内文件音频内容完全一致（仅 ID3 标签/封面不同，可安全去重）"
+            elif config.remote_mount_mode:
+                entry["reason"] = f"{reason}；与库内同名文件大小一致（远程挂载模式未回源校验哈希）"
+            else:
+                entry["reason"] = f"{reason}；与库内文件完全重复"
         else:
             entry["reason"] = f"{reason}；目标文件已存在，默认不覆盖"
     else:
@@ -2961,7 +3043,7 @@ def _execute_entry(
     source = entry["source"]
     target = entry["target"]
     policy = (conflict_policy or config.conflict_policy or "skip").strip().lower()
-    if policy not in VALID_CONFLICT_POLICIES:
+    if policy not in VALID_EXEC_CONFLICT_POLICIES:
         policy = "skip"
     allow_tag_fallback = (
         config.fallback_move_on_tag_error
@@ -2985,11 +3067,11 @@ def _execute_entry(
             entry["message"] = "文件已在目标位置"
             return entry
 
-        is_identical = _files_have_identical_content(
+        is_identical, match_mode = _compare_media_content(
             source, target, size_only=config.remote_mount_mode
         )
         entry["duplicate"] = is_identical
-        if is_identical and policy in ("dedupe", "rename"):
+        if policy == "drop_source" or (is_identical and policy in ("dedupe", "rename")):
             try:
                 backup = _backup_file(source, backup_root)
             except Exception as exc:
@@ -3004,7 +3086,12 @@ def _execute_entry(
                 entry["message"] = f"清理重复源文件失败: {exc}"
                 return entry
             entry["status"] = "done"
-            entry["message"] = f"与目标文件内容一致，已清理重复源文件（备份至 {backup}）"
+            if policy == "drop_source" and not is_identical:
+                entry["message"] = f"已保留库内文件并移除待整理源文件（备份至 {backup}）"
+            elif match_mode == "mp3_audio":
+                entry["message"] = f"与目标文件音频内容一致（仅 ID3 标签/封面不同），已清理重复源文件（备份至 {backup}）"
+            else:
+                entry["message"] = f"与目标文件内容一致，已清理重复源文件（备份至 {backup}）"
             with _plan_lock:
                 _pending_sources.pop(source, None)
             history_store.record_organize(

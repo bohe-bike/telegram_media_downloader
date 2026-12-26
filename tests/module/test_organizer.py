@@ -1192,3 +1192,70 @@ class OrganizerTestCase(unittest.TestCase):
                 filename, idx, self.config.source_markers
             )
             self.assertEqual(expected, author, f"Failed for {filename}")
+
+    def test_mp3_id3_tag_diff_detected_as_duplicate_and_drop_source(self):
+        def make_id3v2(payload: bytes) -> bytes:
+            size = len(payload)
+            synchsafe = bytes(
+                [
+                    (size >> 21) & 0x7F,
+                    (size >> 14) & 0x7F,
+                    (size >> 7) & 0x7F,
+                    size & 0x7F,
+                ]
+            )
+            return b"ID3\x03\x00\x00" + synchsafe + payload
+
+        audio_frames = b"\xff\xfb\x90\x64" + (b"\x11\x22\x33\x44" * 200)
+        src_path = os.path.join(self.config.download_root, "ch", "Alice - track.mp3")
+        dst_path = os.path.join(self.sync_root, "mp3", "Alice", "Alice - track.mp3")
+        os.makedirs(os.path.dirname(src_path), exist_ok=True)
+        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+
+        # Source has small ID3v2; library copy has much larger ID3v2 (cover art) + ID3v1 tail
+        with open(src_path, "wb") as fh:
+            fh.write(make_id3v2(b"small-tag") + audio_frames)
+        with open(dst_path, "wb") as fh:
+            fh.write(make_id3v2(b"X" * 4096) + audio_frames + b"TAG" + b"\x00" * 125)
+
+        is_dup, mode = organizer._compare_media_content(src_path, dst_path)
+        self.assertTrue(is_dup)
+        self.assertEqual("mp3_audio", mode)
+
+        # Different audio bytes must NOT match
+        diff_path = os.path.join(self.root, "diff.mp3")
+        with open(diff_path, "wb") as fh:
+            fh.write(make_id3v2(b"small-tag") + b"\xff\xfb\x90\x64" + (b"\x99" * 800))
+        self.assertFalse(organizer._files_have_identical_content(src_path, diff_path))
+
+        # Dedupe executes safely with backup
+        organizer.enqueue_downloaded_file(src_path, chat_title="ch")
+        plan = organizer.build_plan(self.config)
+        entry = [e for e in plan["entries"] if e["filename"] == "Alice - track.mp3"][0]
+        self.assertTrue(entry["conflict"])
+        self.assertTrue(entry["duplicate"])
+        self.assertIn("音频内容完全一致", entry["reason"])
+
+        exec_res = organizer.execute_plan(self.config, entry_ids=[entry["id"]], conflict_policy="dedupe")
+        self.assertTrue(exec_res["ok"])
+        self.assertFalse(os.path.exists(src_path))
+        self.assertTrue(os.path.exists(dst_path))
+        self.assertTrue(os.path.isfile(exec_res["results"][0]["backup"]))
+
+        # drop_source backs up and removes even a non-duplicate conflicting source
+        src2 = os.path.join(self.config.download_root, "ch", "Alice - track.mp3")
+        with open(src2, "wb") as fh:
+            fh.write(make_id3v2(b"small-tag") + b"\xff\xfb\x90\x64" + (b"\x77" * 500))
+        organizer.enqueue_downloaded_file(src2, chat_title="ch")
+        plan2 = organizer.build_plan(self.config)
+        entry2 = [e for e in plan2["entries"] if e["filename"] == "Alice - track.mp3"][0]
+        self.assertTrue(entry2["conflict"])
+        self.assertFalse(entry2["duplicate"])
+
+        exec_res2 = organizer.execute_plan(
+            self.config, entry_ids=[entry2["id"]], conflict_policy="drop_source"
+        )
+        self.assertTrue(exec_res2["ok"])
+        self.assertFalse(os.path.exists(src2))
+        self.assertTrue(os.path.exists(dst_path))
+        self.assertTrue(os.path.isfile(exec_res2["results"][0]["backup"]))
