@@ -250,6 +250,46 @@ def read_undo_batch_status(undo_log_path: Path) -> Dict[str, Any]:
     return _load_undo_state(undo_log_path)
 
 
+def recover_stale_undo_batches(data_dir: Path, task_store: Any = None) -> Dict[str, int]:
+    """启动时恢复上次进程异常退出遗留的 running 批次状态。"""
+    counts = {"ready": 0, "needs_review": 0, "removed": 0}
+    if not data_dir.is_dir():
+        return counts
+    for state_path in sorted(data_dir.glob("undo_log_*.csv.state.json")):
+        log_name = state_path.name[: -len(".state.json")]
+        undo_log_path = data_dir / log_name
+        state = _load_undo_state(undo_log_path)
+        if state.get("status") != "running":
+            continue
+        incomplete = {}
+        if task_store is not None and hasattr(task_store, "journal_incomplete_counts_for_undo_log"):
+            try:
+                incomplete = task_store.journal_incomplete_counts_for_undo_log(str(undo_log_path)) or {}
+            except Exception:
+                incomplete = {}
+        if incomplete:
+            mark_undo_batch_status(undo_log_path, "needs_review")
+            counts["needs_review"] += 1
+            continue
+        has_rows = False
+        if undo_log_path.is_file() and undo_log_path.stat().st_size > 0:
+            try:
+                with undo_log_path.open("r", newline="", encoding="utf-8-sig") as f:
+                    has_rows = next(csv.DictReader(f), None) is not None
+            except OSError:
+                has_rows = False
+        if has_rows:
+            mark_undo_batch_status(undo_log_path, "ready")
+            counts["ready"] += 1
+        else:
+            try:
+                state_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            counts["removed"] += 1
+    return counts
+
+
 def _stat_identity(path: Path) -> Tuple[str, str, int, int]:
     st = path.stat(follow_symlinks=False)
     return str(st.st_dev), str(st.st_ino), int(st.st_size), int(st.st_mtime_ns)
@@ -1248,29 +1288,6 @@ def _group_undo_entries(
     return groups
 
 
-def _cleanup_trusted_nfo_backups(mutations: List[Dict[str, Any]]) -> None:
-    """回滚已被标签清洗修改过的 NFO 后，按身份核验清理该清洗步骤生成的 .nfo.bak，避免遗留孤儿备份。"""
-    for mut in mutations:
-        bp_str = str(mut.get("backup_path") or "").strip()
-        if not bp_str:
-            continue
-        bp = Path(bp_str)
-        if not bp.exists() or bp.is_symlink():
-            continue
-        try:
-            b_attrs = bp.stat(follow_symlinks=False)
-            if _identity_matches(
-                b_attrs,
-                dst_dev=str(mut.get("backup_dev") or ""),
-                dst_ino=str(mut.get("backup_ino") or ""),
-                dst_size=_parse_optional_int(mut.get("backup_size")),
-                dst_mtime_ns=_parse_optional_int(mut.get("backup_mtime_ns")),
-            ):
-                bp.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
 def run_undo(
     undo_log_path: Path,
     source_root: Path,
@@ -1358,7 +1375,10 @@ def run_undo(
             # 第一阶段：整组预校验（任一文件缺失、越界、冲突或身份不符，整组都不移动）
             group_missing: List[str] = []
             group_errors: List[Tuple[str, str]] = []
-            group_plans: List[Tuple[str, Path, Path, List[Dict[str, Any]]]] = []
+            group_plans: List[Tuple[str, Path, Path]] = []
+            extra_moves: List[Tuple[Path, Path]] = []
+            extra_seen: Set[Path] = set()
+            group_cur_paths: Set[Path] = {item[4] for item in group}
 
             for idx, row, raw_cur, raw_orig, cur, orig in group:
                 row_key = str(idx)
@@ -1396,16 +1416,18 @@ def run_undo(
                             raw_src=str(raw_orig),
                         )
                         if journal_id:
-                            dst_dev = str(journal_id.get("dst_dev") or "")
-                            dst_ino = str(journal_id.get("dst_ino") or "")
-                            dst_size = _parse_optional_int(journal_id.get("src_size"))
-                            dst_mtime_ns = None
-                            has_identity = bool(dst_dev or dst_ino or dst_size is not None)
+                            j_mtime = _parse_optional_int(journal_id.get("src_mtime_ns"))
+                            if j_mtime is not None and j_mtime > 0:
+                                dst_dev = str(journal_id.get("dst_dev") or "")
+                                dst_ino = str(journal_id.get("dst_ino") or "")
+                                dst_size = _parse_optional_int(journal_id.get("src_size"))
+                                dst_mtime_ns = j_mtime
+                                has_identity = bool(dst_dev or dst_ino or dst_size is not None)
 
                     matched_mutations: List[Dict[str, Any]] = []
                     if not has_identity:
                         if not allow_unverified_legacy:
-                            raise ValueError("历史回滚记录缺少文件身份信息且未在移动日志中匹配到记录，已转入人工核对，禁止自动移出")
+                            raise ValueError("历史回滚记录缺少完整文件身份信息（含修改时间）且未在移动日志中匹配到记录，已转入人工核对，禁止自动移出")
                     else:
                         cur_attrs = cur.stat(follow_symlinks=False)
                         if not _identity_matches(
@@ -1431,7 +1453,48 @@ def run_undo(
                             if not trusted:
                                 raise ValueError("当前文件身份与回滚记录不符（可能为后续新文件或被外部修改），已拒绝移出")
 
-                    group_plans.append((row_key, cur, orig, matched_mutations))
+                    # 保留标签清洗生成的原始 .nfo.bak，随视频与 NFO 一起恢复，绝不删除
+                    for mut in matched_mutations:
+                        bp_str = str(mut.get("backup_path") or "").strip()
+                        if not bp_str:
+                            continue
+                        bp = Path(bp_str)
+                        if bp in group_cur_paths or bp in extra_seen or not bp.exists() or bp.is_symlink():
+                            continue
+                        b_attrs = bp.stat(follow_symlinks=False)
+                        if not _identity_matches(
+                            b_attrs,
+                            dst_dev=str(mut.get("backup_dev") or ""),
+                            dst_ino=str(mut.get("backup_ino") or ""),
+                            dst_size=_parse_optional_int(mut.get("backup_size")),
+                            dst_mtime_ns=_parse_optional_int(mut.get("backup_mtime_ns")),
+                        ):
+                            raise ValueError(f"原始备份 {bp.name} 身份变化，已保留现场待人工核对")
+                        orig_bp = orig.with_name(bp.name)
+                        if os.path.lexists(orig_bp):
+                            raise ValueError(f"原始备份恢复位置已存在同名文件: {orig_bp.name}")
+                        extra_seen.add(bp)
+                        extra_moves.append((bp, orig_bp))
+
+                    # 原本无 NFO 的视频经洗标自动新建的 .nfo，核验身份后随视频一并移回
+                    if cur.suffix.lower() in VIDEO_EXTS and task_store is not None and hasattr(task_store, "lookup_created_file_mutation"):
+                        auto_nfo = cur.with_suffix(".nfo")
+                        if auto_nfo not in group_cur_paths and auto_nfo not in extra_seen and auto_nfo.is_file() and not auto_nfo.is_symlink():
+                            a_attrs = auto_nfo.stat(follow_symlinks=False)
+                            if task_store.lookup_created_file_mutation(
+                                str(auto_nfo),
+                                cur_dev=str(a_attrs.st_dev),
+                                cur_ino=str(a_attrs.st_ino),
+                                cur_size=int(a_attrs.st_size),
+                                cur_mtime_ns=int(a_attrs.st_mtime_ns),
+                            ):
+                                orig_auto_nfo = orig.with_suffix(".nfo")
+                                if os.path.lexists(orig_auto_nfo):
+                                    raise ValueError(f"自动生成的 NFO 恢复位置已存在同名文件: {orig_auto_nfo.name}")
+                                extra_seen.add(auto_nfo)
+                                extra_moves.append((auto_nfo, orig_auto_nfo))
+
+                    group_plans.append((row_key, cur, orig))
                 except Exception as exc:
                     group_errors.append((row_key, f"{cur} -> {orig}: {exc}"))
 
@@ -1444,43 +1507,68 @@ def run_undo(
 
             if group_missing:
                 missing_rows.update(group_missing)
-                for rk, _, _, _ in group_plans:
+                for rk, _, _ in group_plans:
                     missing_rows.add(rk)
                 continue
 
-            # 第二阶段：整组通过预检后统一执行回滚
-            for row_key, cur, orig, matched_mutations in group_plans:
+            # 第二阶段：整组通过预检后统一移动；任一成员失败则补偿回退已移动成员，禁止拆散文件组或删备份
+            all_group_moves: List[Tuple[Optional[str], Path, Path]] = [
+                (rk, cur, orig) for rk, cur, orig in group_plans
+            ] + [(None, cur, orig) for cur, orig in extra_moves]
+            moved_in_group: List[Tuple[Path, Path]] = []
+            group_exec_error = ""
+            for rk, cur, orig in all_group_moves:
                 try:
                     move_exclusive(cur, orig)
-                    restored_rows.add(row_key)
-                    if matched_mutations:
-                        _cleanup_trusted_nfo_backups(matched_mutations)
-                    if file_index is not None:
-                        try:
-                            file_index.record_move(cur, orig)
-                        except Exception:
-                            pass
-                    if task_store is not None and cur.suffix.lower() in VIDEO_EXTS:
-                        try:
-                            if code_review:
-                                o_dev, o_ino, o_size, o_mtime = _stat_identity(orig)
-                                task_store.move_archive_metadata(
-                                    str(cur),
-                                    str(orig),
-                                    dst_dev=o_dev,
-                                    dst_ino=o_ino,
-                                    dst_size=o_size,
-                                    dst_mtime_ns=o_mtime,
-                                )
-                            else:
-                                task_store.delete_archive_metadata(str(cur))
-                        except Exception:
-                            pass
-                    restored += 1
+                    moved_in_group.append((orig, cur))
                 except Exception as exc:
+                    group_exec_error = f"{cur} -> {orig}: {exc}"
+                    break
+
+            if group_exec_error:
+                revert_errors: List[str] = []
+                for m_orig, m_cur in reversed(moved_in_group):
+                    try:
+                        move_exclusive(m_orig, m_cur)
+                    except Exception as rev_exc:
+                        revert_errors.append(f"补偿回退失败 {m_orig} -> {m_cur}: {rev_exc}")
+                for rk, _, _ in group_plans:
+                    needs_review_rows.add(rk)
                     failed += 1
-                    needs_review_rows.add(row_key)
-                    errors.append(f"{cur} -> {orig}: {exc}")
+                msg = group_exec_error
+                if moved_in_group and not revert_errors:
+                    msg += "（已自动撤回同组已移动文件，保留现场一致）"
+                elif revert_errors:
+                    msg += "；" + "；".join(revert_errors)
+                errors.append(msg)
+                continue
+
+            # 整组全部移动成功后，才提交恢复状态、索引与分类元数据
+            for rk, cur, orig in all_group_moves:
+                if rk is not None:
+                    restored_rows.add(rk)
+                    restored += 1
+                if file_index is not None:
+                    try:
+                        file_index.record_move(cur, orig)
+                    except Exception:
+                        pass
+                if rk is not None and task_store is not None and cur.suffix.lower() in VIDEO_EXTS:
+                    try:
+                        if code_review:
+                            o_dev, o_ino, o_size, o_mtime = _stat_identity(orig)
+                            task_store.move_archive_metadata(
+                                str(cur),
+                                str(orig),
+                                dst_dev=o_dev,
+                                dst_ino=o_ino,
+                                dst_size=o_size,
+                                dst_mtime_ns=o_mtime,
+                            )
+                        else:
+                            task_store.delete_archive_metadata(str(cur))
+                    except Exception:
+                        pass
     finally:
         state["restored_rows"] = sorted(restored_rows, key=int)
         state["missing_rows"] = sorted(missing_rows, key=int)

@@ -45,6 +45,7 @@ from .transfer import (
     probe_move_capability,
     read_undo_batch_status,
     reconcile_interrupted_moves,
+    recover_stale_undo_batches,
     review_archived_codes,
     run_undo,
 )
@@ -395,6 +396,9 @@ class PeachService:
         reconciled = reconcile_interrupted_moves(self.task_store, self.file_index)
         if any(reconciled.values()):
             self.record_log(f"[中断移动核对] {reconciled}")
+        recovered_batches = recover_stale_undo_batches(self.data_dir, self.task_store)
+        if any(recovered_batches.values()):
+            self.record_log(f"[中断批次状态恢复] {recovered_batches}")
         try:
             self.cleanup.recover()
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -404,7 +408,7 @@ class PeachService:
                 self.cleanup.enable_sync(time.time())
             except (OSError, sqlite3.Error) as exc:
                 self.record_log(f"[点踩同步基准初始化失败] {type(exc).__name__}: {exc}")
-        return {"interrupted": interrupted, "reconciled": reconciled}
+        return {"interrupted": interrupted, "reconciled": reconciled, "batches": recovered_batches}
 
     def record_log(self, msg: str) -> None:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -514,6 +518,7 @@ class PeachService:
                                     cleanup_empty_subdirs=True,
                                     protected_roots=protected,
                                     file_index=self.file_index,
+                                    task_store=self.task_store,
                                 )
                                 self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance"])
                                 self.record_log(
@@ -540,6 +545,7 @@ class PeachService:
                             backup_nfo=True,
                             file_index=self.file_index,
                             metadata_provider=self._nfo_metadata_provider,
+                            task_store=self.task_store,
                         )
                         self.task_store.mark_stale(["clean-tags"])
                         st = res["stats"]

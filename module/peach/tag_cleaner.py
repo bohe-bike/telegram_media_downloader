@@ -330,26 +330,40 @@ def process_library_tags(
                 ET.SubElement(root, tag_field).text = tag
             _indent_xml(root)
             write_atomic(path, ET.tostring(root, encoding="utf-8", xml_declaration=True), create=create)
-            if task_store is not None and not create and prev_st is not None:
+            if task_store is not None:
                 try:
                     new_st = path.stat(follow_symlinks=False)
-                    task_store.record_file_mutation(
-                        path=str(path),
-                        kind="tag_clean",
-                        prev_dev=str(prev_st.st_dev),
-                        prev_ino=str(prev_st.st_ino),
-                        prev_size=int(prev_st.st_size),
-                        prev_mtime_ns=int(prev_st.st_mtime_ns),
-                        new_dev=str(new_st.st_dev),
-                        new_ino=str(new_st.st_ino),
-                        new_size=int(new_st.st_size),
-                        new_mtime_ns=int(new_st.st_mtime_ns),
-                        backup_path=str(backup_path) if created_backup else "",
-                        backup_dev=str(backup_st.st_dev) if backup_st is not None else "",
-                        backup_ino=str(backup_st.st_ino) if backup_st is not None else "",
-                        backup_size=int(backup_st.st_size) if backup_st is not None else 0,
-                        backup_mtime_ns=int(backup_st.st_mtime_ns) if backup_st is not None else 0,
-                    )
+                    if not create and prev_st is not None:
+                        task_store.record_file_mutation(
+                            path=str(path),
+                            kind="tag_clean",
+                            prev_dev=str(prev_st.st_dev),
+                            prev_ino=str(prev_st.st_ino),
+                            prev_size=int(prev_st.st_size),
+                            prev_mtime_ns=int(prev_st.st_mtime_ns),
+                            new_dev=str(new_st.st_dev),
+                            new_ino=str(new_st.st_ino),
+                            new_size=int(new_st.st_size),
+                            new_mtime_ns=int(new_st.st_mtime_ns),
+                            backup_path=str(backup_path) if created_backup else "",
+                            backup_dev=str(backup_st.st_dev) if backup_st is not None else "",
+                            backup_ino=str(backup_st.st_ino) if backup_st is not None else "",
+                            backup_size=int(backup_st.st_size) if backup_st is not None else 0,
+                            backup_mtime_ns=int(backup_st.st_mtime_ns) if backup_st is not None else 0,
+                        )
+                    elif create:
+                        task_store.record_file_mutation(
+                            path=str(path),
+                            kind="tag_clean_create",
+                            prev_dev="",
+                            prev_ino="",
+                            prev_size=0,
+                            prev_mtime_ns=0,
+                            new_dev=str(new_st.st_dev),
+                            new_ino=str(new_st.st_ino),
+                            new_size=int(new_st.st_size),
+                            new_mtime_ns=int(new_st.st_mtime_ns),
+                        )
                 except Exception:
                     pass
             if file_index is not None:

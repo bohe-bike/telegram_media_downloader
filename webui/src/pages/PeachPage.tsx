@@ -8,6 +8,7 @@ import type {
   PeachStorageProbe,
   PeachTaskSnapshot,
   PeachTrashPayload,
+  PeachUndoBatchStatus,
   PeachUndoResult,
   PeachWorkbench,
 } from '../api/types'
@@ -301,6 +302,7 @@ export function PeachPage({ onAuthRequired }: Props) {
 
   // Tab 6: 回滚记录
   const [undoLogs, setUndoLogs] = useState<string[]>([])
+  const [undoStatuses, setUndoStatuses] = useState<Record<string, PeachUndoBatchStatus>>({})
   const [undoLoading, setUndoLoading] = useState(false)
   const [rollingBackLog, setRollingBackLog] = useState<string | null>(null)
   const [lastUndoResult, setLastUndoResult] = useState<{ logName: string; result: PeachUndoResult } | null>(null)
@@ -460,6 +462,7 @@ export function PeachPage({ onAuthRequired }: Props) {
       const data = await api.getPeachUndoLogs()
       if (!mountedRef.current) return
       setUndoLogs(data.logs || [])
+      setUndoStatuses(data.statuses || {})
     } catch (err) {
       if (mountedRef.current) reportError(err, '读取回滚记录失败')
     } finally {
@@ -1035,10 +1038,28 @@ export function PeachPage({ onAuthRequired }: Props) {
         if (!mountedRef.current) return
         setLastUndoResult({ logName, result: res })
         markAllPreviewsStale()
-        setNotice({
-          kind: res.failed > 0 ? 'warning' : 'success',
-          message: `回滚完成：恢复 ${res.restored} 个文件，失败 ${res.failed} 个`,
-        })
+        const undoStatus = res.status || (res.failed > 0 ? 'needs_review' : 'completed')
+        if (undoStatus === 'waiting_retry') {
+          setNotice({
+            kind: 'warning',
+            message: `回滚等待重试：部分文件暂时不可见或挂载异常（本次恢复 ${res.restored} 个，未标为完成）`,
+          })
+        } else if (undoStatus === 'running' || res.batch_running) {
+          setNotice({
+            kind: 'warning',
+            message: '该整理批次仍在执行中，请等待批次结束后再回滚',
+          })
+        } else if (undoStatus === 'needs_review' || res.failed > 0) {
+          setNotice({
+            kind: 'warning',
+            message: `回滚待人工核对：恢复 ${res.restored} 个文件，失败/待核对 ${res.failed} 个`,
+          })
+        } else {
+          setNotice({
+            kind: 'success',
+            message: `回滚完成：恢复 ${res.restored} 个文件，失败 ${res.failed} 个`,
+          })
+        }
         await loadUndoLogs()
         void loadWorkbench()
       } catch (err) {
@@ -3129,7 +3150,8 @@ export function PeachPage({ onAuthRequired }: Props) {
           <table className="tbl">
             <thead>
               <tr>
-                <th style={{ width: 120 }}>类型</th>
+                <th style={{ width: 110 }}>类型</th>
+                <th style={{ width: 110 }}>状态</th>
                 <th>批次日志文件</th>
                 <th style={{ width: 140 }}>操作</th>
               </tr>
@@ -3137,6 +3159,35 @@ export function PeachPage({ onAuthRequired }: Props) {
             <tbody>
               {undoLogs.map((name) => {
                 const isCodeReview = name.startsWith('undo_log_codes_')
+                const batchInfo = undoStatuses[name]
+                const batchStatus = batchInfo?.status || (batchInfo?.completed ? 'completed' : 'ready')
+                const statusLabelMap: Record<string, string> = {
+                  running: '执行中',
+                  ready: '可回滚',
+                  undoing: '回滚中',
+                  waiting_retry: '等待重试',
+                  needs_review: '待核对',
+                  completed: '已完成',
+                }
+                const statusClassMap: Record<string, string> = {
+                  running: 'badge badge--downloading',
+                  ready: 'badge badge--queued',
+                  undoing: 'badge badge--planned',
+                  waiting_retry: 'badge badge--retrying',
+                  needs_review: 'badge badge--conflict',
+                  completed: 'badge badge--done',
+                }
+                const disabledByState = batchStatus === 'running' || batchStatus === 'completed' || batchStatus === 'undoing'
+                const btnLabel =
+                  rollingBackLog === name
+                    ? '回滚中…'
+                    : batchStatus === 'running'
+                      ? '执行中'
+                      : batchStatus === 'completed'
+                        ? '已回滚'
+                        : batchStatus === 'waiting_retry'
+                          ? '重试回滚'
+                          : '一键回滚'
                 return (
                   <tr key={name}>
                     <td>
@@ -3144,16 +3195,21 @@ export function PeachPage({ onAuthRequired }: Props) {
                         {isCodeReview ? '归档复核' : '普通整理'}
                       </span>
                     </td>
+                    <td>
+                      <span className={statusClassMap[batchStatus] || 'badge badge--queued'}>
+                        {statusLabelMap[batchStatus] || batchStatus}
+                      </span>
+                    </td>
                     <td className="mono" style={{ fontSize: 13 }}>{name}</td>
                     <td>
                       <button
                         type="button"
                         className="btn btn--sm"
-                        disabled={busy || rollingBackLog !== null}
+                        disabled={busy || rollingBackLog !== null || disabledByState}
                         onClick={() => void handleUndoLog(name)}
                       >
                         <Icon name="rotate-ccw" size={13} />
-                        {rollingBackLog === name ? '回滚中…' : '一键回滚'}
+                        {btnLabel}
                       </button>
                     </td>
                   </tr>

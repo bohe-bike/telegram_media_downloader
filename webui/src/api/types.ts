@@ -736,9 +736,31 @@ export interface PeachTaskStarted {
   reused?: boolean
 }
 
+export type PeachUndoBatchLifecycle =
+  | 'running'
+  | 'ready'
+  | 'undoing'
+  | 'waiting_retry'
+  | 'needs_review'
+  | 'completed'
+
+export interface PeachUndoBatchStatus {
+  status?: PeachUndoBatchLifecycle | string
+  completed?: boolean
+  restored?: number
+  failed?: number
+  restored_rows?: string[]
+  missing_rows?: string[]
+  needs_review_rows?: string[]
+  undone_at?: number | null
+}
+
 export interface PeachUndoResult {
   restored: number
   failed: number
+  status?: PeachUndoBatchLifecycle | string
+  batch_running?: boolean
+  already_undone?: boolean
   errors: string[]
 }
 

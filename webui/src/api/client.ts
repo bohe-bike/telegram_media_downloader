@@ -40,6 +40,7 @@ import type {
   PeachTaskSnapshot,
   PeachTaskStarted,
   PeachTrashPayload,
+  PeachUndoBatchStatus,
   PeachUndoResult,
   PeachWorkbench,
   SaveOrganizeProfilesPayload,
@@ -547,8 +548,8 @@ export const api = {
     if (!res.ok) throw new Error(data?.error || '恢复失败')
     return data
   },
-  getPeachUndoLogs(): Promise<{ logs: string[] }> {
-    return request<{ logs: string[] }>('/api/peach/undo-logs')
+  getPeachUndoLogs(): Promise<{ logs: string[]; statuses?: Record<string, PeachUndoBatchStatus> }> {
+    return request<{ logs: string[]; statuses?: Record<string, PeachUndoBatchStatus> }>('/api/peach/undo-logs')
   },
   async undoPeachLog(log_name: string): Promise<PeachUndoResult> {
     const res = await fetch('/api/peach/undo', {

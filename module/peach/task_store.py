@@ -99,6 +99,7 @@ class TaskStore:
                     move_mode TEXT NOT NULL DEFAULT '',
                     stage TEXT NOT NULL,
                     undo_log TEXT NOT NULL DEFAULT '',
+                    undo_log_name TEXT NOT NULL DEFAULT '',
                     error TEXT NOT NULL DEFAULT '',
                     meta_json TEXT NOT NULL DEFAULT '',
                     updated_at REAL NOT NULL,
@@ -109,7 +110,21 @@ class TaskStore:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(move_journal)").fetchall()}
             if "meta_json" not in cols:
                 conn.execute("ALTER TABLE move_journal ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''")
+            if "undo_log_name" not in cols:
+                conn.execute("ALTER TABLE move_journal ADD COLUMN undo_log_name TEXT NOT NULL DEFAULT ''")
+            # 回填旧库的日志文件名索引列（同时兼容 POSIX 与 Windows 路径）
+            missing_names = conn.execute(
+                "SELECT task_id, seq, undo_log FROM move_journal WHERE undo_log != '' AND undo_log_name = ''"
+            ).fetchall()
+            for r in missing_names:
+                conn.execute(
+                    "UPDATE move_journal SET undo_log_name = ? WHERE task_id = ? AND seq = ?",
+                    (Path(str(r["undo_log"])).name, r["task_id"], r["seq"]),
+                )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_move_journal_stage ON move_journal(stage)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_move_journal_lookup ON move_journal(undo_log_name, dst, src)"
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS file_mutations (
@@ -461,21 +476,26 @@ class TaskStore:
     ) -> None:
         now = time.time()
         meta_json = json.dumps(meta, ensure_ascii=False) if meta else ""
+        undo_log_name = Path(undo_log).name if undo_log else ""
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO move_journal(
                     task_id, seq, src, dst, src_dev, src_ino, src_size, src_mtime_ns,
-                    stage, undo_log, meta_json, updated_at
+                    stage, undo_log, undo_log_name, meta_json, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?, ?, ?)
                 ON CONFLICT(task_id, seq) DO UPDATE SET
                     stage = 'intent',
                     error = '',
+                    undo_log_name = excluded.undo_log_name,
                     meta_json = CASE WHEN excluded.meta_json != '' THEN excluded.meta_json ELSE move_journal.meta_json END,
                     updated_at = excluded.updated_at
                 """,
-                (task_id, seq, src, dst, src_dev, src_ino, src_size, src_mtime_ns, undo_log, meta_json, now),
+                (
+                    task_id, seq, src, dst, src_dev, src_ino, src_size, src_mtime_ns,
+                    undo_log, undo_log_name, meta_json, now,
+                ),
             )
 
     def journal_update(
@@ -550,11 +570,18 @@ class TaskStore:
         raw_dst: str = "",
         raw_src: str = "",
     ) -> Optional[Dict[str, Any]]:
-        """Lookup recorded destination identity from move_journal (supports migrated log paths & remapped dirs)."""
+        """通过联合索引查询历史移动身份（兼容旧容器日志路径与挂载前缀映射）。"""
+        log_name = Path(undo_log).name
+        dst_candidates = tuple({d for d in (dst, raw_dst) if d})
+        src_candidates = tuple({s for s in (src, raw_src) if s})
+        if not dst_candidates or not src_candidates:
+            return None
+        dst_ph = ",".join("?" for _ in dst_candidates)
+        src_ph = ",".join("?" for _ in src_candidates)
         with self._lock, closing(self._connect()) as conn:
             row = conn.execute(
                 """
-                SELECT dst_dev, dst_ino, src_size, src_mtime_ns
+                SELECT dst_dev, dst_ino, src_size, src_mtime_ns, move_mode
                   FROM move_journal
                  WHERE undo_log = ? AND dst = ? AND src = ? AND dst_dev != '' AND dst_ino != ''
                  ORDER BY updated_at DESC
@@ -565,30 +592,66 @@ class TaskStore:
             if row:
                 return dict(row)
 
-            # 迁移后容器路径可能变化（如 /logs/undo_log_x.csv -> log/peach/undo_log_x.csv），按日志文件名 + 路径回退匹配
-            log_name = Path(undo_log).name
-            dst_candidates = {d for d in (dst, raw_dst) if d}
-            src_candidates = {s for s in (src, raw_src) if s}
+            row = conn.execute(
+                f"""
+                SELECT dst_dev, dst_ino, src_size, src_mtime_ns, move_mode
+                  FROM move_journal
+                 WHERE undo_log_name = ?
+                   AND dst IN ({dst_ph})
+                   AND src IN ({src_ph})
+                   AND dst_dev != '' AND dst_ino != ''
+                 ORDER BY updated_at DESC
+                 LIMIT 1
+                """,
+                (log_name, *dst_candidates, *src_candidates),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def journal_incomplete_counts_for_undo_log(self, undo_log: str) -> Dict[str, int]:
+        """统计指定回滚日志名对应的未完成事务阶段计数。"""
+        log_name = Path(undo_log).name
+        with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
                 """
-                SELECT undo_log, dst, src, dst_dev, dst_ino, src_size, src_mtime_ns
+                SELECT stage, COUNT(*) AS cnt
                   FROM move_journal
-                 WHERE dst_dev != '' AND dst_ino != ''
-                 ORDER BY updated_at DESC
-                """
+                 WHERE undo_log_name = ?
+                   AND stage IN ('intent', 'copying', 'published', 'both_exist_matched', 'manual_review')
+                 GROUP BY stage
+                """,
+                (log_name,),
             ).fetchall()
-            for candidate in rows:
-                cand_log = str(candidate["undo_log"] or "")
-                if Path(cand_log).name != log_name:
-                    continue
-                if candidate["dst"] in dst_candidates and candidate["src"] in src_candidates:
-                    return {
-                        "dst_dev": candidate["dst_dev"],
-                        "dst_ino": candidate["dst_ino"],
-                        "src_size": candidate["src_size"],
-                        "src_mtime_ns": candidate["src_mtime_ns"],
-                    }
-        return None
+        return {str(r["stage"]): int(r["cnt"]) for r in rows}
+
+    def lookup_created_file_mutation(
+        self,
+        path: str,
+        *,
+        cur_dev: str,
+        cur_ino: str,
+        cur_size: int,
+        cur_mtime_ns: int,
+    ) -> bool:
+        """检查目标文件是否由标签清洗自动新建（且未被外部篡改）。"""
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT new_dev, new_ino, new_size, new_mtime_ns
+                  FROM file_mutations
+                 WHERE path = ? AND kind = 'tag_clean_create'
+                 ORDER BY id DESC
+                """,
+                (path,),
+            ).fetchall()
+        for r in rows:
+            if (
+                str(r["new_dev"]) == str(cur_dev)
+                and str(r["new_ino"]) == str(cur_ino)
+                and int(r["new_size"]) == int(cur_size)
+                and int(r["new_mtime_ns"]) == int(cur_mtime_ns)
+            ):
+                return True
+        return False
 
     def record_file_mutation(
         self,

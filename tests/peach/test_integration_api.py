@@ -373,6 +373,10 @@ class _IntegrationMixin:
         self.assertEqual(undo_body["failed"], 0, undo_body)
         self.assertEqual(undo_body["status"], "completed")
         self.assertTrue(vid.is_file() and nfo.is_file())
+        restored_bak = nfo.with_suffix(".nfo.bak")
+        # 原始 .nfo.bak 必须随视频与清洗后 NFO 一并恢复，绝不删除
+        self.assertTrue(restored_bak.is_file())
+        self.assertIn(b"<tag>   </tag>", restored_bak.read_bytes())
         self.assertFalse(dst_vid.exists() or dst_nfo.exists() or bak_nfo.exists())
 
         # 场景 B：NFO 被外部篡改 -> 整组拒绝回滚，避免视频与 NFO 分离
@@ -443,6 +447,224 @@ class _IntegrationMixin:
                     dst_mtime_ns=200,
                 )
         self.assertLessEqual(read_opens["count"], 1)
+
+    def test_startup_recovers_stale_running_batch_after_crash(self) -> None:
+        from module.peach.transfer import mark_undo_batch_status
+
+        clip = self._touch(self.downloads / "TGChan" / "crash_clip.mp4", b"crash-payload")
+        organizer.enqueue_downloaded_file(str(clip), "TGChan", caption="SSIS-999")
+        organizer.build_plan(self.org_cfg)
+
+        with mock.patch(
+            "module.peach.transfer.append_undo_row_dedup",
+            side_effect=OSError("simulated sudden exit before csv"),
+        ):
+            exec_res = organizer.execute_plan(self.org_cfg)
+        self.assertFalse(exec_res["ok"])
+        dst_clip = Path(exec_res["results"][0]["target"])
+        log_path = Path(exec_res["results"][0]["backup"])
+        # 模拟进程崩溃：state 遗留在 running
+        mark_undo_batch_status(log_path, "running")
+
+        # 另置一个含 manual_review 未决事务的批次，验证启动恢复不会错误解锁
+        stuck_log = self.data_dir / "undo_log_stuck.csv"
+        stuck_log.write_text("current_path,original_path,dst_dev,dst_ino,dst_size,dst_mtime_ns\n", encoding="utf-8-sig")
+        mark_undo_batch_status(stuck_log, "running")
+        self.svc.task_store.journal_intent(
+            "stuck-task", 1,
+            src=str(self.downloads / "TGChan" / "x.mp4"),
+            dst=str(self.library / "02_素人_社媒" / "tg" / "x.mp4"),
+            src_dev="1", src_ino="2", src_size=3, src_mtime_ns=4,
+            undo_log=str(stuck_log),
+        )
+        self.svc.task_store.journal_update("stuck-task", 1, stage="manual_review", error="conflict")
+
+        self.svc.startup()
+        logs_data = self._get_undo_logs()
+        self.assertEqual(logs_data["statuses"][log_path.name]["status"], "ready")
+        self.assertEqual(logs_data["statuses"][stuck_log.name]["status"], "needs_review")
+
+        undo_body, undo_code = self._post_undo(log_path.name)
+        self.assertEqual(undo_code, 200)
+        self.assertEqual(undo_body["restored"], 1)
+        self.assertEqual(undo_body["status"], "completed")
+        self.assertTrue(clip.is_file() and not dst_clip.exists())
+
+    def test_mid_group_undo_failure_reverts_moved_members_and_preserves_backup(self) -> None:
+        vid = self._touch(self.downloads / "TGChan" / "grp.mp4", b"grp-video")
+        nfo = self._touch(
+            self.downloads / "TGChan" / "grp.nfo",
+            b"<movie><title>grp</title><tag>HD</tag><tag>   </tag><genre>POV</genre></movie>",
+        )
+        organizer.build_plan(self.org_cfg)
+        exec_res = organizer.execute_plan(self.org_cfg)
+        self.assertTrue(exec_res["ok"])
+        dst_vid = Path(exec_res["results"][0]["target"])
+        dst_nfo = dst_vid.with_suffix(".nfo")
+        log_name = Path(exec_res["results"][0]["backup"]).name
+
+        prev_body, _ = self._post_action(
+            "clean-tags",
+            {"background": True, "execute": False, "create_missing_nfo": False, "backup_nfo": True},
+        )
+        prev_done = self._poll_task(prev_body["task_id"])
+        exec_body, _ = self._post_action(
+            "clean-tags",
+            {
+                "background": True,
+                "execute": True,
+                "create_missing_nfo": False,
+                "backup_nfo": True,
+                "preview_id": prev_done["result"]["preview_id"],
+            },
+        )
+        self._poll_task(exec_body["task_id"])
+        bak_nfo = dst_nfo.with_suffix(".nfo.bak")
+        self.assertTrue(bak_nfo.is_file())
+
+        move_calls = {"n": 0}
+
+        def _fail_second_move(src, dst, *args, **kwargs):
+            move_calls["n"] += 1
+            if move_calls["n"] == 2:
+                raise OSError("simulated busy video file")
+            return real_move_exclusive(src, dst, *args, **kwargs)
+
+        with mock.patch("module.peach.transfer.move_exclusive", side_effect=_fail_second_move):
+            undo_body, _ = self._post_undo(log_name)
+        self.assertEqual(undo_body["restored"], 0)
+        self.assertGreaterEqual(undo_body["failed"], 1)
+        self.assertEqual(undo_body["status"], "needs_review")
+        # 组内已移动成员必须已撤回，原始备份必须完整保留
+        self.assertTrue(dst_vid.is_file() and dst_nfo.is_file() and bak_nfo.is_file())
+        self.assertFalse(vid.exists() or nfo.exists() or nfo.with_suffix(".nfo.bak").exists())
+
+    def test_scheduled_tag_clean_tracks_nfo_and_auto_created_nfo_on_undo(self) -> None:
+        # 视频 1 带原有 NFO；视频 2 无 NFO（由定时洗标自动生成）
+        vid1 = self._touch(self.downloads / "TGChan" / "sched_one.mp4", b"s1")
+        nfo1 = self._touch(
+            self.downloads / "TGChan" / "sched_one.nfo",
+            b"<movie><title>s1</title><tag>HD</tag><tag>   </tag><genre>POV</genre></movie>",
+        )
+        vid2 = self._touch(self.downloads / "TGChan" / "sched_two.mp4", b"s2")
+        organizer.build_plan(self.org_cfg)
+        exec_res = organizer.execute_plan(self.org_cfg)
+        self.assertTrue(exec_res["ok"])
+        log_name = Path(exec_res["results"][0]["backup"]).name
+        dst_map = {Path(r["source"]).name: Path(r["target"]) for r in exec_res["results"]}
+        dst_nfo2 = dst_map["sched_two.mp4"].with_suffix(".nfo")
+
+        # 直接运行真实调度循环一轮（auto_clean_tags_minutes=1）
+        self.svc.config.auto_clean_tags_minutes = 1
+        self.svc.config.auto_organize_minutes = 0
+        self.svc.config.auto_dislike_seconds = 0
+        self.svc.config.maintenance_hours = 0
+        self.svc._scheduler_stop = threading.Event()
+        real_wait = self.svc._scheduler_stop.wait
+        waits = {"n": 0}
+
+        def _stop_after_first_wait(_timeout):
+            waits["n"] += 1
+            if waits["n"] >= 2:
+                self.svc._scheduler_stop.set()
+                return True
+            return False
+
+        with mock.patch.object(self.svc._scheduler_stop, "wait", side_effect=_stop_after_first_wait), mock.patch(
+            "module.peach.service.time.monotonic", side_effect=[0.0, 120.0, 120.0, 120.0]
+        ):
+            self.svc._scheduler_loop()
+
+        self.assertTrue(dst_nfo2.is_file())
+        undo_body, _ = self._post_undo(log_name)
+        self.assertEqual(undo_body["restored"], 3, undo_body)
+        self.assertEqual(undo_body["failed"], 0, undo_body)
+        self.assertEqual(undo_body["status"], "completed")
+        self.assertTrue(vid1.is_file() and nfo1.is_file() and nfo1.with_suffix(".nfo.bak").is_file())
+        self.assertTrue(vid2.is_file() and vid2.with_suffix(".nfo").is_file())
+        self.assertFalse(dst_nfo2.exists())
+
+    def test_legacy_journal_rejects_in_place_modified_mtime(self) -> None:
+        dst = self._touch(
+            self.library / "02_素人_社媒" / "tg" / "TGChan" / "inplace.mp4",
+            b"AAAA",
+        )
+        orig = self.downloads / "TGChan" / "inplace.mp4"
+        st_before = dst.stat(follow_symlinks=False)
+        self.svc.task_store.journal_intent(
+            "inplace-task",
+            1,
+            src=str(orig),
+            dst=str(dst),
+            src_dev=str(st_before.st_dev),
+            src_ino=str(st_before.st_ino),
+            src_size=4,
+            src_mtime_ns=int(st_before.st_mtime_ns),
+            undo_log="/logs/undo_log_inplace.csv",
+        )
+        self.svc.task_store.journal_update(
+            "inplace-task",
+            1,
+            stage="committed",
+            move_mode="fast",
+            dst_dev=str(st_before.st_dev),
+            dst_ino=str(st_before.st_ino),
+        )
+        # 原地修改：相同大小(4字节)、相同 inode，仅内容与 mtime_ns 改变
+        dst.write_bytes(b"BBBB")
+        os.utime(dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 5_000_000_000))
+
+        legacy_csv = self.data_dir / "undo_log_inplace.csv"
+        with legacy_csv.open("w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.writer(fh)
+            w.writerow(["current_path", "original_path"])
+            w.writerow([str(dst), str(orig)])
+
+        body, _ = self._post_undo(legacy_csv.name)
+        self.assertEqual(body["restored"], 0)
+        self.assertEqual(body["failed"], 1)
+        self.assertEqual(body["status"], "needs_review")
+        self.assertEqual(dst.read_bytes(), b"BBBB")
+
+    def test_indexed_journal_identity_lookup_uses_index(self) -> None:
+        for i in range(50):
+            self.svc.task_store.journal_intent(
+                f"idx-task-{i}",
+                1,
+                src=f"/old_src/f_{i}.mp4",
+                dst=f"/old_lib/f_{i}.mp4",
+                src_dev="1",
+                src_ino=str(i + 1),
+                src_size=10,
+                src_mtime_ns=100 + i,
+                undo_log=f"/logs/undo_log_idx_{i}.csv",
+            )
+            self.svc.task_store.journal_update(
+                f"idx-task-{i}", 1, stage="committed", dst_dev="1", dst_ino=str(i + 1)
+            )
+        hit = self.svc.task_store.lookup_journal_identity(
+            str(self.data_dir / "undo_log_idx_25.csv"),
+            "/new_lib/f_25.mp4",
+            "/new_src/f_25.mp4",
+            raw_dst="/old_lib/f_25.mp4",
+            raw_src="/old_src/f_25.mp4",
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(int(hit["src_mtime_ns"]), 125)
+        from contextlib import closing
+        with closing(self.svc.task_store._connect()) as conn:
+            plan_rows = conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT dst_dev, dst_ino, src_size, src_mtime_ns, move_mode
+                  FROM move_journal
+                 WHERE undo_log_name = ? AND dst IN (?) AND src IN (?)
+                   AND dst_dev != '' AND dst_ino != ''
+                """,
+                ("undo_log_idx_25.csv", "/old_lib/f_25.mp4", "/old_src/f_25.mp4"),
+            ).fetchall()
+        plan_text = " ".join(str(r[3]) for r in plan_rows)
+        self.assertIn("idx_move_journal_lookup", plan_text)
 
 
 class PeachServiceIntegrationTests(_IntegrationMixin, unittest.TestCase):
