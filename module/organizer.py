@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -2565,6 +2566,32 @@ def _compare_media_content(
         return False, ""
 
 
+def _stat_identity_tuple(path: str) -> Optional[Tuple[int, int, int, int]]:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _compare_media_content_verified(
+    left: str, right: str, *, size_only: bool = False
+) -> Tuple[bool, str, Optional[Tuple[int, int, int, int]], Optional[Tuple[int, int, int, int]]]:
+    """Compare media content while verifying neither source nor keeper changed during hashing."""
+    left_before = _stat_identity_tuple(left)
+    right_before = _stat_identity_tuple(right)
+    if left_before is None or right_before is None:
+        return False, "changed", None, None
+    is_identical, match_mode = _compare_media_content(left, right, size_only=size_only)
+    left_after = _stat_identity_tuple(left)
+    right_after = _stat_identity_tuple(right)
+    if left_after != left_before or right_after != right_before:
+        return False, "changed", None, None
+    return is_identical, match_mode, left_before, right_before
+
+
 def _files_have_identical_content(
     left: str, right: str, *, size_only: bool = False
 ) -> bool:
@@ -4028,38 +4055,71 @@ def _execute_peach_entry(
                 entry["message"] = "文件已在目标位置"
                 return entry
 
-            # PeachVault 严禁受 ASMR 远程挂载 size_only 影响，必须完整校验内容哈希
-            is_identical, match_mode = _compare_media_content(
+            # PeachVault 严禁受 ASMR 远程挂载 size_only 影响，且必须在哈希前后锁定源件与保留件身份
+            is_identical, match_mode, src_id_tuple, dst_id_tuple = _compare_media_content_verified(
                 source, target, size_only=False
             )
+            if match_mode == "changed" or src_id_tuple is None or dst_id_tuple is None:
+                entry["status"] = "failed"
+                entry["message"] = "去重比对期间源文件或目标保留件发生变化，已中止清理并保留双方文件"
+                return entry
             entry["duplicate"] = is_identical
             if policy == "drop_source" or (
                 is_identical and policy in ("dedupe", "rename")
             ):
-                try:
-                    src_size = os.path.getsize(source)
-                except OSError:
-                    src_size = 0
+                src_size = src_id_tuple[2]
+                src_fp = f"{src_id_tuple[0]}:{src_id_tuple[1]}:{src_id_tuple[2]}:{src_id_tuple[3]}"
+                dst_fp = f"{dst_id_tuple[0]}:{dst_id_tuple[1]}:{dst_id_tuple[2]}:{dst_id_tuple[3]}"
                 src_path = Path(source)
+                target_path = Path(target)
                 archived_to_trash = False
+                identity_changed_err = ""
                 backup_ref = ""
                 try:
-                    src_resolved = src_path.resolve()
+                    src_resolved = src_path.resolve(strict=True)
+                    dst_resolved = target_path.resolve(strict=True)
+                except OSError as exc:
+                    entry["status"] = "failed"
+                    entry["message"] = f"清理前源文件或保留件已消失或不可访问，已中止清理: {exc}"
+                    return entry
+
+                try:
                     trash_root = svc.cleanup.root(src_resolved)
-                    attrs = src_resolved.stat(follow_symlinks=False)
-                    cand = Candidate(
-                        path=src_resolved,
-                        fingerprint=peach_signature(attrs),
-                        size=attrs.st_size,
-                    )
-                    with closing(svc.cleanup.connect()) as db:
-                        svc.cleanup.archive(db, cand)
-                    archived_to_trash = True
-                    backup_ref = str(trash_root / ".peach-tidy-trash")
-                except (OSError, ValueError, sqlite3.Error):
-                    archived_to_trash = False
+                    svc.cleanup.root(dst_resolved)
+                    in_peach_mounts = True
+                except ValueError:
+                    trash_root = None
+                    in_peach_mounts = False
+
+                if in_peach_mounts and trash_root is not None:
+                    try:
+                        cand = Candidate(
+                            path=src_resolved,
+                            fingerprint=src_fp,
+                            size=src_size,
+                            keeper=dst_resolved,
+                            keeper_fingerprint=dst_fp,
+                        )
+                        with closing(svc.cleanup.connect()) as db:
+                            svc.cleanup.archive(db, cand)
+                        archived_to_trash = True
+                        backup_ref = str(trash_root / ".peach-tidy-trash")
+                    except (ValueError, FileNotFoundError) as exc:
+                        identity_changed_err = str(exc)
+                    except (OSError, sqlite3.Error):
+                        archived_to_trash = False
+
+                if identity_changed_err:
+                    entry["status"] = "failed"
+                    entry["message"] = f"清理前身份校验未通过，已中止清理并保留现场: {identity_changed_err}"
+                    return entry
 
                 if not archived_to_trash:
+                    # 回退本地备份前再次核对源件与保留件身份，严禁降级删除已替换文件
+                    if _stat_identity_tuple(source) != src_id_tuple or _stat_identity_tuple(target) != dst_id_tuple:
+                        entry["status"] = "failed"
+                        entry["message"] = "清理回退前源文件或保留件发生变化，已中止清理并保留双方文件"
+                        return entry
                     try:
                         # 避免 PeachVault 重复文件回退写入 ASMR sync_root/.organize_backup
                         dup_backup_root = backup_root
@@ -4070,6 +4130,10 @@ def _execute_peach_entry(
                                 effective_root, config.backup_dir, batch_id
                             )
                         backup_ref = _backup_file(source, dup_backup_root)
+                        if _stat_identity_tuple(source) != src_id_tuple or _stat_identity_tuple(target) != dst_id_tuple:
+                            entry["status"] = "failed"
+                            entry["message"] = "移除前源文件或保留件发生变化，已保留双方文件"
+                            return entry
                         os.remove(source)
                     except Exception as exc:
                         entry["status"] = "failed"
@@ -4248,9 +4312,17 @@ def _execute_peach_entry(
                 if owning_root.is_dir():
                     try:
                         rst = owning_root.stat(follow_symlinks=False)
-                        svc.task_store.record_root_identity(
-                            str(owning_root), dev=str(rst.st_dev), ino=str(rst.st_ino)
-                        )
+                        if hasattr(svc.task_store, "record_batch_root_identity"):
+                            svc.task_store.record_batch_root_identity(
+                                undo_log_path.name,
+                                str(owning_root),
+                                dev=str(rst.st_dev),
+                                ino=str(rst.st_ino),
+                            )
+                        else:
+                            svc.task_store.record_root_identity(
+                                str(owning_root), dev=str(rst.st_dev), ino=str(rst.st_ino)
+                            )
                     except OSError:
                         pass
             svc.task_store.journal_intent(
@@ -4266,7 +4338,7 @@ def _execute_peach_entry(
                 group_key=forward_group_key,
                 meta=archive_meta_payload,
             )
-            group_journal_rows.append((seq, src_path, dst_path, expected_plan, archive_meta_payload))
+            group_journal_rows.append((seq, src_path, dst_path, expected_plan, before_st, archive_meta_payload))
             for comp_src, comp_dst, comp_expected, comp_st in companion_plans:
                 comp_seq = svc.task_store.next_journal_seq(journal_task_id)
                 svc.task_store.journal_intent(
@@ -4281,58 +4353,97 @@ def _execute_peach_entry(
                     undo_log=str(undo_log_path),
                     group_key=forward_group_key,
                 )
-                group_journal_rows.append((comp_seq, comp_src, comp_dst, comp_expected, None))
+                group_journal_rows.append((comp_seq, comp_src, comp_dst, comp_expected, comp_st, None))
         except Exception as exc:
             entry["status"] = "failed"
             entry["message"] = f"写入移动日志失败，已中止移动以保护源文件: {exc}"
             return entry
 
+        published_ids: Dict[int, Dict[str, Any]] = {}
+
         def _make_journal_hook(row_seq: int):
             def _hook(**kw: Any) -> None:
+                if kw.get("stage") == "published":
+                    published_ids[row_seq] = {
+                        "dst_dev": str(kw.get("dst_dev") or ""),
+                        "dst_ino": str(kw.get("dst_ino") or ""),
+                        "dst_size": kw.get("dst_size"),
+                        "dst_mtime_ns": kw.get("dst_mtime_ns"),
+                    }
                 svc.task_store.journal_update(journal_task_id, row_seq, **kw)
             return _hook
 
-        # 第二阶段：成组移动；任一成员失败立即反向撤回已移动成员，保证视频与 NFO 不分离
-        moved_forward: List[Tuple[int, Path, Path]] = []
+        # 第二阶段：成组移动；任一成员失败立即核验发布身份后反向撤回，原子结束未尝试成员
+        from module.peach.transfer import _item_matches_undo_dst_identity
+
+        moved_forward: List[Tuple[int, Path, Path, Dict[str, Any]]] = []
+        failed_seq: Optional[int] = None
         move_mode = "fast"
         move_error = ""
-        for idx_row, (row_seq, m_src, m_dst, m_expected, _) in enumerate(group_journal_rows):
+        for idx_row, (row_seq, m_src, m_dst, m_expected, m_st, _) in enumerate(group_journal_rows):
             try:
                 cur_mode = move_exclusive(
                     m_src,
                     m_dst,
                     expected=m_expected,
+                    expected_dev=str(m_st.st_dev),
+                    expected_ino=str(m_st.st_ino),
+                    expected_size=int(m_st.st_size),
+                    expected_mtime_ns=int(m_st.st_mtime_ns),
                     journal_hook=_make_journal_hook(row_seq),
                 )
                 if idx_row == 0:
                     move_mode = cur_mode
-                moved_forward.append((row_seq, m_dst, m_src))
+                pub_id = published_ids.get(row_seq) or {}
+                moved_forward.append((row_seq, m_dst, m_src, dict(pub_id)))
             except (OSError, ValueError) as exc:
+                failed_seq = row_seq
                 move_error = f"{m_src.name}: {exc}"
-                try:
-                    svc.task_store.journal_update(
-                        journal_task_id, row_seq, stage="failed", error=str(exc)
-                    )
-                except Exception:
-                    pass
                 break
 
         if move_error:
             revert_errors: List[str] = []
-            for r_seq, r_dst, r_src in reversed(moved_forward):
+            stage_map: Dict[int, Tuple[str, str]] = {}
+            for r_seq, r_dst, r_src, pub_id in reversed(moved_forward):
+                if not _item_matches_undo_dst_identity(r_dst, pub_id):
+                    revert_errors.append(f"撤回前目标身份不符，已保留现场 {r_dst.name}")
+                    stage_map[r_seq] = ("manual_review", "撤回前目标身份不符，已保留现场")
+                    continue
                 try:
-                    move_exclusive(r_dst, r_src)
-                    svc.task_store.journal_update(
-                        journal_task_id, r_seq, stage="failed", error="同组其他文件失败，已自动撤回"
+                    move_exclusive(
+                        r_dst,
+                        r_src,
+                        expected_dev=str(pub_id.get("dst_dev") or ""),
+                        expected_ino=str(pub_id.get("dst_ino") or ""),
+                        expected_size=int(pub_id["dst_size"]) if pub_id.get("dst_size") is not None else None,
+                        expected_mtime_ns=int(pub_id["dst_mtime_ns"]) if pub_id.get("dst_mtime_ns") is not None else None,
                     )
+                    stage_map[r_seq] = ("reverted", "同组其他文件失败，已自动撤回")
                 except Exception as rev_exc:
                     revert_errors.append(f"撤回失败 {r_dst.name}: {rev_exc}")
+                    stage_map[r_seq] = ("manual_review", str(rev_exc))
+
+            # 同一事务内原子结束全组成员：区分 failed / reverted / manual_review / not_started
+            updates: List[Tuple[int, str, str]] = []
+            for row_seq, _, _, _, _, _ in group_journal_rows:
+                if row_seq in stage_map:
+                    updates.append((row_seq, stage_map[row_seq][0], stage_map[row_seq][1]))
+                elif row_seq == failed_seq:
+                    updates.append((row_seq, "failed", move_error))
+                else:
+                    updates.append((row_seq, "not_started", f"同组前序文件失败，未执行：{move_error}"))
+            if hasattr(svc.task_store, "update_journal_stages_atomic"):
+                try:
+                    svc.task_store.update_journal_stages_atomic(journal_task_id, updates)
+                except Exception:
+                    pass
+            else:
+                for row_seq, st_name, st_err in updates:
                     try:
-                        svc.task_store.journal_update(
-                            journal_task_id, r_seq, stage="manual_review", error=str(rev_exc)
-                        )
+                        svc.task_store.journal_update(journal_task_id, row_seq, stage=st_name, error=st_err)
                     except Exception:
                         pass
+
             entry["status"] = "failed"
             msg = f"移动失败: {move_error}"
             if moved_forward and not revert_errors:
@@ -4344,20 +4455,29 @@ def _execute_peach_entry(
 
         # 第三阶段：整组移动成功后写入回滚 CSV，并在单一 SQLite 事务内原子提交 journal + archive_metadata
         row_stats: Dict[int, Tuple[str, str, Optional[int], Optional[int]]] = {}
-        for row_seq, _, m_dst, _, _ in group_journal_rows:
-            try:
-                m_st = m_dst.stat(follow_symlinks=False)
+        for row_seq, _, m_dst, _, _, _ in group_journal_rows:
+            pub_id = published_ids.get(row_seq) or {}
+            if pub_id.get("dst_dev") and pub_id.get("dst_ino"):
                 row_stats[row_seq] = (
-                    str(m_st.st_dev),
-                    str(m_st.st_ino),
-                    int(m_st.st_size),
-                    int(m_st.st_mtime_ns),
+                    str(pub_id["dst_dev"]),
+                    str(pub_id["dst_ino"]),
+                    int(pub_id["dst_size"]) if pub_id.get("dst_size") is not None else None,
+                    int(pub_id["dst_mtime_ns"]) if pub_id.get("dst_mtime_ns") is not None else None,
                 )
-            except OSError:
-                row_stats[row_seq] = ("", "", None, None)
+            else:
+                try:
+                    m_st = m_dst.stat(follow_symlinks=False)
+                    row_stats[row_seq] = (
+                        str(m_st.st_dev),
+                        str(m_st.st_ino),
+                        int(m_st.st_size),
+                        int(m_st.st_mtime_ns),
+                    )
+                except OSError:
+                    row_stats[row_seq] = ("", "", None, None)
 
         undo_error = ""
-        for row_seq, m_src, m_dst, _, _ in group_journal_rows:
+        for row_seq, m_src, m_dst, _, _, _ in group_journal_rows:
             d_dev, d_ino, d_size, d_mtime = row_stats[row_seq]
             try:
                 append_undo_row_dedup(
@@ -4383,7 +4503,7 @@ def _execute_peach_entry(
             return entry
 
         commit_errors: List[str] = []
-        for row_seq, m_src, m_dst, _, meta_payload in group_journal_rows:
+        for row_seq, m_src, m_dst, _, _, meta_payload in group_journal_rows:
             d_dev, d_ino, d_size, d_mtime = row_stats[row_seq]
             try:
                 if meta_payload is not None:

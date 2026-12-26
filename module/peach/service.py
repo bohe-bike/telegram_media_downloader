@@ -520,6 +520,7 @@ class PeachService:
                             ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                             if any(p.status == "PLANNED" for p in plans):
                                 undo_path = self.data_dir / f"undo_log_{ts}.csv"
+                                self._record_batch_roots(undo_path.name, [p.src for p in plans if p.status == "PLANNED"])
                                 protected = ([self.sources_dir] if self.sources_dir else []) + sources
                                 moved, failed, _, removed_dirs = execute_plans(
                                     plans,
@@ -784,6 +785,8 @@ class PeachService:
         if execute:
             self.latest_preview_path.unlink(missing_ok=True)
             undo_path = self.data_dir / (f"undo_log_codes_{ts}.csv" if review_codes else f"undo_log_{ts}.csv")
+            if not review_codes:
+                self._record_batch_roots(undo_path.name, [p.src for p in plans if p.status == "PLANNED"])
             progress.stage = "移动文件"
             progress.files = 0
             protected = ([self.sources_dir] if self.sources_dir else []) + sources
@@ -1357,6 +1360,37 @@ class PeachService:
             self.cleanup.restore(str(token))
             self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance"])
         return {"ok": True}
+
+    def _record_batch_roots(self, undo_log_name: str, src_paths: List[Path]) -> None:
+        if not hasattr(self.task_store, "record_batch_root_identity"):
+            return
+        allowed = self.allowed_rollback_roots()
+        seen_roots: set[Path] = set()
+        for src in src_paths:
+            try:
+                src_res = Path(src).resolve()
+            except OSError:
+                continue
+            matched = []
+            for r in allowed:
+                try:
+                    src_res.relative_to(r)
+                    matched.append(r)
+                except ValueError:
+                    continue
+            if not matched:
+                continue
+            owning = max(matched, key=lambda r: len(r.parts))
+            if owning in seen_roots or not owning.is_dir():
+                continue
+            seen_roots.add(owning)
+            try:
+                rst = owning.stat(follow_symlinks=False)
+                self.task_store.record_batch_root_identity(
+                    undo_log_name, str(owning), dev=str(rst.st_dev), ino=str(rst.st_ino)
+                )
+            except OSError:
+                pass
 
     def get_undo_logs(self) -> Dict[str, Any]:
         logs = sorted(

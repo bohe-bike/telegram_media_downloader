@@ -210,6 +210,19 @@ class TaskStore:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS batch_root_identities (
+                    undo_log_name TEXT NOT NULL,
+                    root_path TEXT NOT NULL,
+                    dev TEXT NOT NULL,
+                    ino TEXT NOT NULL,
+                    sentinel TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (undo_log_name, root_path)
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS file_mutations (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     path TEXT NOT NULL,
@@ -926,22 +939,33 @@ class TaskStore:
         dev: str,
         ino: str,
         sentinel: str = "",
+        force_rebind: bool = False,
     ) -> None:
+        """默认采用不可覆盖写入（INSERT OR IGNORE），防止后续批次静默覆盖旧目录身份。"""
         now = time.time()
         norm = str(Path(root_path).resolve())
         with self._lock, closing(self._connect()) as conn, conn:
-            conn.execute(
-                """
-                INSERT INTO root_identities(root_path, dev, ino, sentinel, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(root_path) DO UPDATE SET
-                    dev = excluded.dev,
-                    ino = excluded.ino,
-                    sentinel = CASE WHEN excluded.sentinel != '' THEN excluded.sentinel ELSE root_identities.sentinel END,
-                    updated_at = excluded.updated_at
-                """,
-                (norm, str(dev), str(ino), sentinel, now),
-            )
+            if force_rebind:
+                conn.execute(
+                    """
+                    INSERT INTO root_identities(root_path, dev, ino, sentinel, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(root_path) DO UPDATE SET
+                        dev = excluded.dev,
+                        ino = excluded.ino,
+                        sentinel = CASE WHEN excluded.sentinel != '' THEN excluded.sentinel ELSE root_identities.sentinel END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (norm, str(dev), str(ino), sentinel, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO root_identities(root_path, dev, ino, sentinel, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (norm, str(dev), str(ino), sentinel, now),
+                )
 
     def get_root_identity(self, root_path: str) -> Optional[Dict[str, Any]]:
         norm = str(Path(root_path).resolve())
@@ -951,6 +975,77 @@ class TaskStore:
                 (norm,),
             ).fetchone()
         return dict(row) if row else None
+
+    def record_batch_root_identity(
+        self,
+        undo_log_name: str,
+        root_path: str,
+        *,
+        dev: str,
+        ino: str,
+        sentinel: str = "",
+    ) -> None:
+        """按批次与来源根目录写入不可覆盖的身份快照，杜绝新批次覆盖旧批次。"""
+        now = time.time()
+        norm = str(Path(root_path).resolve())
+        log_name = Path(undo_log_name).name
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO batch_root_identities(
+                    undo_log_name, root_path, dev, ino, sentinel, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (log_name, norm, str(dev), str(ino), sentinel, now),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO root_identities(root_path, dev, ino, sentinel, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (norm, str(dev), str(ino), sentinel, now),
+            )
+
+    def get_batch_root_identity(self, undo_log_name: str, root_path: str) -> Optional[Dict[str, Any]]:
+        norm = str(Path(root_path).resolve())
+        log_name = Path(undo_log_name).name
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM batch_root_identities WHERE undo_log_name = ? AND root_path = ?",
+                (log_name, norm),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_journal_stages_atomic(
+        self,
+        task_id: str,
+        updates: List[tuple],
+    ) -> None:
+        """在同一 SQLite 事务内原子结束整组移动日志（区分 failed / reverted / not_started / manual_review）。"""
+        if not updates:
+            return
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            for seq, stage, error in updates:
+                conn.execute(
+                    "UPDATE move_journal SET stage = ?, error = ?, updated_at = ? WHERE task_id = ? AND seq = ?",
+                    (str(stage), str(error), now, task_id, int(seq)),
+                )
+
+    def list_committed_journal_rows_for_undo_log(self, undo_log: str) -> List[Dict[str, Any]]:
+        """返回指定批次已提交的全部正向移动记录，用于核对与原子补写被截断的 CSV。"""
+        log_name = Path(undo_log).name
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM move_journal
+                 WHERE undo_log_name = ? AND stage = 'committed'
+                 ORDER BY task_id ASC, seq ASC
+                """,
+                (log_name,),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def upsert_undo_batch(
         self,

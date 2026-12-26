@@ -325,6 +325,10 @@ class Cleanup:
             os.link(item.path, dest, follow_symlinks=False)
             if signature(dest.lstat()) != item.fingerprint or signature(item.path.lstat()) != item.fingerprint:
                 raise ValueError('移动期间文件发生变化')
+            if item.keeper:
+                kept_after = regular_file(item.keeper, self.root(item.keeper))
+                if item.keeper == item.path or signature(kept_after) != item.keeper_fingerprint:
+                    raise ValueError('移动期间保留文件发生变化')
             item.path.unlink()
         except (OSError, ValueError):
             with db:
