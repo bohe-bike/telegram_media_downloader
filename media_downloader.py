@@ -10,7 +10,7 @@ import pyrogram
 from loguru import logger
 from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 
-from module import archive, disk_guard, history_store, notifier, organizer
+from module import archive, disk_guard, history_store, notifier, organizer, web_log
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
 from module.download_stat import (
@@ -546,6 +546,7 @@ async def _get_media_meta(
 _FAILED_RETRY_CACHE: Dict[Tuple[str, int], Tuple[pyrogram.types.Message, TaskNode]] = {}
 MAX_FAILED_RETRY_CACHE = 500
 _ACTIVE_CLIENT: Optional[pyrogram.Client] = None
+_CLIENT_AUTH_ERROR: str = ""
 _WEB_TASK_SEQ = 10000
 
 
@@ -686,6 +687,12 @@ async def _dispatch_web_create_task(payload: dict) -> Tuple[bool, str, dict]:
 
 
 def _handle_web_create_task(payload: dict) -> Tuple[bool, str, dict]:
+    if _CLIENT_AUTH_ERROR:
+        return (
+            False,
+            "Telegram 会话已失效（请稍后重新登录 Telegram 会话后再下发下载任务）",
+            {},
+        )
     if _ACTIVE_CLIENT is None or not app.is_running:
         return (
             False,
@@ -1714,6 +1721,12 @@ async def _channel_auto_sync_loop(client: pyrogram.Client):
 
 
 def _handle_web_sync_all_channels() -> Tuple[bool, str, dict]:
+    if _CLIENT_AUTH_ERROR:
+        return (
+            False,
+            "Telegram 会话已失效（请稍后重新登录 Telegram 会话后再同步频道）",
+            get_auto_sync_status(),
+        )
     if _ACTIVE_CLIENT is None or not app.is_running:
         return (
             False,
@@ -1800,9 +1813,27 @@ async def stop_server(client: pyrogram.Client):
     await client.stop()
 
 
+async def _run_web_only_loop():
+    """Keep Web UI, organizer, and MeTube bridge alive when Telegram auth is unavailable."""
+    while app.is_running and not app.restart_program:
+        if (
+            app.config_dirty
+            and time.time() - app._last_config_flush >= app.config_flush_interval
+        ):
+            try:
+                app.update_config()
+            except Exception as error:
+                logger.warning("periodic config flush failed: {}", error)
+        await asyncio.sleep(1)
+
+
 def main():
     """Main function of the downloader."""
+    global _ACTIVE_CLIENT, _CLIENT_AUTH_ERROR
     tasks = []
+    client_started = False
+    bot_started = False
+    _CLIENT_AUTH_ERROR = ""
     client = HookClient(
         "media_downloader",
         api_id=app.api_id,
@@ -1818,8 +1849,25 @@ def main():
 
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
 
-        app.loop.run_until_complete(start_server(client))
-        global _ACTIVE_CLIENT
+        try:
+            app.loop.run_until_complete(start_server(client))
+            client_started = True
+        except pyrogram.errors.Unauthorized as auth_err:
+            _CLIENT_AUTH_ERROR = str(auth_err)
+            logger.error(
+                "Telegram 会话已失效（{}），已进入仅 Web/整理/MeTube 降级模式；"
+                "不会继续重启循环。如需恢复 Telegram 下载，请稍后移走旧的 "
+                "sessions/media_downloader.session 并重新交互登录。",
+                auth_err,
+            )
+            web_log.append_log(
+                "ERROR",
+                f"Telegram 会话已失效（{auth_err}），已进入仅 Web/整理/MeTube 降级模式",
+                "media_downloader:main",
+            )
+            app.loop.run_until_complete(_run_web_only_loop())
+            return
+
         _ACTIVE_CLIENT = client
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
@@ -1833,6 +1881,7 @@ def main():
             app.loop.run_until_complete(
                 start_download_bot(app, client, add_download_task, download_chat_task)
             )
+            bot_started = True
         _exec_loop()
     except KeyboardInterrupt:
         logger.info(_t("KeyboardInterrupt"))
@@ -1841,9 +1890,13 @@ def main():
     finally:
         _ACTIVE_CLIENT = None
         app.is_running = False
-        if app.bot_token:
+        if bot_started:
             app.loop.run_until_complete(stop_download_bot())
-        app.loop.run_until_complete(stop_server(client))
+        if client_started:
+            try:
+                app.loop.run_until_complete(stop_server(client))
+            except ConnectionError:
+                pass
         for task in tasks:
             task.cancel()
         if tasks:
