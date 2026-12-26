@@ -4156,7 +4156,66 @@ def _execute_peach_entry(
             mtime_ns=int(planned_stat.get("mtime_ns", before_st.st_mtime_ns)),
         )
 
-        # 先持久化移动意图日志（含分类依据），再执行移动；写回滚 CSV 失败时保留 published 状态待恢复
+        # 第一阶段：整组预校验所有配套文件（任一缺失、变化、越界或预览后出现同名冲突，均在移动主视频前中止）
+        orig_stem = src_path.stem
+        dst_stem = dst_path.stem
+        dst_parent = dst_path.parent
+        target_changed = os.path.abspath(target) != os.path.abspath(planned_target)
+        planned_comp_map = entry.get("peach_companion_targets") or {}
+        planned_comp_stats = entry.get("peach_companion_stats") or {}
+        companion_plans: List[Tuple[Path, Path, MovePlan, Any]] = []
+        companion_precheck_errors: List[str] = []
+        for comp_str in entry.get("peach_companions") or []:
+            comp_src = Path(comp_str)
+            if not comp_src.is_file():
+                companion_precheck_errors.append(f"{comp_src.name}: 文件已不存在")
+                continue
+            c_ok, c_err = _verify_file_stat(comp_str, planned_comp_stats.get(comp_str))
+            if not c_ok:
+                companion_precheck_errors.append(f"{comp_src.name}: {c_err}")
+                continue
+            if not target_changed and comp_str in planned_comp_map:
+                comp_dst = Path(planned_comp_map[comp_str])
+            else:
+                suffix_part = _peach_companion_suffix(
+                    comp_src.name, orig_stem, comp_src.suffix
+                )
+                comp_dst = dst_parent / f"{dst_stem}{suffix_part}"
+            if effective_root and not _is_path_within_root(
+                str(comp_dst), effective_root
+            ):
+                companion_precheck_errors.append(f"{comp_src.name}: 目标越界")
+                continue
+            if os.path.lexists(str(comp_dst)):
+                companion_precheck_errors.append(
+                    f"{comp_src.name}: 目标已存在同名文件（{comp_dst.name}）"
+                )
+                continue
+            try:
+                comp_st = comp_src.stat(follow_symlinks=False)
+            except OSError as exc:
+                companion_precheck_errors.append(f"{comp_src.name}: {exc}")
+                continue
+            comp_plan_stat = planned_comp_stats.get(comp_str) or {}
+            comp_expected = MovePlan(
+                src=comp_src,
+                dst=comp_dst,
+                category=str(entry.get("peach_category") or ""),
+                reason="配套文件",
+                size=int(comp_plan_stat.get("size", comp_st.st_size)),
+                mtime_ns=int(comp_plan_stat.get("mtime_ns", comp_st.st_mtime_ns)),
+            )
+            companion_plans.append((comp_src, comp_dst, comp_expected, comp_st))
+
+        if companion_precheck_errors:
+            entry["status"] = "failed"
+            entry["message"] = (
+                f"配套文件失败 {len(companion_precheck_errors)} 个（已中止整组移动，主视频保留在原处）："
+                f"{'，'.join(companion_precheck_errors[:3])}"
+            )
+            return entry
+
+        # 先持久化整组移动意图日志（主视频含分类依据），再执行移动
         archive_meta_payload = (
             {
                 "source_tag": str(entry.get("peach_source_tag") or ""),
@@ -4172,6 +4231,7 @@ def _execute_peach_entry(
             else None
         )
         seq = svc.task_store.next_journal_seq(journal_task_id)
+        group_journal_rows: List[Tuple[int, Path, Path, MovePlan, Optional[Dict[str, Any]]]] = []
         try:
             svc.task_store.journal_intent(
                 journal_task_id,
@@ -4185,140 +4245,8 @@ def _execute_peach_entry(
                 undo_log=str(undo_log_path),
                 meta=archive_meta_payload,
             )
-        except Exception as exc:
-            entry["status"] = "failed"
-            entry["message"] = f"写入移动日志失败，已中止移动以保护源文件: {exc}"
-            return entry
-
-        def _make_journal_hook(row_seq: int):
-            def _hook(**kw: Any) -> None:
-                svc.task_store.journal_update(journal_task_id, row_seq, **kw)
-            return _hook
-
-        try:
-            move_mode = move_exclusive(
-                src_path,
-                dst_path,
-                expected=expected_plan,
-                journal_hook=_make_journal_hook(seq),
-            )
-        except (OSError, ValueError) as exc:
-            try:
-                svc.task_store.journal_update(
-                    journal_task_id, seq, stage="failed", error=str(exc)
-                )
-            except Exception:
-                pass
-            entry["status"] = "failed"
-            entry["message"] = f"移动失败: {exc}"
-            return entry
-
-        dst_dev = dst_ino = ""
-        dst_size: Optional[int] = None
-        dst_mtime_ns: Optional[int] = None
-        try:
-            dst_st = dst_path.stat(follow_symlinks=False)
-            dst_dev = str(dst_st.st_dev)
-            dst_ino = str(dst_st.st_ino)
-            dst_size = int(dst_st.st_size)
-            dst_mtime_ns = int(dst_st.st_mtime_ns)
-        except OSError:
-            pass
-
-        undo_error = ""
-        try:
-            append_undo_row_dedup(
-                undo_log_path,
-                str(dst_path),
-                str(src_path),
-                dst_dev=dst_dev,
-                dst_ino=dst_ino,
-                dst_size=dst_size,
-                dst_mtime_ns=dst_mtime_ns,
-            )
-        except Exception as exc:
-            # 保留 move_journal 的 published 记录，供下次启动或人工核对自动补齐回滚 CSV
-            undo_error = str(exc)
-        else:
-            try:
-                svc.task_store.journal_update(
-                    journal_task_id, seq, stage="committed", error=""
-                )
-            except Exception:
-                pass
-            if entry.get("kind") == "video":
-                try:
-                    svc.task_store.record_archive_metadata(
-                        current_path=str(dst_path),
-                        original_path=str(src_path),
-                        source_tag=str(entry.get("peach_source_tag") or ""),
-                        channel_folder=str(entry.get("channel_folder") or ""),
-                        source_name=str(entry.get("peach_source_name") or ""),
-                        extra_hint=str(entry.get("peach_extra_hint") or ""),
-                        detected_code=str(entry.get("peach_code") or ""),
-                        category=str(entry.get("peach_category") or ""),
-                        reason=str(entry.get("peach_base_reason") or entry.get("reason") or ""),
-                        manual_override=bool(entry.get("peach_manual_override")),
-                        dst_dev=dst_dev,
-                        dst_ino=dst_ino,
-                        dst_size=dst_size or 0,
-                        dst_mtime_ns=dst_mtime_ns or 0,
-                    )
-                except Exception:
-                    pass
-            try:
-                svc.file_index.record_move(src_path, dst_path)
-            except Exception:
-                pass
-
-        if undo_error:
-            entry["backup"] = str(undo_log_path)
-            entry["status"] = "failed"
-            entry["message"] = (
-                f"文件已移动至 {target}，但写入回滚日志失败（已保留移动事务记录待恢复）：{undo_error}"
-            )
-            return entry
-
-        orig_stem = src_path.stem
-        dst_stem = dst_path.stem
-        dst_parent = dst_path.parent
-        target_changed = os.path.abspath(target) != os.path.abspath(planned_target)
-        planned_comp_map = entry.get("peach_companion_targets") or {}
-        planned_comp_stats = entry.get("peach_companion_stats") or {}
-        moved_companions = 0
-        companion_errors: List[str] = []
-        for comp_str in entry.get("peach_companions") or []:
-            comp_src = Path(comp_str)
-            if not comp_src.is_file():
-                companion_errors.append(f"{comp_src.name}: 文件已不存在")
-                continue
-            c_ok, c_err = _verify_file_stat(comp_str, planned_comp_stats.get(comp_str))
-            if not c_ok:
-                companion_errors.append(f"{comp_src.name}: {c_err}")
-                continue
-            if not target_changed and comp_str in planned_comp_map:
-                comp_dst = Path(planned_comp_map[comp_str])
-            else:
-                suffix_part = _peach_companion_suffix(
-                    comp_src.name, orig_stem, comp_src.suffix
-                )
-                comp_dst = dst_parent / f"{dst_stem}{suffix_part}"
-            if effective_root and not _is_path_within_root(
-                str(comp_dst), effective_root
-            ):
-                companion_errors.append(f"{comp_src.name}: 目标越界")
-                continue
-            try:
-                comp_st = comp_src.stat(follow_symlinks=False)
-                comp_plan_stat = planned_comp_stats.get(comp_str) or {}
-                comp_expected = MovePlan(
-                    src=comp_src,
-                    dst=comp_dst,
-                    category=str(entry.get("peach_category") or ""),
-                    reason="配套文件",
-                    size=int(comp_plan_stat.get("size", comp_st.st_size)),
-                    mtime_ns=int(comp_plan_stat.get("mtime_ns", comp_st.st_mtime_ns)),
-                )
+            group_journal_rows.append((seq, src_path, dst_path, expected_plan, archive_meta_payload))
+            for comp_src, comp_dst, comp_expected, comp_st in companion_plans:
                 comp_seq = svc.task_store.next_journal_seq(journal_task_id)
                 svc.task_store.journal_intent(
                     journal_task_id,
@@ -4331,61 +4259,134 @@ def _execute_peach_entry(
                     src_mtime_ns=int(comp_st.st_mtime_ns),
                     undo_log=str(undo_log_path),
                 )
+                group_journal_rows.append((comp_seq, comp_src, comp_dst, comp_expected, None))
+        except Exception as exc:
+            entry["status"] = "failed"
+            entry["message"] = f"写入移动日志失败，已中止移动以保护源文件: {exc}"
+            return entry
+
+        def _make_journal_hook(row_seq: int):
+            def _hook(**kw: Any) -> None:
+                svc.task_store.journal_update(journal_task_id, row_seq, **kw)
+            return _hook
+
+        # 第二阶段：成组移动；任一成员失败立即反向撤回已移动成员，保证视频与 NFO 不分离
+        moved_forward: List[Tuple[int, Path, Path]] = []
+        move_mode = "fast"
+        move_error = ""
+        for idx_row, (row_seq, m_src, m_dst, m_expected, _) in enumerate(group_journal_rows):
+            try:
+                cur_mode = move_exclusive(
+                    m_src,
+                    m_dst,
+                    expected=m_expected,
+                    journal_hook=_make_journal_hook(row_seq),
+                )
+                if idx_row == 0:
+                    move_mode = cur_mode
+                moved_forward.append((row_seq, m_dst, m_src))
+            except (OSError, ValueError) as exc:
+                move_error = f"{m_src.name}: {exc}"
                 try:
-                    move_exclusive(
-                        comp_src,
-                        comp_dst,
-                        expected=comp_expected,
-                        journal_hook=_make_journal_hook(comp_seq),
+                    svc.task_store.journal_update(
+                        journal_task_id, row_seq, stage="failed", error=str(exc)
                     )
-                except (OSError, ValueError) as exc:
+                except Exception:
+                    pass
+                break
+
+        if move_error:
+            revert_errors: List[str] = []
+            for r_seq, r_dst, r_src in reversed(moved_forward):
+                try:
+                    move_exclusive(r_dst, r_src)
+                    svc.task_store.journal_update(
+                        journal_task_id, r_seq, stage="failed", error="同组其他文件失败，已自动撤回"
+                    )
+                except Exception as rev_exc:
+                    revert_errors.append(f"撤回失败 {r_dst.name}: {rev_exc}")
                     try:
                         svc.task_store.journal_update(
-                            journal_task_id, comp_seq, stage="failed", error=str(exc)
+                            journal_task_id, r_seq, stage="manual_review", error=str(rev_exc)
                         )
                     except Exception:
                         pass
-                    companion_errors.append(f"{comp_src.name}: {exc}")
-                    continue
-                comp_dst_dev = comp_dst_ino = ""
-                comp_dst_size: Optional[int] = None
-                comp_dst_mtime_ns: Optional[int] = None
-                try:
-                    comp_dst_st = comp_dst.stat(follow_symlinks=False)
-                    comp_dst_dev = str(comp_dst_st.st_dev)
-                    comp_dst_ino = str(comp_dst_st.st_ino)
-                    comp_dst_size = int(comp_dst_st.st_size)
-                    comp_dst_mtime_ns = int(comp_dst_st.st_mtime_ns)
-                except OSError:
-                    pass
-                try:
-                    append_undo_row_dedup(
-                        undo_log_path,
-                        str(comp_dst),
-                        str(comp_src),
-                        dst_dev=comp_dst_dev,
-                        dst_ino=comp_dst_ino,
-                        dst_size=comp_dst_size,
-                        dst_mtime_ns=comp_dst_mtime_ns,
+            entry["status"] = "failed"
+            msg = f"移动失败: {move_error}"
+            if moved_forward and not revert_errors:
+                msg += "（已自动撤回同组已移动文件，保留原处）"
+            elif revert_errors:
+                msg += "；" + "；".join(revert_errors)
+            entry["message"] = msg
+            return entry
+
+        # 第三阶段：整组移动成功后写入回滚 CSV，并在单一 SQLite 事务内原子提交 journal + archive_metadata
+        row_stats: Dict[int, Tuple[str, str, Optional[int], Optional[int]]] = {}
+        for row_seq, _, m_dst, _, _ in group_journal_rows:
+            try:
+                m_st = m_dst.stat(follow_symlinks=False)
+                row_stats[row_seq] = (
+                    str(m_st.st_dev),
+                    str(m_st.st_ino),
+                    int(m_st.st_size),
+                    int(m_st.st_mtime_ns),
+                )
+            except OSError:
+                row_stats[row_seq] = ("", "", None, None)
+
+        undo_error = ""
+        for row_seq, m_src, m_dst, _, _ in group_journal_rows:
+            d_dev, d_ino, d_size, d_mtime = row_stats[row_seq]
+            try:
+                append_undo_row_dedup(
+                    undo_log_path,
+                    str(m_dst),
+                    str(m_src),
+                    dst_dev=d_dev,
+                    dst_ino=d_ino,
+                    dst_size=d_size,
+                    dst_mtime_ns=d_mtime,
+                )
+            except Exception as exc:
+                # 保留 move_journal 的 published 记录（含 meta_json），供启动/人工核对自动补齐 CSV 与分类元数据
+                undo_error = str(exc)
+                break
+
+        if undo_error:
+            entry["backup"] = str(undo_log_path)
+            entry["status"] = "failed"
+            entry["message"] = (
+                f"文件已移动至 {target}，但写入回滚日志失败（已保留移动事务记录待恢复）：{undo_error}"
+            )
+            return entry
+
+        for row_seq, m_src, m_dst, _, meta_payload in group_journal_rows:
+            d_dev, d_ino, d_size, d_mtime = row_stats[row_seq]
+            try:
+                if meta_payload is not None:
+                    commit_meta = dict(meta_payload)
+                    commit_meta["current_path"] = str(m_dst)
+                    commit_meta["original_path"] = str(m_src)
+                    svc.task_store.commit_journal_and_metadata(
+                        journal_task_id,
+                        row_seq,
+                        archive_meta=commit_meta,
+                        dst_dev=d_dev,
+                        dst_ino=d_ino,
+                        dst_size=d_size or 0,
+                        dst_mtime_ns=d_mtime or 0,
                     )
-                except Exception as exc:
-                    companion_errors.append(
-                        f"{comp_src.name}: 已移动但写入回滚日志失败（已保留移动日志待恢复）：{exc}"
-                    )
-                    continue
-                try:
-                    svc.task_store.journal_update(
-                        journal_task_id, comp_seq, stage="committed", error=""
-                    )
-                except Exception:
-                    pass
-                try:
-                    svc.file_index.record_move(comp_src, comp_dst)
-                except Exception:
-                    pass
-                moved_companions += 1
-            except (OSError, ValueError, sqlite3.Error) as exc:
-                companion_errors.append(f"{comp_src.name}: {exc}")
+                else:
+                    svc.task_store.commit_journal_and_metadata(journal_task_id, row_seq)
+            except Exception:
+                pass
+            try:
+                svc.file_index.record_move(m_src, m_dst)
+            except Exception:
+                pass
+
+        moved_companions = len(companion_plans)
+        companion_errors: List[str] = []
 
         try:
             svc.task_store.mark_stale(["cleanup:duplicate", "clean-tags", "maintenance"])

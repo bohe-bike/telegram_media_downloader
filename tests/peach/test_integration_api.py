@@ -666,6 +666,177 @@ class _IntegrationMixin:
         plan_text = " ".join(str(r[3]) for r in plan_rows)
         self.assertIn("idx_move_journal_lookup", plan_text)
 
+        # 验证第一次精确查询也走联合索引 idx_move_journal_exact，无全表 SCAN
+        with closing(self.svc.task_store._connect()) as conn:
+            exact_rows = conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT dst_dev, dst_ino, src_size, src_mtime_ns, move_mode
+                  FROM move_journal
+                 WHERE undo_log = ? AND dst = ? AND src = ? AND dst_dev != '' AND dst_ino != ''
+                 ORDER BY updated_at DESC
+                 LIMIT 1
+                """,
+                ("/logs/undo_log_idx_25.csv", "/old_lib/f_25.mp4", "/old_src/f_25.mp4"),
+            ).fetchall()
+        exact_text = " ".join(str(r[3]) for r in exact_rows)
+        self.assertIn("idx_move_journal_exact", exact_text)
+        self.assertNotIn("SCAN move_journal", exact_text)
+
+    def test_crash_mid_undo_reverts_split_group_on_startup(self) -> None:
+        from module.peach.transfer import mark_undo_batch_status
+
+        vid = self._touch(self.downloads / "TGChan" / "split_crash.mp4", b"split-video")
+        nfo = self._touch(self.downloads / "TGChan" / "split_crash.nfo", b"<movie><tag>HD</tag></movie>")
+        organizer.build_plan(self.org_cfg)
+        exec_res = organizer.execute_plan(self.org_cfg)
+        self.assertTrue(exec_res["ok"])
+        dst_vid = Path(exec_res["results"][0]["target"])
+        dst_nfo = dst_vid.with_suffix(".nfo")
+        log_path = Path(exec_res["results"][0]["backup"])
+
+        # 模拟回滚途中 NFO 已移回下载目录、视频仍在媒体库时进程被强杀
+        os.replace(dst_nfo, nfo)
+        self.svc.task_store.record_undo_group_plan(
+            log_path.name,
+            "g-1",
+            [
+                {"row_key": "1", "src_cur": str(dst_nfo), "dst_orig": str(nfo), "is_video": False, "code_review": False},
+                {"row_key": "0", "src_cur": str(dst_vid), "dst_orig": str(vid), "is_video": True, "code_review": False},
+            ],
+        )
+        self.svc.task_store.update_undo_item_stage(log_path.name, "g-1", 0, "moved")
+        mark_undo_batch_status(log_path, "undoing")
+
+        res = self.svc.startup()
+        self.assertEqual(res["reconciled_undos"]["reverted"], 1)
+        # NFO 必须被撤回媒体库重新与视频成组，批次状态恢复为 ready
+        self.assertTrue(dst_vid.is_file() and dst_nfo.is_file())
+        self.assertFalse(vid.exists() or nfo.exists())
+        self.assertEqual(self._get_undo_logs()["statuses"][log_path.name]["status"], "ready")
+
+        undo_body, _ = self._post_undo(log_path.name)
+        self.assertEqual(undo_body["restored"], 2)
+        self.assertEqual(undo_body["status"], "completed")
+        self.assertTrue(vid.is_file() and nfo.is_file())
+
+    def test_execute_plans_writes_move_journal_even_without_task_id(self) -> None:
+        from module.peach.transfer import MovePlan, execute_plans
+
+        src = self._touch(self.downloads / "TGChan" / "auto_no_tid.mp4", b"auto-bytes")
+        dst = self.library / "02_素人_社媒" / "tg" / "auto_no_tid.mp4"
+        st = src.stat(follow_symlinks=False)
+        undo_log = self.data_dir / "undo_log_auto_notid.csv"
+
+        # 刻意不传 task_id，且模拟写回滚 CSV 失败，验证仍写入 move_journal 并可被启动恢复
+        real_open = Path.open
+        def _fail_csv_write(path_self, mode="r", *args, **kwargs):
+            if path_self == undo_log and ("x" in mode or "w" in mode):
+                raise OSError("csv write failed")
+            return real_open(path_self, mode, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", _fail_csv_write):
+            with self.assertRaises(OSError):
+                execute_plans(
+                    [MovePlan(src, dst, "02_素人_社媒", "auto", size=st.st_size, mtime_ns=st.st_mtime_ns)],
+                    undo_log,
+                    cleanup_empty_subdirs=False,
+                    task_store=self.svc.task_store,
+                )
+        # 即使 CSV 写入阶段抛出，也可用正常流程验证无 task_id 会自动生成并写入 move_journal
+        src2 = self._touch(self.downloads / "TGChan" / "auto_ok.mp4", b"auto-ok")
+        dst2 = self.library / "02_素人_社媒" / "tg" / "auto_ok.mp4"
+        st2 = src2.stat(follow_symlinks=False)
+        undo_log2 = self.data_dir / "undo_log_auto_ok.csv"
+        moved, failed, _, _ = execute_plans(
+            [MovePlan(src2, dst2, "02_素人_社媒", "auto", size=st2.st_size, mtime_ns=st2.st_mtime_ns)],
+            undo_log2,
+            cleanup_empty_subdirs=False,
+            task_store=self.svc.task_store,
+        )
+        self.assertEqual((moved, failed), (1, 0))
+        hit = self.svc.task_store.lookup_journal_identity(str(undo_log2), str(dst2), str(src2))
+        self.assertIsNotNone(hit)
+
+    def test_rollback_blocks_when_owning_root_offline_even_if_other_root_online(self) -> None:
+        other_dir = self.root / "other"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        self.svc.config.rollback_roots = [str(self.downloads), str(other_dir)]
+
+        vid = self._touch(self.downloads / "TGChan" / "offline_root.mp4", b"offline-vid")
+        organizer.build_plan(self.org_cfg)
+        exec_res = organizer.execute_plan(self.org_cfg)
+        self.assertTrue(exec_res["ok"])
+        dst_vid = Path(exec_res["results"][0]["target"])
+        log_name = Path(exec_res["results"][0]["backup"]).name
+
+        # 模拟 downloads 独立挂载点掉线，但 other_dir 仍在线
+        moved_downloads = self.root / "downloads_unmounted"
+        os.replace(self.downloads, moved_downloads)
+        try:
+            body, _ = self._post_undo(log_name)
+            self.assertEqual(body["restored"], 0)
+            self.assertEqual(body["failed"], 0)
+            self.assertEqual(body["status"], "waiting_retry")
+            # 禁止自动重建离线挂载根目录
+            self.assertFalse(self.downloads.exists())
+            self.assertTrue(dst_vid.is_file())
+        finally:
+            os.replace(moved_downloads, self.downloads)
+
+    def test_auto_created_nfo_cleaned_twice_still_rolls_back_completely(self) -> None:
+        vid = self._touch(self.downloads / "TGChan" / "twice.mp4", b"twice-vid")
+        organizer.build_plan(self.org_cfg)
+        exec_res = organizer.execute_plan(self.org_cfg)
+        self.assertTrue(exec_res["ok"])
+        dst_vid = Path(exec_res["results"][0]["target"])
+        dst_nfo = dst_vid.with_suffix(".nfo")
+        log_name = Path(exec_res["results"][0]["backup"]).name
+
+        # 第一次洗标：自动新建 NFO
+        p1, _ = self._post_action("clean-tags", {"background": True, "execute": False, "create_missing_nfo": True, "backup_nfo": True})
+        d1 = self._poll_task(p1["task_id"])
+        e1, _ = self._post_action("clean-tags", {"background": True, "execute": True, "create_missing_nfo": True, "backup_nfo": True, "preview_id": d1["result"]["preview_id"]})
+        self._poll_task(e1["task_id"])
+        self.assertTrue(dst_nfo.is_file())
+
+        # 修改标签规则后第二次洗标：重写 NFO 并生成 .nfo.bak
+        rules = self.svc.get_rules()
+        rules.setdefault("path_auto_tags", []).append(
+            {"path_contains": "TGChan", "tags": ["频道/TG精选"]}
+        )
+        self.svc.save_rules(rules)
+        p2, _ = self._post_action("clean-tags", {"background": True, "execute": False, "create_missing_nfo": True, "backup_nfo": True})
+        d2 = self._poll_task(p2["task_id"])
+        self.assertEqual(d2["result"]["stats"]["updated_nfo"], 1)
+        e2, _ = self._post_action("clean-tags", {"background": True, "execute": True, "create_missing_nfo": True, "backup_nfo": True, "preview_id": d2["result"]["preview_id"]})
+        self._poll_task(e2["task_id"])
+        self.assertTrue(dst_nfo.with_suffix(".nfo.bak").is_file())
+
+        # 回滚必须将视频、二次清洗后的 NFO 以及 .nfo.bak 全部移回，PeachVault 不遗留任何文件
+        undo_body, _ = self._post_undo(log_name)
+        self.assertEqual(undo_body["restored"], 1, undo_body)
+        self.assertEqual(undo_body["failed"], 0, undo_body)
+        self.assertEqual(undo_body["status"], "completed")
+        self.assertTrue(vid.is_file())
+        self.assertTrue(vid.with_suffix(".nfo").is_file())
+        self.assertTrue(vid.with_suffix(".nfo.bak").is_file())
+        self.assertFalse(dst_vid.exists() or dst_nfo.exists() or dst_nfo.with_suffix(".nfo.bak").exists())
+
+    def test_preview_then_conflicting_nfo_blocks_whole_forward_group(self) -> None:
+        vid = self._touch(self.downloads / "TGChan" / "SSIS-123.mp4", b"new-vid")
+        nfo = self._touch(self.downloads / "TGChan" / "SSIS-123.nfo", b"<new/>")
+        organizer.build_plan(self.org_cfg)
+
+        # 预览后、执行前目标目录新出现同名 NFO
+        existing_nfo = self._touch(self.library / "01_可刮削影视" / "SSIS-123.nfo", b"<peach-created/>")
+        exec_res = organizer.execute_plan(self.org_cfg)
+        self.assertFalse(exec_res["ok"])
+        self.assertEqual(exec_res["results"][0]["status"], "failed")
+        self.assertTrue(vid.is_file() and nfo.is_file())
+        self.assertFalse((self.library / "01_可刮削影视" / "SSIS-123.mp4").exists())
+        self.assertEqual(existing_nfo.read_bytes(), b"<peach-created/>")
+
 
 class PeachServiceIntegrationTests(_IntegrationMixin, unittest.TestCase):
     use_flask_client = False

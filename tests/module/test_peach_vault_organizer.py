@@ -816,15 +816,14 @@ class PeachVaultOrganizerTestCase(unittest.TestCase):
         entry = next(e for e in plan["entries"] if e["source"] == vid)
         self.assertIn(srt, entry["peach_companions"])
 
-        # 执行前删除配套文件模拟缺失失败
+        # 执行前删除配套文件模拟缺失失败：整组预检中止，主视频保留在原处不拆散
         os.unlink(srt)
         res = organizer.execute_plan(self.config, [entry["id"]])
         self.assertFalse(res["ok"])
         self.assertEqual("failed", res["results"][0]["status"])
         self.assertIn("配套文件失败", res["results"][0]["message"])
-        # 主视频已安全移入并有回滚日志
-        self.assertTrue(os.path.isfile(res["results"][0]["target"]))
-        self.assertTrue(os.path.isfile(res["results"][0]["backup"]))
+        self.assertTrue(os.path.isfile(vid))
+        self.assertFalse(os.path.exists(res["results"][0]["target"]))
 
     def test_hot_reconfigure_blocks_structural_change_during_running_task(self):
         import copy

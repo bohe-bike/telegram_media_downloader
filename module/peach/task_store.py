@@ -123,8 +123,31 @@ class TaskStore:
                 )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_move_journal_stage ON move_journal(stage)")
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_move_journal_lookup ON move_journal(undo_log_name, dst, src)"
+                "CREATE INDEX IF NOT EXISTS idx_move_journal_exact ON move_journal(undo_log, dst, src, updated_at DESC)"
             )
+            conn.execute("DROP INDEX IF EXISTS idx_move_journal_lookup")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_move_journal_lookup ON move_journal(undo_log_name, dst, src, updated_at DESC)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS undo_journal (
+                    undo_log_name TEXT NOT NULL,
+                    group_key TEXT NOT NULL,
+                    item_seq INTEGER NOT NULL,
+                    row_key TEXT NOT NULL DEFAULT '',
+                    src_cur TEXT NOT NULL,
+                    dst_orig TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    is_video INTEGER NOT NULL DEFAULT 0,
+                    code_review INTEGER NOT NULL DEFAULT 0,
+                    error TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (undo_log_name, group_key, item_seq)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_undo_journal_stage ON undo_journal(stage)")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS file_mutations (
@@ -631,27 +654,259 @@ class TaskStore:
         cur_ino: str,
         cur_size: int,
         cur_mtime_ns: int,
-    ) -> bool:
-        """检查目标文件是否由标签清洗自动新建（且未被外部篡改）。"""
+    ) -> Tuple[bool, List[Dict[str, Any]]]:
+        """检查目标文件是否由标签清洗自动新建，并继续追踪其后续多次洗标修改链。"""
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
                 """
-                SELECT new_dev, new_ino, new_size, new_mtime_ns
-                  FROM file_mutations
-                 WHERE path = ? AND kind = 'tag_clean_create'
-                 ORDER BY id DESC
+                SELECT * FROM file_mutations
+                 WHERE path = ?
+                 ORDER BY id ASC
                 """,
                 (path,),
             ).fetchall()
-        for r in rows:
+        dicts = [dict(r) for r in rows]
+        create_indices = [i for i, r in enumerate(dicts) if r["kind"] == "tag_clean_create"]
+        for start_idx in reversed(create_indices):
+            c_row = dicts[start_idx]
+            state_dev = str(c_row["new_dev"])
+            state_ino = str(c_row["new_ino"])
+            state_size = int(c_row["new_size"])
+            state_mtime = int(c_row["new_mtime_ns"])
+            chain: List[Dict[str, Any]] = [c_row]
             if (
-                str(r["new_dev"]) == str(cur_dev)
-                and str(r["new_ino"]) == str(cur_ino)
-                and int(r["new_size"]) == int(cur_size)
-                and int(r["new_mtime_ns"]) == int(cur_mtime_ns)
+                state_dev == str(cur_dev)
+                and state_ino == str(cur_ino)
+                and state_size == int(cur_size)
+                and state_mtime == int(cur_mtime_ns)
             ):
-                return True
-        return False
+                return True, chain
+            for r in dicts[start_idx + 1 :]:
+                if r["kind"] != "tag_clean":
+                    continue
+                if (
+                    str(r["prev_dev"]) == state_dev
+                    and str(r["prev_ino"]) == state_ino
+                    and int(r["prev_size"]) == state_size
+                    and int(r["prev_mtime_ns"]) == state_mtime
+                ):
+                    chain.append(r)
+                    state_dev = str(r["new_dev"])
+                    state_ino = str(r["new_ino"])
+                    state_size = int(r["new_size"])
+                    state_mtime = int(r["new_mtime_ns"])
+                    if (
+                        state_dev == str(cur_dev)
+                        and state_ino == str(cur_ino)
+                        and state_size == int(cur_size)
+                        and state_mtime == int(cur_mtime_ns)
+                    ):
+                        return True, chain
+        return False, []
+
+    def commit_journal_and_metadata(
+        self,
+        task_id: str,
+        seq: int,
+        *,
+        archive_meta: Optional[Dict[str, Any]] = None,
+        move_old_path: str = "",
+        move_new_path: str = "",
+        dst_dev: str = "",
+        dst_ino: str = "",
+        dst_size: Optional[int] = None,
+        dst_mtime_ns: Optional[int] = None,
+    ) -> None:
+        """在同一个 SQLite 事务内原子提交 move_journal='committed' 与 archive_metadata。"""
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE move_journal SET stage = 'committed', error = '', updated_at = ? WHERE task_id = ? AND seq = ?",
+                (now, task_id, seq),
+            )
+            if move_old_path and move_new_path:
+                row = conn.execute(
+                    "SELECT * FROM archive_metadata WHERE current_path = ?",
+                    (move_old_path,),
+                ).fetchone()
+                if row:
+                    conn.execute("DELETE FROM archive_metadata WHERE current_path = ?", (move_old_path,))
+                    meta = archive_meta or {}
+                    conn.execute(
+                        """
+                        INSERT INTO archive_metadata(
+                            current_path, original_path, source_tag, channel_folder, source_name,
+                            extra_hint, detected_code, category, reason, manual_override,
+                            dst_dev, dst_ino, dst_size, dst_mtime_ns, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(current_path) DO UPDATE SET
+                            original_path = excluded.original_path,
+                            source_tag = excluded.source_tag,
+                            channel_folder = excluded.channel_folder,
+                            source_name = excluded.source_name,
+                            extra_hint = excluded.extra_hint,
+                            detected_code = excluded.detected_code,
+                            category = excluded.category,
+                            reason = excluded.reason,
+                            manual_override = excluded.manual_override,
+                            dst_dev = excluded.dst_dev,
+                            dst_ino = excluded.dst_ino,
+                            dst_size = excluded.dst_size,
+                            dst_mtime_ns = excluded.dst_mtime_ns,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            move_new_path,
+                            row["original_path"],
+                            row["source_tag"],
+                            row["channel_folder"],
+                            row["source_name"],
+                            row["extra_hint"],
+                            meta.get("detected_code", row["detected_code"]),
+                            meta.get("category", row["category"]),
+                            meta.get("reason", row["reason"]),
+                            row["manual_override"],
+                            str(dst_dev) if dst_dev else row["dst_dev"],
+                            str(dst_ino) if dst_ino else row["dst_ino"],
+                            row["dst_size"] if dst_size is None else int(dst_size),
+                            row["dst_mtime_ns"] if dst_mtime_ns is None else int(dst_mtime_ns),
+                            now,
+                        ),
+                    )
+            elif archive_meta is not None:
+                conn.execute(
+                    """
+                    INSERT INTO archive_metadata(
+                        current_path, original_path, source_tag, channel_folder, source_name,
+                        extra_hint, detected_code, category, reason, manual_override,
+                        dst_dev, dst_ino, dst_size, dst_mtime_ns, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(current_path) DO UPDATE SET
+                        original_path = excluded.original_path,
+                        source_tag = excluded.source_tag,
+                        channel_folder = excluded.channel_folder,
+                        source_name = excluded.source_name,
+                        extra_hint = excluded.extra_hint,
+                        detected_code = excluded.detected_code,
+                        category = excluded.category,
+                        reason = excluded.reason,
+                        manual_override = excluded.manual_override,
+                        dst_dev = excluded.dst_dev,
+                        dst_ino = excluded.dst_ino,
+                        dst_size = excluded.dst_size,
+                        dst_mtime_ns = excluded.dst_mtime_ns,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        str(archive_meta["current_path"]),
+                        str(archive_meta.get("original_path") or ""),
+                        str(archive_meta.get("source_tag") or ""),
+                        str(archive_meta.get("channel_folder") or ""),
+                        str(archive_meta.get("source_name") or ""),
+                        str(archive_meta.get("extra_hint") or ""),
+                        str(archive_meta.get("detected_code") or ""),
+                        str(archive_meta.get("category") or ""),
+                        str(archive_meta.get("reason") or ""),
+                        1 if archive_meta.get("manual_override") else 0,
+                        str(dst_dev),
+                        str(dst_ino),
+                        int(dst_size or 0),
+                        int(dst_mtime_ns or 0),
+                        now,
+                    ),
+                )
+
+    def record_undo_group_plan(
+        self,
+        undo_log_name: str,
+        group_key: str,
+        items: List[Dict[str, Any]],
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                "DELETE FROM undo_journal WHERE undo_log_name = ? AND group_key = ?",
+                (undo_log_name, group_key),
+            )
+            for idx, item in enumerate(items):
+                conn.execute(
+                    """
+                    INSERT INTO undo_journal(
+                        undo_log_name, group_key, item_seq, row_key, src_cur, dst_orig,
+                        stage, is_video, code_review, error, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'planned', ?, ?, '', ?)
+                    """,
+                    (
+                        undo_log_name,
+                        group_key,
+                        idx,
+                        str(item.get("row_key") or ""),
+                        str(item["src_cur"]),
+                        str(item["dst_orig"]),
+                        1 if item.get("is_video") else 0,
+                        1 if item.get("code_review") else 0,
+                        now,
+                    ),
+                )
+
+    def update_undo_item_stage(
+        self,
+        undo_log_name: str,
+        group_key: str,
+        item_seq: int,
+        stage: str,
+        error: str = "",
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                UPDATE undo_journal
+                   SET stage = ?, error = ?, updated_at = ?
+                 WHERE undo_log_name = ? AND group_key = ? AND item_seq = ?
+                """,
+                (stage, error, now, undo_log_name, group_key, item_seq),
+            )
+
+    def finalize_undo_group(
+        self,
+        undo_log_name: str,
+        group_key: str,
+        stage: str,
+        error: str = "",
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                UPDATE undo_journal
+                   SET stage = ?, error = ?, updated_at = ?
+                 WHERE undo_log_name = ? AND group_key = ?
+                """,
+                (stage, error, now, undo_log_name, group_key),
+            )
+
+    def list_incomplete_undo_groups(self) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM undo_journal
+                 WHERE (undo_log_name, group_key) IN (
+                     SELECT DISTINCT undo_log_name, group_key
+                       FROM undo_journal
+                      WHERE stage IN ('planned', 'moved')
+                 )
+                 ORDER BY undo_log_name, group_key, item_seq ASC
+                """
+            ).fetchall()
+        groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for r in rows:
+            key = (str(r["undo_log_name"]), str(r["group_key"]))
+            groups.setdefault(key, []).append(dict(r))
+        return groups
 
     def record_file_mutation(
         self,
