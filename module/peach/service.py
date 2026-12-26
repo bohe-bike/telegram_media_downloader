@@ -1,0 +1,1426 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Peach 媒体库后台核心服务（纯标准库，无 HTTP 框架依赖）。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import threading
+import time
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from uuid import uuid4
+
+from .classifier import (
+    IMAGE_EXTS,
+    VIDEO_CATEGORIES,
+    VIDEO_EXTS,
+    build_plans,
+    summarize_plans,
+    write_csv_report,
+)
+from .cleanup import Cleanup, GRACE, RETENTION, duplicate_analysis
+from .config import PeachConfig, resolve_mounts
+from .file_index import FileIndex
+from .maintenance import inspect_library, peach_base_url, read_cache_report
+from .tag_cleaner import (
+    load_rules,
+    process_library_tags,
+    rules_fingerprint,
+    save_rules as write_rules_file,
+    write_atomic,
+)
+from .task_store import TaskStore, preview_slot
+from .transfer import (
+    MovePlan,
+    ScanCancelled,
+    ScanProgress,
+    execute_plans,
+    probe_move_capability,
+    reconcile_interrupted_moves,
+    run_undo,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+IGNORE_SOURCE_DIRS = {
+    "peach-tidy", "peachvault", "logs", "config",
+    "asmr", "mp3", "game", "images",
+    "$recycle.bin", "system volume information", "@eadir",
+}
+
+DEFAULT_RULES_PATH = Path(__file__).resolve().parent / "default_tag_rules.json"
+
+
+class PreviewChanged(ValueError):
+    """预览结果与当前磁盘状态或规则不一致时抛出。"""
+
+
+def _plan_digest(plans: List[MovePlan]) -> str:
+    digest = hashlib.sha256()
+    for plan in plans:
+        digest.update(f"{plan.src}\0{plan.dst}\0{plan.status}\0{plan.size}\0{plan.mtime_ns}\0".encode("utf-8"))
+    return digest.hexdigest()
+
+
+class ScanTask:
+    """后台扫描/执行任务状态封装。"""
+
+    def __init__(
+        self,
+        service: "PeachService",
+        task_id: str,
+        kind: str,
+        mode: str,
+        execute: bool,
+        scope_key: str,
+        action: Callable[..., Dict[str, Any]],
+    ):
+        self.service = service
+        self.id = task_id
+        self.kind = kind
+        self.mode = mode
+        self.execute = execute
+        self.scope_key = scope_key
+        self.action = action
+        self.cancel_event = threading.Event()
+        self.progress = ScanProgress(cancel_event=self.cancel_event)
+        self.started = time.monotonic()
+        self.started_at = time.time()
+        self.status = "running"
+        self.outcome: Dict[str, Any] | None = None
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
+        if self.execute:
+            self.progress.stage = "等待当前文件完成后停止"
+        else:
+            self.progress.stage = "正在取消扫描"
+
+    def snapshot(self) -> Dict[str, Any]:
+        if self.outcome is not None:
+            return self.outcome
+        elapsed = max(0.001, time.monotonic() - self.started)
+        snap = self.progress.snapshot()
+        snap["speed_mbps"] = round((self.progress.bytes_read / 1048576) / elapsed, 1) if self.progress.bytes_read else 0.0
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "mode": self.mode,
+            "execute": self.execute,
+            "status": self.status,
+            "progress": snap,
+            "elapsed": int(elapsed),
+        }
+
+    def _persist_progress_loop(self, done_event: threading.Event) -> None:
+        while not done_event.wait(2.0):
+            try:
+                self.service.task_store.update_progress(
+                    self.id,
+                    stage=self.progress.stage,
+                    directories=self.progress.directories,
+                    files=self.progress.files,
+                    bytes_read=self.progress.bytes_read,
+                    cache_hits=self.progress.cache_hits,
+                )
+            except Exception:
+                pass
+
+    def run(self, body: Dict[str, Any]) -> None:
+        done_event = threading.Event()
+        hb = threading.Thread(target=self._persist_progress_loop, args=(done_event,), daemon=True)
+        hb.start()
+        final_status = "failed"
+        outcome: Dict[str, Any] = {"id": self.id, "status": "failed", "error": "任务执行失败"}
+        try:
+            result = self.action(body, self.progress, task_id=self.id)
+            final_status = "cancelled" if (self.execute and result.get("stopped_early")) else "completed"
+            outcome = {"id": self.id, "status": final_status, "result": result}
+            self.service.task_store.finish_task(
+                self.id,
+                status=final_status,
+                stage=self.progress.stage,
+                directories=self.progress.directories,
+                files=self.progress.files,
+                bytes_read=self.progress.bytes_read,
+                cache_hits=self.progress.cache_hits,
+                result=result,
+            )
+        except ScanCancelled:
+            final_status = "cancelled"
+            outcome = {"id": self.id, "status": "cancelled", "cancelled": True, "error": "任务已取消"}
+            self.service.task_store.finish_task(
+                self.id,
+                status="cancelled",
+                stage="已取消",
+                directories=self.progress.directories,
+                files=self.progress.files,
+                bytes_read=self.progress.bytes_read,
+                cache_hits=self.progress.cache_hits,
+                error="任务已取消",
+            )
+            self.service.record_log(f"[任务取消] {self.kind} 已取消并释放任务锁")
+        except Exception as exc:
+            final_status = "failed"
+            msg = str(exc) or "任务执行失败"
+            outcome = {"id": self.id, "status": "failed", "error": msg}
+            self.service.task_store.finish_task(
+                self.id,
+                status="failed",
+                stage=self.progress.stage,
+                directories=self.progress.directories,
+                files=self.progress.files,
+                bytes_read=self.progress.bytes_read,
+                cache_hits=self.progress.cache_hits,
+                error=msg,
+            )
+        finally:
+            done_event.set()
+            hb.join(timeout=2.0)
+            self.service.task_lock.release()
+            with self.service._scans_lock:
+                self.status = final_status
+                self.outcome = outcome
+
+
+class PeachService:
+    """Peach Tidy 核心业务逻辑服务容器，可在任意进程/Web 框架中直接调用。"""
+
+    def __init__(self, config: Optional[PeachConfig] = None):
+        self.task_lock = threading.Lock()
+        self.TASK_LOCK = self.task_lock
+        self._scans_lock = threading.Lock()
+        self._scans: Dict[str, ScanTask] = {}
+        self._scheduler_stop = threading.Event()
+        self._scheduler_thread: Optional[threading.Thread] = None
+        self._nfo_metadata_provider: Optional[Callable[[Path], Optional[Dict[str, Any]]]] = None
+        self._extra_source_roots_provider: Optional[Callable[[], List[str]]] = None
+        self._notify_callback: Optional[Callable[[str], Any]] = None
+        self._initialized = False
+        self.sync_status: Dict[str, Any] = {
+            "checked_at": None,
+            "pending": 0,
+            "skipped": 0,
+            "ready": 0,
+            "error": False,
+        }
+        self.scheduler_log: List[str] = []
+        self.default_rules_path = DEFAULT_RULES_PATH
+        self.configure(config or PeachConfig())
+
+    @staticmethod
+    def _structural_key(config: PeachConfig) -> Tuple[Any, ...]:
+        return (
+            str(config.library_root or "").strip(),
+            str(config.data_dir or "log/peach").strip(),
+            str(config.external_sources_dir or "").strip(),
+            tuple(str(p).strip() for p in (config.external_sources or []) if str(p).strip()),
+            tuple(str(p).strip() for p in (config.rollback_roots or []) if str(p).strip()),
+            str(config.peach_config_path or "").strip(),
+            str(config.peach_db_path or "").strip(),
+            tuple(sorted((str(k).strip(), str(v).strip()) for k, v in (config.mounts or {}).items())),
+            str(config.legacy_sources_dir or "").strip(),
+            str(config.legacy_target_dir or "").strip(),
+        )
+
+    def _has_running_task(self) -> bool:
+        return self.active_scan() is not None or self.task_lock.locked()
+
+    def configure(self, config: PeachConfig) -> None:
+        """应用或热更新 PeachConfig；任务运行中禁止变更路径、挂载或数据库配置。"""
+        if self._initialized and self._structural_key(config) != self._structural_key(self.config):
+            if self._has_running_task():
+                raise RuntimeError("当前有 Peach 任务正在运行，禁止修改路径、挂载或数据库配置，请等待完成或先取消")
+        rebuild_storage = (not self._initialized) or (
+            self._structural_key(config) != self._structural_key(self.config)
+        )
+        self.config = config
+        if not rebuild_storage:
+            return
+        self.data_dir = Path(config.data_dir or "log/peach")
+        self.rules_path = self.data_dir / "tag_rules.json"
+        self.latest_preview_path = self.data_dir / "latest_organize.json"
+        self.workbench_steps_path = self.data_dir / "workbench_steps.json"
+        self.library_root = Path(config.library_root) if config.library_root and config.library_root.strip() else None
+        self.sources_dir = (
+            Path(config.external_sources_dir)
+            if config.external_sources_dir and config.external_sources_dir.strip()
+            else None
+        )
+        self.legacy_sources_dir = (
+            Path(config.legacy_sources_dir)
+            if config.legacy_sources_dir and config.legacy_sources_dir.strip()
+            else None
+        )
+        self.legacy_target_dir = (
+            Path(config.legacy_target_dir)
+            if config.legacy_target_dir and config.legacy_target_dir.strip()
+            else None
+        )
+        self.mounts = resolve_mounts(config)
+        self.file_index = FileIndex(self.data_dir / "file_index.sqlite3", list(self.mounts.values()))
+        self.task_store = TaskStore(self.data_dir / "tasks.sqlite3")
+        peach_db = Path(config.peach_db_path) if config.peach_db_path and config.peach_db_path.strip() else (
+            self.data_dir / "_unconfigured_ledger.db"
+        )
+        peach_cfg = Path(config.peach_config_path) if config.peach_config_path and config.peach_config_path.strip() else (
+            self.data_dir / "_unconfigured_config.toml"
+        )
+        self.cleanup = Cleanup(
+            self.mounts,
+            peach_db,
+            peach_cfg,
+            self.data_dir / "cleanup.sqlite3",
+            file_index=self.file_index,
+        )
+        self._scan_actions: Dict[str, Callable[..., Dict[str, Any]]] = {
+            "maintenance": self.check_maintenance,
+            "organize": self.organize,
+            "clean-tags": self.clean_tags,
+            "cleanup": self.clean_media,
+        }
+        self._initialized = True
+
+    def register_extra_source_roots_provider(
+        self,
+        provider: Optional[Callable[[], List[str]]],
+    ) -> None:
+        self._extra_source_roots_provider = provider
+
+    def allowed_rollback_roots(self) -> List[Path]:
+        """汇总所有允许回滚的源目录（TG/X/MeTube 下载目录与历史外部源）。"""
+        raw_candidates: List[str] = []
+        if self.sources_dir is not None:
+            raw_candidates.append(str(self.sources_dir))
+        raw_candidates.extend(self.config.external_sources or [])
+        raw_candidates.extend(self.config.rollback_roots or [])
+        if self._extra_source_roots_provider is not None:
+            try:
+                provided = self._extra_source_roots_provider() or []
+                raw_candidates.extend(str(p) for p in provided if p)
+            except Exception:
+                pass
+        roots: List[Path] = []
+        seen = set()
+        for raw in raw_candidates:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            try:
+                resolved = Path(text).resolve()
+            except OSError:
+                continue
+            key = os.path.normcase(str(resolved))
+            if key not in seen:
+                seen.add(key)
+                roots.append(resolved)
+        return roots
+
+    def register_nfo_metadata_provider(
+        self,
+        provider: Optional[Callable[[Path], Optional[Dict[str, Any]]]],
+    ) -> None:
+        self._nfo_metadata_provider = provider
+
+    def register_notify_callback(self, cb: Optional[Callable[[str], Any]]) -> None:
+        self._notify_callback = cb
+
+    def _peach_configured(self) -> bool:
+        return (
+            bool(self.config.peach_db_path and self.config.peach_config_path)
+            and self.cleanup.database.is_file()
+            and self.cleanup.config.is_file()
+        )
+
+    def _safe_peach_url(self) -> str:
+        raw = self.config.peach_url or ""
+        if not raw.strip():
+            return ""
+        try:
+            return peach_base_url(raw)
+        except ValueError:
+            return ""
+
+    def _require_library_root(self) -> Path:
+        if self.library_root is None:
+            raise ValueError("未配置媒体库根目录 (library_root)")
+        return self.library_root
+
+    def _fallback_source_root(self) -> Path:
+        if self.sources_dir is not None:
+            return self.sources_dir
+        ext_dirs = [Path(p) for p in self.config.external_sources if p and Path(p).exists()]
+        if len(ext_dirs) == 1:
+            return ext_dirs[0]
+        if len(ext_dirs) > 1:
+            try:
+                return Path(os.path.commonpath([str(p.resolve()) for p in ext_dirs]))
+            except ValueError:
+                return ext_dirs[0]
+        return self.data_dir / "_no_sources"
+
+    def ensure_rules_file(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        if not self.rules_path.exists() and self.default_rules_path.exists():
+            self.rules_path.write_text(
+                self.default_rules_path.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+    def ensure_initialized(self) -> None:
+        """热更新/运行时安全初始化：仅补齐默认规则文件与点踩基准，不干扰运行中任务。"""
+        self.ensure_rules_file()
+        if self.config.auto_dislike_seconds > 0 and os.access(self.data_dir, os.W_OK):
+            try:
+                self.cleanup.enable_sync(time.time())
+            except (OSError, sqlite3.Error) as exc:
+                self.record_log(f"[点踩同步基准初始化失败] {type(exc).__name__}: {exc}")
+
+    def startup(self) -> Dict[str, Any]:
+        """仅在进程启动时调用：初始化默认规则文件、恢复中断任务、核对中断移动日志与回收站状态。"""
+        self.ensure_rules_file()
+        interrupted = self.task_store.recover_on_startup()
+        if interrupted:
+            self.record_log(f"[启动恢复] 检测到 {interrupted} 个上次重启中断的任务，已标记为 interrupted")
+        reconciled = reconcile_interrupted_moves(self.task_store, self.file_index)
+        if any(reconciled.values()):
+            self.record_log(f"[中断移动核对] {reconciled}")
+        try:
+            self.cleanup.recover()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.record_log(f"[回收站恢复跳过] {type(exc).__name__}: {exc}")
+        if self.config.auto_dislike_seconds > 0 and os.access(self.data_dir, os.W_OK):
+            try:
+                self.cleanup.enable_sync(time.time())
+            except (OSError, sqlite3.Error) as exc:
+                self.record_log(f"[点踩同步基准初始化失败] {type(exc).__name__}: {exc}")
+        return {"interrupted": interrupted, "reconciled": reconciled}
+
+    def record_log(self, msg: str) -> None:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] {msg}"
+        LOGGER.info(line)
+        self.scheduler_log.append(line)
+        if len(self.scheduler_log) > 100:
+            del self.scheduler_log[:-100]
+        if self._notify_callback is not None:
+            try:
+                self._notify_callback(line)
+            except Exception:
+                pass
+
+    def start_scheduler(self) -> None:
+        if self._scheduler_thread is not None and self._scheduler_thread.is_alive():
+            return
+        self._scheduler_stop = threading.Event()
+        self._scheduler_thread = threading.Thread(
+            target=self._scheduler_loop,
+            name="peach-scheduler",
+            daemon=True,
+        )
+        self._scheduler_thread.start()
+
+    def stop_scheduler(self, timeout: float = 5.0) -> None:
+        self._scheduler_stop.set()
+        thread = self._scheduler_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        self._scheduler_thread = None
+
+    def _scheduler_loop(self) -> None:
+        last_org = 0.0
+        last_tag = 0.0
+        last_dislike = 0.0
+        last_purge = 0.0
+        next_check = 0.0
+        while not self._scheduler_stop.wait(15):
+            now = time.time()
+            if now - last_purge >= 3600:
+                last_purge = now
+                if self.task_lock.acquire(blocking=False):
+                    try:
+                        self.cleanup.purge(time.time())
+                    except Exception as exc:
+                        self.record_log(f"[回收站清理失败] {type(exc).__name__}")
+                    finally:
+                        self.task_lock.release()
+
+            dislike_interval = self.config.auto_dislike_seconds
+            if dislike_interval > 0 and self._peach_configured() and now - last_dislike >= dislike_interval:
+                last_dislike = now
+                try:
+                    probe_progress = ScanProgress()
+                    items, pending, skipped = self.cleanup.dislikes(probe_progress, time.time(), automatic=True)
+                    self.sync_status.update(
+                        checked_at=time.time(),
+                        error=False,
+                        pending=pending,
+                        skipped=skipped,
+                        ready=len(items),
+                    )
+                    if items and self.task_lock.acquire(blocking=False):
+                        try:
+                            exec_progress = ScanProgress()
+                            fresh_items, pending, skipped = self.cleanup.dislikes(
+                                exec_progress, time.time(), automatic=True
+                            )
+                            if fresh_items:
+                                result = self.cleanup.process(fresh_items, exec_progress, execute=True, automatic=True)
+                                self.task_store.mark_stale(
+                                    ["cleanup:dislike", "cleanup:duplicate", "organize", "maintenance"]
+                                )
+                                self.sync_status.update(
+                                    checked_at=time.time(),
+                                    error=False,
+                                    pending=pending,
+                                    skipped=skipped + result["failed"],
+                                    ready=0,
+                                )
+                                self.record_log(
+                                    f"[Peach 点踩] 已移入回收站 {result['removed']} 个，失败 {result['failed']} 个"
+                                )
+                        finally:
+                            self.task_lock.release()
+                except Exception as exc:
+                    if not self.sync_status["error"]:
+                        self.record_log(f"[Peach 同步失败] {type(exc).__name__}")
+                    self.sync_status.update(checked_at=time.time(), error=True)
+
+            org_minutes = self.config.auto_organize_minutes
+            if org_minutes > 0 and self.library_root is not None and (now - last_org) >= org_minutes * 60:
+                last_org = now
+                if self.task_lock.acquire(blocking=False):
+                    try:
+                        sources = self.list_source_subdirs()
+                        if sources:
+                            plans = self.plan_files(sources, clean_names=True, skip_exact_dups=True)
+                            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                            if any(p.status == "PLANNED" for p in plans):
+                                undo_path = self.data_dir / f"undo_log_{ts}.csv"
+                                protected = ([self.sources_dir] if self.sources_dir else []) + sources
+                                moved, failed, _, removed_dirs = execute_plans(
+                                    plans,
+                                    undo_path,
+                                    cleanup_empty_subdirs=True,
+                                    protected_roots=protected,
+                                    file_index=self.file_index,
+                                )
+                                self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance"])
+                                self.record_log(
+                                    f"[定时整理] 移动 {moved} 个文件，清理空子目录 {removed_dirs} 个，失败 {failed} 个"
+                                )
+                            else:
+                                self.record_log("[定时整理] 未发现需要整理的新文件")
+                    except Exception as exc:
+                        self.record_log(f"[定时整理异常] {exc}")
+                    finally:
+                        self.task_lock.release()
+
+            tag_minutes = self.config.auto_clean_tags_minutes
+            if tag_minutes > 0 and self.library_root is not None and (now - last_tag) >= tag_minutes * 60:
+                last_tag = now
+                if self.task_lock.acquire(blocking=False):
+                    try:
+                        rules = self.get_rules()
+                        res = process_library_tags(
+                            self.library_root,
+                            rules,
+                            create_missing_nfo=True,
+                            execute=True,
+                            backup_nfo=True,
+                            file_index=self.file_index,
+                            metadata_provider=self._nfo_metadata_provider,
+                        )
+                        self.task_store.mark_stale(["clean-tags"])
+                        st = res["stats"]
+                        self.record_log(
+                            f"[定时清洗标签] 扫描 {st['scanned_nfo']}，更新 {st['updated_nfo']}，新建 {st['created_nfo']}"
+                        )
+                    except Exception as exc:
+                        self.record_log(f"[定时清洗异常] {exc}")
+                    finally:
+                        self.task_lock.release()
+
+            maint_hours = self.config.maintenance_hours
+            if maint_hours > 0 and self._peach_configured() and now >= next_check:
+                next_check = now + 60
+                try:
+                    latest = self.task_store.get_preview("maintenance")
+                    if latest and now < latest["created_at"] + maint_hours * 3600:
+                        next_check = latest["created_at"] + maint_hours * 3600
+                    else:
+                        task_id, _ = self.start_scan("maintenance", self.check_maintenance, {})
+                        if task_id:
+                            next_check = now + maint_hours * 3600
+                except (OSError, sqlite3.Error) as exc:
+                    self.record_log(f"[维护检查启动失败] {type(exc).__name__}")
+
+    def list_source_subdirs(self) -> List[Path]:
+        target_resolved = self.library_root.resolve() if self.library_root is not None else None
+        app_root = Path(__file__).resolve().parent
+
+        if self.config.external_sources:
+            dirs: List[Path] = []
+            seen: set[Path] = set()
+            for raw in self.config.external_sources:
+                p = Path(raw)
+                if not raw.strip() or p.is_symlink() or not p.is_dir():
+                    continue
+                p_res = p.resolve()
+                if target_resolved is not None and (p_res == target_resolved or target_resolved in p_res.parents):
+                    continue
+                if p_res in seen:
+                    continue
+                seen.add(p_res)
+                dirs.append(p)
+            return dirs
+
+        if self.sources_dir is None or not self.sources_dir.is_dir():
+            return []
+
+        subdirs: List[Path] = []
+        has_loose_media = False
+        for p in sorted(self.sources_dir.iterdir()):
+            if p.is_symlink() or p.name.startswith("."):
+                continue
+            if not p.is_dir():
+                has_loose_media |= p.suffix.lower() in VIDEO_EXTS or p.suffix.lower() in IMAGE_EXTS
+                continue
+            if p.name.lower() in IGNORE_SOURCE_DIRS:
+                continue
+            p_res = p.resolve()
+            if target_resolved is not None and (p_res == target_resolved or target_resolved in p_res.parents):
+                continue
+            if p_res == app_root:
+                continue
+            subdirs.append(p)
+        if not subdirs and has_loose_media:
+            return [self.sources_dir]
+        return subdirs
+
+    def plan_files(
+        self,
+        sources: List[Path],
+        clean_names: bool = True,
+        skip_exact_dups: bool = True,
+        progress: ScanProgress | None = None,
+        *,
+        force_recheck: bool = False,
+    ) -> List[MovePlan]:
+        target_dir = self._require_library_root()
+        plans = build_plans(
+            sources,
+            target_dir,
+            clean_names,
+            skip_exact_dups,
+            root_files_only=(self.sources_dir is not None and sources == [self.sources_dir]),
+            progress=progress,
+            file_index=self.file_index,
+            force_recheck=force_recheck,
+        )
+        target = target_dir.resolve()
+        parents = {plan.dst.parent for plan in plans if plan.status == "PLANNED"}
+        for parent in parents:
+            if not parent.resolve().is_relative_to(target):
+                raise ValueError("目标路径超出媒体库，请检查符号链接")
+        return plans
+
+    def make_scope_key(self, kind: str, body: Dict[str, Any]) -> str:
+        if kind == "maintenance":
+            return "local"
+        if kind == "organize":
+            if body.get("review_codes"):
+                return json.dumps({
+                    "review_codes": True,
+                    "selected_videos": body.get("selected_videos") if body.get("execute") else None,
+                }, ensure_ascii=False)
+            names = sorted(body.get("selected_sources") or [p.name for p in self.list_source_subdirs()])
+            payload: Dict[str, Any] = {
+                "selected_sources": names,
+                "clean_names": bool(body.get("clean_names", True)),
+                "skip_exact_dups": bool(body.get("skip_exact_dups", True)),
+                "cleanup_empty_subdirs": bool(body.get("cleanup_empty_subdirs", True)),
+            }
+        elif kind == "cleanup":
+            keep_ov = body.get("keep_overrides") if isinstance(body.get("keep_overrides"), dict) else {}
+            skip_g = sorted(body.get("skip_groups")) if isinstance(body.get("skip_groups"), list) else []
+            payload = {"mode": str(body.get("mode", "")), "keep_overrides": keep_ov, "skip_groups": skip_g}
+        else:
+            payload = {
+                "create_missing_nfo": bool(body.get("create_missing_nfo", True)),
+                "backup_nfo": bool(body.get("backup_nfo", True)),
+            }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+    def organize(
+        self,
+        body: Dict[str, Any],
+        progress: ScanProgress | None = None,
+        *,
+        task_id: str = "",
+    ) -> Dict[str, Any]:
+        progress = progress or ScanProgress()
+        target_dir = self._require_library_root()
+        execute = bool(body.get("execute", False))
+        clean_names = bool(body.get("clean_names", True))
+        skip_exact_dups = bool(body.get("skip_exact_dups", True))
+        cleanup_empty = bool(body.get("cleanup_empty_subdirs", True))
+        force_recheck = bool(body.get("force_recheck", False))
+        review_codes = bool(body.get("review_codes", False))
+
+        if review_codes:
+            if not target_dir.is_dir():
+                raise ValueError("媒体库不可用，请检查挂载")
+            sources: List[Path] = []
+            cleanup_empty = False
+            plans = review_archived_codes(
+                self.data_dir,
+                self._fallback_source_root(),
+                target_dir,
+                progress,
+                self.legacy_sources_dir,
+                self.legacy_target_dir,
+            )
+        else:
+            all_sources = self.list_source_subdirs()
+            selected_names = body.get("selected_sources", [p.name for p in all_sources])
+            if not isinstance(selected_names, list) or not selected_names or not all(isinstance(n, str) for n in selected_names):
+                raise ValueError("请至少选择一个来源目录")
+            allowed = set(selected_names)
+            sources = [p for p in all_sources if p.name in allowed]
+            if len(sources) != len(allowed):
+                raise ValueError("来源目录已变化，请刷新后重试")
+            plans = self.plan_files(sources, clean_names, skip_exact_dups, progress, force_recheck=force_recheck)
+
+        progress.stage = "生成整理计划"
+        digest = _plan_digest(plans)
+        if review_codes:
+            digest = "codes-" + digest
+            if execute and not body.get("preview_id"):
+                raise PreviewChanged("请先预览已归档影片的分类复核结果")
+        if execute and body.get("preview_id", digest) != digest:
+            raise PreviewChanged("文件或目标路径已变化，请重新预览")
+        if review_codes and execute:
+            chosen = body.get("selected_videos")
+            if not isinstance(chosen, list) or not chosen or not all(isinstance(v, str) and v for v in chosen):
+                raise ValueError("请勾选要调整分类的影片")
+            selected = set(chosen)
+            if not selected.issubset({p.video_group for p in plans if p.status == "PLANNED"}):
+                raise PreviewChanged("勾选的影片已变化，请重新预览")
+            plans = [p for p in plans if p.video_group in selected]
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        report_path = self.data_dir / f"preview_plan_{ts}.csv"
+        write_csv_report(report_path, plans)
+
+        all_items = [
+            {
+                "status": p.status,
+                "category": p.category,
+                "code": p.detected_code,
+                "reason": p.reason,
+                "video_group": p.video_group,
+                "src": str(p.src),
+                "dst": str(p.dst),
+            }
+            for p in sorted(plans, key=lambda p: not p.review)
+        ]
+        options = {
+            "review_codes": review_codes,
+            "selected_sources": [p.name for p in sources],
+            "clean_names": clean_names,
+            "skip_exact_dups": skip_exact_dups,
+            "cleanup_empty_subdirs": cleanup_empty,
+        }
+        video_counts = Counter(
+            p.category for p in plans if p.status == "PLANNED" and p.src.suffix.lower() in VIDEO_EXTS
+        )
+        now = time.time()
+        resp: Dict[str, Any] = {
+            "mode": "EXECUTE" if execute else "DRY_RUN",
+            "preview_id": digest,
+            "video_counts": {category: video_counts[category] for category in VIDEO_CATEGORIES},
+            "created_at": now,
+            "options": options,
+            "total": len(plans),
+            "review_count": sum(p.review for p in plans),
+            "checked_videos": progress.files if review_codes else None,
+            "candidate_videos": sum(p.video_group == str(p.src) for p in plans) if review_codes else None,
+            "planned": sum(p.status == "PLANNED" for p in plans),
+            "summary": summarize_plans(plans),
+            "csv_report": str(report_path),
+            "cache_hits": progress.cache_hits,
+            "bytes_read": progress.bytes_read,
+            "sample_items": all_items[:100],
+        }
+
+        if execute:
+            self.latest_preview_path.unlink(missing_ok=True)
+            undo_path = self.data_dir / (f"undo_log_codes_{ts}.csv" if review_codes else f"undo_log_{ts}.csv")
+            progress.stage = "移动文件"
+            progress.files = 0
+            protected = ([self.sources_dir] if self.sources_dir else []) + sources
+            moved, failed, errors, removed_dirs = execute_plans(
+                plans,
+                undo_path,
+                cleanup_empty_subdirs=cleanup_empty,
+                protected_roots=protected,
+                progress=progress,
+                file_index=self.file_index,
+                task_store=self.task_store,
+                task_id=task_id,
+            )
+            stopped_early = progress.is_cancelled()
+            resp.update({
+                "moved": moved,
+                "failed": failed,
+                "removed_empty_dirs": removed_dirs,
+                "undo_log": str(undo_path),
+                "errors": errors[:50],
+                "fast_moves": progress.fast_moves,
+                "copy_moves": progress.copy_moves,
+                "fallback_errors": dict(progress.fallback_errors),
+                "archived_bytes": progress.archived_bytes,
+                "copied_bytes": progress.copied_bytes,
+            })
+            if stopped_early:
+                resp["stopped_early"] = True
+                resp["unprocessed"] = max(0, resp["planned"] - moved - failed)
+            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance"])
+            self.record_log(
+                f"[手动整理] 移动 {moved} 个，清理空子目录 {removed_dirs} 个，失败 {failed} 个"
+                + ("（已按请求提前停止）" if stopped_early else "")
+            )
+        else:
+            if not review_codes:
+                if self.sources_dir is not None:
+                    self.file_index.mark_root_verified(self.sources_dir)
+                else:
+                    for src in sources:
+                        self.file_index.mark_root_verified(src)
+            self.task_store.save_preview(
+                slot="organize",
+                task_id=task_id,
+                preview_id=digest,
+                scope_key=self.make_scope_key("organize", body),
+                options=options,
+                index_versions=self.file_index.get_root_versions(),
+                rules_version="",
+                summary=resp,
+                items=all_items,
+            )
+            try:
+                self.data_dir.mkdir(parents=True, exist_ok=True)
+                write_atomic(self.latest_preview_path, json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+            except OSError:
+                pass
+        return resp
+
+    def clean_tags(
+        self,
+        body: Dict[str, Any],
+        progress: ScanProgress | None = None,
+        *,
+        task_id: str = "",
+    ) -> Dict[str, Any]:
+        progress = progress or ScanProgress()
+        target_dir = self._require_library_root()
+        execute = bool(body.get("execute", False))
+        create_missing_nfo = bool(body.get("create_missing_nfo", True))
+        backup_nfo = bool(body.get("backup_nfo", True))
+        force_recheck = bool(body.get("force_recheck", False))
+        rules = self.get_rules()
+        try:
+            res = process_library_tags(
+                target_dir,
+                rules,
+                create_missing_nfo=create_missing_nfo,
+                execute=execute,
+                backup_nfo=backup_nfo,
+                progress=progress,
+                file_index=self.file_index,
+                force_recheck=force_recheck,
+                collect_all=not execute,
+                expected_preview_id=body.get("preview_id") if execute else None,
+                metadata_provider=self._nfo_metadata_provider,
+            )
+        except ValueError as exc:
+            if "重新预览" in str(exc):
+                raise PreviewChanged(str(exc)) from exc
+            raise
+
+        all_changes = res.pop("_all_changes", res.get("changes", []))
+        res["created_at"] = time.time()
+        res["cache_hits"] = progress.cache_hits
+        res["options"] = {"create_missing_nfo": create_missing_nfo, "backup_nfo": backup_nfo}
+
+        if execute:
+            self.task_store.mark_stale(["clean-tags"])
+            st = res["stats"]
+            self.record_log(
+                f"[手动洗标] 更新 {st['updated_nfo']} 个 NFO，新建 {st['created_nfo']} 个 NFO"
+                + ("（已按请求提前停止）" if res.get("stopped_early") else "")
+            )
+        else:
+            self.file_index.mark_root_verified(target_dir)
+            self.task_store.save_preview(
+                slot="clean-tags",
+                task_id=task_id,
+                preview_id=res.get("preview_id", ""),
+                scope_key=self.make_scope_key("clean-tags", body),
+                options=res["options"],
+                index_versions=self.file_index.get_root_versions([target_dir]),
+                rules_version=res.get("rules_version", rules_fingerprint(rules)),
+                summary=res,
+                items=all_changes,
+            )
+        return res
+
+    def clean_media(
+        self,
+        body: Dict[str, Any],
+        progress: ScanProgress | None = None,
+        *,
+        task_id: str = "",
+    ) -> Dict[str, Any]:
+        progress = progress or ScanProgress()
+        mode = body.get("mode")
+        force_recheck = bool(body.get("force_recheck", False))
+        keep_overrides = body.get("keep_overrides") if isinstance(body.get("keep_overrides"), dict) else {}
+        raw_skip = body.get("skip_groups") if isinstance(body.get("skip_groups"), list) else []
+        skip_groups = {str(g) for g in raw_skip if isinstance(g, str)}
+        pending = skipped = 0
+        groups_summary: List[Dict[str, Any]] = []
+        space: Dict[str, Any] | None = None
+
+        if mode == "duplicate":
+            target_dir = self._require_library_root()
+            folders = [target_dir.resolve(), *(p.resolve() for p in self.list_source_subdirs())]
+            loose_root = (
+                self.sources_dir.resolve()
+                if self.sources_dir is not None
+                else (self.data_dir.resolve() / "_no_loose_root")
+            )
+            items, groups_summary, space = duplicate_analysis(
+                folders,
+                progress,
+                loose_root,
+                target_root=target_dir,
+                file_index=self.file_index,
+                force_recheck=force_recheck,
+                keep_overrides=keep_overrides,
+                skip_groups=skip_groups,
+            )
+        elif mode == "dislike":
+            if not self._peach_configured():
+                raise ValueError("未配置 Peach 数据库或配置文件路径")
+            items, pending, skipped = self.cleanup.dislikes(progress, time.time())
+        else:
+            raise ValueError("请选择清理类型")
+
+        execute = bool(body.get("execute", False))
+        result = self.cleanup.process(items, progress, execute=execute, preview_id=body.get("preview_id"))
+        result.update(
+            mode=mode,
+            pending=pending,
+            skipped=skipped,
+            created_at=time.time(),
+            cache_hits=progress.cache_hits,
+            bytes_read=progress.bytes_read,
+            options={"mode": mode, "keep_overrides": keep_overrides, "skip_groups": sorted(skip_groups)},
+        )
+        if mode == "duplicate":
+            result["groups"] = groups_summary[:100]
+            result["total_groups"] = len(groups_summary)
+            result["space"] = space
+
+        if execute:
+            self.latest_preview_path.unlink(missing_ok=True)
+            self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance"])
+            self.record_log(
+                f"[媒体清理] 已移入回收站 {result['removed']} 个，失败 {result['failed']} 个"
+                + ("（已按请求提前停止）" if result.get("stopped_early") else "")
+            )
+        else:
+            full_items = (
+                groups_summary
+                if mode == "duplicate"
+                else [{"path": str(i.path), "keep": str(i.keeper) if i.keeper else None, "size": i.size} for i in items]
+            )
+            self.task_store.save_preview(
+                slot=preview_slot("cleanup", mode),
+                task_id=task_id,
+                preview_id=result.get("preview_id", ""),
+                scope_key=self.make_scope_key("cleanup", body),
+                options=result["options"],
+                index_versions=self.file_index.get_root_versions(),
+                rules_version="",
+                summary=result,
+                items=full_items,
+            )
+        return result
+
+    def check_maintenance(
+        self,
+        body: Optional[Dict[str, Any]] = None,
+        progress: ScanProgress | None = None,
+        *,
+        task_id: str = "",
+    ) -> Dict[str, Any]:
+        progress = progress or ScanProgress()
+        if not self._peach_configured():
+            raise ValueError("未配置 Peach 数据库或配置文件路径")
+        result = inspect_library(self.cleanup.database, self.cleanup.config, self.cleanup.mounts, progress)
+        progress.check_cancelled()
+        self.task_store.save_preview(
+            slot="maintenance",
+            task_id=task_id,
+            preview_id=task_id,
+            scope_key="local",
+            options={},
+            index_versions={},
+            rules_version="",
+            summary=result,
+            items=[],
+        )
+        return result
+
+    def start_scan(
+        self,
+        kind: str,
+        action: Optional[Callable[..., Dict[str, Any]]],
+        body: Dict[str, Any],
+    ) -> Tuple[Optional[str], bool]:
+        """返回 (task_id, reused_existing)。相同活动任务直接复用原 task_id。"""
+        resolved_action = action or self._scan_actions.get(kind)
+        if resolved_action is None:
+            raise ValueError(f"未知任务类型: {kind}")
+        mode = str(body.get("mode", "")) if kind == "cleanup" else ""
+        execute = bool(body.get("execute", False))
+        scope_key = self.make_scope_key(kind, body)
+
+        with self._scans_lock:
+            for existing in reversed(self._scans.values()):
+                if existing.outcome is None:
+                    if (
+                        existing.kind == kind
+                        and existing.mode == mode
+                        and existing.execute == execute
+                        and existing.scope_key == scope_key
+                    ):
+                        return existing.id, True
+                    break
+
+        if not self.task_lock.acquire(blocking=False):
+            return None, False
+
+        task_id = uuid4().hex
+        task = ScanTask(self, task_id, kind, mode, execute, scope_key, resolved_action)
+        try:
+            self.task_store.create_task(
+                task_id,
+                kind=kind,
+                mode=mode,
+                execute=execute,
+                scope_key=scope_key,
+                options=body,
+            )
+            with self._scans_lock:
+                self._scans[task_id] = task
+                while len(self._scans) > 12:
+                    oldest = next(iter(self._scans))
+                    if self._scans[oldest].outcome is None:
+                        break
+                    del self._scans[oldest]
+            threading.Thread(target=task.run, args=(body,), daemon=False).start()
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            self.task_lock.release()
+            with self._scans_lock:
+                registered = self._scans.pop(task_id, None)
+            if registered:
+                self.task_store.finish_task(task_id, status="failed", error="无法启动后台任务")
+            raise OSError("无法启动后台任务") from exc
+        return task_id, False
+
+    def active_scan(self) -> ScanTask | None:
+        with self._scans_lock:
+            for task in reversed(self._scans.values()):
+                if task.outcome is None:
+                    return task
+        return None
+
+    def cancel_task(self, task_id: str) -> bool:
+        with self._scans_lock:
+            task = self._scans.get(task_id)
+            if task and task.outcome is None:
+                task.request_cancel()
+                return True
+        return False
+
+    def get_task_snapshot(self, task_id: str) -> Optional[Dict[str, Any]]:
+        with self._scans_lock:
+            task = self._scans.get(task_id)
+            snapshot = task.snapshot() if task else None
+        if snapshot is not None:
+            return snapshot
+        persisted = self.task_store.get_task(task_id)
+        if persisted is None:
+            return None
+        if persisted["status"] == "completed":
+            return {"id": task_id, "status": "completed", "result": persisted.get("result")}
+        return {
+            "id": task_id,
+            "status": persisted["status"],
+            "cancelled": persisted["status"] == "cancelled",
+            "error": persisted.get("error") or "任务已结束",
+        }
+
+    def list_tasks(self) -> Dict[str, Any]:
+        current = self.active_scan()
+        return {
+            "active": current.snapshot() if current else None,
+            "recent": self.task_store.list_recent_tasks(20),
+            "previews": self.task_store.list_previews(),
+            "index": self.file_index.stats(),
+        }
+
+    def get_preview_items(
+        self,
+        slot: str,
+        offset: int = 0,
+        limit: int = 100,
+        category: str = "",
+    ) -> Dict[str, Any]:
+        return self.task_store.get_preview_items(
+            slot,
+            offset=offset,
+            limit=limit,
+            category=category if slot == "organize" else "",
+        )
+
+    def get_preview_video_groups(self, slot: str, category: str = "") -> Dict[str, Any]:
+        return self.task_store.get_preview_video_groups(slot, category=category)
+
+    def get_latest_organize(self) -> Dict[str, Any]:
+        with self._scans_lock:
+            active = next(
+                (key for key, task in reversed(self._scans.items()) if task.kind == "organize" and task.outcome is None),
+                None,
+            )
+        if active:
+            return {"task_id": active}
+        saved = self.task_store.get_preview("organize")
+        if saved:
+            res = dict(saved["summary"])
+            res["stale"] = saved["stale"]
+            return {"result": res}
+        try:
+            result = json.loads(self.latest_preview_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            result = None
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("无法读取上次整理预览，请重新预览") from exc
+        return {"result": result}
+
+    def _load_workbench_steps(self) -> Dict[str, Any]:
+        try:
+            data = json.loads(self.workbench_steps_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, OSError, ValueError):
+            return {}
+
+    def _save_workbench_steps(self, steps: Dict[str, Any]) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        write_atomic(
+            self.workbench_steps_path,
+            json.dumps(steps, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+
+    def mark_workbench_step(self, step: str) -> Dict[str, Any]:
+        step_name = str(step or "")
+        if step_name not in ("peach_scrape", "peach_refresh"):
+            raise ValueError("未知外部步骤")
+        steps = self._load_workbench_steps()
+        steps[f"{step_name}_at"] = time.time()
+        self._save_workbench_steps(steps)
+        return {"ok": True, "external_steps": steps}
+
+    def build_workbench_payload(self) -> Dict[str, Any]:
+        current = self.active_scan()
+        active_snap = current.snapshot() if current else None
+        previews = self.task_store.list_previews()
+        recent_tasks = self.task_store.list_recent_tasks(10)
+        trash_items = self.cleanup.trash()
+        undo_logs = sorted(
+            [p.name for p in self.data_dir.glob("undo_log_*.csv")],
+            reverse=True,
+        ) if self.data_dir.exists() else []
+        ext_steps = self._load_workbench_steps()
+
+        org_preview = previews.get("organize")
+        dup_preview = previews.get("cleanup:duplicate")
+        tag_preview = previews.get("clean-tags")
+        maint_preview = previews.get("maintenance")
+
+        latest_org_exec = next((t for t in recent_tasks if t["kind"] == "organize" and t["execute"]), None)
+        latest_org_time = (latest_org_exec or {}).get("finished_at") or 0
+        org_preview_time = (org_preview or {}).get("created_at") or 0
+
+        if active_snap:
+            next_step = {
+                "id": "running",
+                "title": "后台任务正在运行",
+                "detail": f"{active_snap.get('progress', {}).get('stage', '处理中')}",
+                "target_page": {
+                    "organize": "organize",
+                    "cleanup": "cleanup",
+                    "clean-tags": "tags",
+                    "maintenance": "maintenance",
+                }.get(active_snap.get("kind"), "organize"),
+                "action_label": "查看任务进度",
+                "external_step": None,
+            }
+        elif not org_preview and not latest_org_exec:
+            next_step = {
+                "id": "organize_preview",
+                "title": "1. 先预览文件整理",
+                "detail": "勾选需要整理的来源目录，核对分类和去向后再执行归档。",
+                "target_page": "organize",
+                "action_label": "前往文件整理",
+                "external_step": None,
+            }
+        elif (
+            org_preview
+            and not org_preview.get("stale")
+            and org_preview["result"].get("mode") == "DRY_RUN"
+            and (org_preview["result"].get("planned") or 0) > 0
+        ):
+            next_step = {
+                "id": "organize_execute",
+                "title": "确认并执行文件整理",
+                "detail": f"最近预览待移动 {org_preview['result'].get('planned', 0)} 个文件，核对无误后可执行归档。",
+                "target_page": "organize",
+                "action_label": "查看整理计划",
+                "external_step": None,
+            }
+        elif not dup_preview or dup_preview.get("stale"):
+            next_step = {
+                "id": "cleanup_duplicate",
+                "title": "2. 核对全库重复文件",
+                "detail": "对比目标库与来源目录，按完整 SHA-256 分组确认保留项并将多余副本移入回收站。",
+                "target_page": "cleanup",
+                "action_label": "前往媒体清理",
+                "external_step": None,
+            }
+        elif (dup_preview["result"].get("planned") or 0) > 0:
+            next_step = {
+                "id": "cleanup_execute",
+                "title": "确认清理重复副本",
+                "detail": f"发现 {dup_preview['result'].get('planned', 0)} 个重复副本待移入 7 天回收站。",
+                "target_page": "cleanup",
+                "action_label": "核对重复分组",
+                "external_step": None,
+            }
+        elif (ext_steps.get("peach_scrape_at") or 0) < max(latest_org_time, org_preview_time):
+            next_step = {
+                "id": "peach_scrape",
+                "title": "3. 前往 Peach 扫描与刮削（等待确认）",
+                "detail": "在 Peach 扫描新库并等待需要刮削的视频生成 NFO；如果本批次无需刮削，可直接标记已完成。",
+                "target_page": "maintenance",
+                "action_label": "打开馆藏维护",
+                "external_step": "peach_scrape",
+            }
+        elif not tag_preview or tag_preview.get("stale") or (
+            tag_preview["result"].get("stats", {}).get("updated_nfo", 0)
+            + tag_preview["result"].get("stats", {}).get("created_nfo", 0)
+        ) > 0:
+            next_step = {
+                "id": "clean_tags",
+                "title": "4. 预览并清洗 NFO 标签",
+                "detail": "按规则过滤刮削噪音、合并同义词并补齐基础前缀标签。",
+                "target_page": "tags",
+                "action_label": "前往标签清洗",
+                "external_step": None,
+            }
+        elif (ext_steps.get("peach_refresh_at") or 0) < (tag_preview.get("created_at") or 0):
+            next_step = {
+                "id": "peach_refresh",
+                "title": "5. 在 Peach 刷新本地元数据（等待确认）",
+                "detail": "标签已清洗完成，请在 Peach 刷新元数据并抽查分类、标签和播放路径。",
+                "target_page": "maintenance",
+                "action_label": "打开馆藏维护",
+                "external_step": "peach_refresh",
+            }
+        else:
+            next_step = {
+                "id": "all_done",
+                "title": "当前批次已全部完成",
+                "detail": "有新增文件时从「文件整理」开始，或定期在「馆藏维护」核对 Peach 索引。",
+                "target_page": "organize",
+                "action_label": "开始新批次",
+                "external_step": None,
+            }
+
+        earliest_expiry = min((item["created"] + RETENTION for item in trash_items), default=None)
+        return {
+            "active_task": active_snap,
+            "latest_batch": {
+                "preview": org_preview,
+                "last_execute": latest_org_exec,
+                "undo_count": len(undo_logs),
+                "latest_undo": undo_logs[0] if undo_logs else None,
+            },
+            "next_step": next_step,
+            "external_steps": ext_steps,
+            "daily": {
+                "sync": self.sync_status.copy(),
+                "interval": self.config.auto_dislike_seconds,
+                "configured": self._peach_configured(),
+                "trash_count": len(trash_items),
+                "earliest_expiry": earliest_expiry,
+                "maintenance": maint_preview,
+            },
+            "index": self.file_index.stats(),
+            "journal": self.task_store.journal_summary(),
+        }
+
+    def get_status_payload(self) -> Dict[str, Any]:
+        subdirs = self.list_source_subdirs()
+        current = self.active_scan()
+        return {
+            "enable": bool(self.config.enable),
+            "sources": [str(p) for p in subdirs],
+            "source_items": [{"name": p.name, "path": str(p)} for p in subdirs],
+            "target": str(self.library_root) if self.library_root is not None else "",
+            "external_sources_dir": str(self.sources_dir) if self.sources_dir is not None else "",
+            "external_sources": list(self.config.external_sources),
+            "auto_organize_minutes": self.config.auto_organize_minutes,
+            "auto_clean_tags_minutes": self.config.auto_clean_tags_minutes,
+            "auto_dislike_seconds": self.config.auto_dislike_seconds,
+            "maintenance_hours": self.config.maintenance_hours,
+            "recent_logs": self.scheduler_log[-20:],
+            "active_task": current.snapshot() if current else None,
+        }
+
+    def get_maintenance_payload(self) -> Dict[str, Any]:
+        configured = self._peach_configured()
+        url = self._safe_peach_url()
+        return {
+            "configured": configured,
+            "hours": self.config.maintenance_hours,
+            "url": url,
+            "latest": self.task_store.get_preview("maintenance"),
+            "cache": read_cache_report(url, self.config.peach_token_file) if configured else {"status": "unconfigured"},
+        }
+
+    def get_trash_payload(self) -> Dict[str, Any]:
+        return {
+            "items": self.cleanup.trash(),
+            "retention": RETENTION,
+            "grace": GRACE,
+            "interval": self.config.auto_dislike_seconds,
+            "sync": self.sync_status.copy(),
+            "configured": self._peach_configured(),
+        }
+
+    def restore_trash(self, token: str) -> Dict[str, Any]:
+        with self.task_lock:
+            self.latest_preview_path.unlink(missing_ok=True)
+            self.cleanup.restore(str(token))
+            self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance"])
+        return {"ok": True}
+
+    def get_undo_logs(self) -> Dict[str, Any]:
+        logs = sorted(
+            [p.name for p in self.data_dir.glob("undo_log_*.csv")],
+            reverse=True,
+        ) if self.data_dir.exists() else []
+        return {"logs": logs}
+
+    def run_undo_log(self, log_name: str) -> Dict[str, Any]:
+        safe_name = Path(str(log_name or "")).name
+        if not safe_name.startswith("undo_log_") or not safe_name.endswith(".csv"):
+            raise ValueError("非法日志文件名")
+        target_dir = self._require_library_root()
+        with self.task_lock:
+            self.latest_preview_path.unlink(missing_ok=True)
+            restored, failed, errors = run_undo(
+                self.data_dir / safe_name,
+                self._fallback_source_root(),
+                target_dir,
+                file_index=self.file_index,
+                legacy_source_root=self.legacy_sources_dir,
+                legacy_target_root=self.legacy_target_dir,
+                allowed_source_roots=self.allowed_rollback_roots(),
+            )
+            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance"])
+            self.record_log(f"[撤销回滚] {safe_name}: 恢复 {restored} 个，失败 {failed} 个")
+            return {"restored": restored, "failed": failed, "errors": errors[:50]}
+
+    def get_rules(self) -> Dict[str, Any]:
+        if self.rules_path.exists():
+            return load_rules(self.rules_path)
+        if self.default_rules_path.exists():
+            return load_rules(self.default_rules_path)
+        raise FileNotFoundError(f"找不到标签规则文件: {self.rules_path}")
+
+    def save_rules(self, rules: Dict[str, Any]) -> Dict[str, Any]:
+        with self.task_lock:
+            write_rules_file(self.rules_path, rules)
+            self.task_store.mark_stale(["clean-tags"])
+        return {"ok": True}
+
+    def probe_storage(self) -> Dict[str, Any]:
+        target_dir = self.library_root
+        source_dir = self.sources_dir
+        if source_dir is None:
+            subdirs = self.list_source_subdirs()
+            source_dir = subdirs[0] if subdirs else None
+        if source_dir is None or target_dir is None:
+            return {
+                "sources_dir": str(source_dir) if source_dir is not None else "",
+                "target_dir": str(target_dir) if target_dir is not None else "",
+                "same_device": False,
+                "archive_fast": False,
+                "archive_error": "目录未配置或离线",
+                "undo_fast": False,
+                "undo_error": "",
+            }
+        return probe_move_capability(source_dir, target_dir)
+
+
+_SERVICE_LOCK = threading.Lock()
+_SERVICE: Optional[PeachService] = None
+
+
+def get_service() -> PeachService:
+    global _SERVICE
+    with _SERVICE_LOCK:
+        if _SERVICE is None:
+            _SERVICE = PeachService(PeachConfig())
+        return _SERVICE
+
+
+def configure(config: PeachConfig) -> PeachService:
+    global _SERVICE
+    with _SERVICE_LOCK:
+        if _SERVICE is None:
+            _SERVICE = PeachService(config)
+        else:
+            _SERVICE.configure(config)
+        return _SERVICE
+
+
+def reset() -> None:
+    global _SERVICE
+    with _SERVICE_LOCK:
+        if _SERVICE is not None:
+            _SERVICE.stop_scheduler()
+            _SERVICE = None

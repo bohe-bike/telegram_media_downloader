@@ -1,0 +1,84 @@
+{
+  "nfo_tag_element": "tag",
+  "also_clean_genre": true,
+  "keep_unmapped_tags": true,
+  "blacklist_exact": [
+    "高清",
+    "超清",
+    "蓝光",
+    "免费",
+    "最新",
+    "合集",
+    "资源",
+    "未分类",
+    "未知",
+    "HD",
+    "FHD",
+    "4K",
+    "1080p",
+    "720p",
+    "MP4",
+    "MKV",
+    "Digital Mosaic",
+    "Hi-Def",
+    "Featured Actress"
+  ],
+  "blacklist_regex": [
+    "^\\d{4}$",
+    "(?i)\\.(com|net|org|xyz|tv|cc|vip|top|site)$",
+    "(?i)(永久域名|防走丢|公众号|资源群|免费看|最新地址)"
+  ],
+  "synonym_map": {
+    "形态/专业影视": ["专业影视", "商业片", "单片", "单体作品", "Single Work"],
+    "形态/素人自拍": ["素人", "自拍", "Amateur", "Homemade", "私拍", "国产自拍"],
+    "形态/3D": ["3D", "3d", "MMD", "SFM", "CG", "Blender", "3D动画", "3D同人"],
+    "形态/动漫": ["动漫", "二次元", "Anime", "Hentai", "里番", "同人动画"],
+    "形态/合集剪辑": ["合集", "剪辑", "Compilation", "精选合集", "PMV"],
+    "规格/有字幕": ["中文字幕", "中字", "中文", "CHS", "CHT", "SUB", "Chinese Sub", "字幕"],
+    "规格/高画质": ["高画质", "4K超清", "60FPS", "高码率", "Blu-ray"],
+    "规格/竖屏": ["竖屏", "Vertical", "手机竖屏"],
+    "风格/剧情": ["剧情", "故事", "Drama", "Story"],
+    "风格/POV": ["POV", "第一视角", "主观视角", "First Person"],
+    "风格/Cosplay": ["Cosplay", "COS", "角色扮演", "制服控"]
+  },
+  "path_auto_tags": [
+    {
+      "path_contains": "01_可刮削影视",
+      "tags": ["形态/专业影视"]
+    },
+    {
+      "path_contains": "02_素人_社媒/tg",
+      "tags": ["形态/素人自拍", "来源/TG"]
+    },
+    {
+      "path_contains": "02_素人_社媒/x",
+      "tags": ["形态/素人自拍", "来源/X"]
+    },
+    {
+      "path_contains": "02_素人_社媒/youtube",
+      "tags": ["形态/素人自拍", "来源/YouTube"]
+    },
+    {
+      "path_contains": "02_素人_社媒",
+      "tags": ["形态/素人自拍"]
+    },
+    {
+      "path_contains": "03_动漫_3D",
+      "tags": ["形态/3D"]
+    },
+    {
+      "path_contains": "04_待整理_Inbox",
+      "tags": ["状态/待整理", "来源/杂项"]
+    }
+  ],
+  "filename_auto_tags": [
+    {
+      "regex": "(?i)(?:[-_.]c(?:hs|ht)?|中文|中字|sub)\\b",
+      "tags": ["规格/有字幕"]
+    },
+    {
+      "regex": "(?i)(?:4k|2160p|60fps)",
+      "tags": ["规格/高画质"]
+    }
+  ]
+}
