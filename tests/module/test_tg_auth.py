@@ -237,6 +237,26 @@ class TgAuthTestCase(unittest.TestCase):
         self.assertTrue(created[0].disconnected)
         self.assertFalse(os.path.exists(staging_file))
 
+    def test_preferred_dc_inference_and_timeout_message(self):
+        import sqlite3
+
+        # Falls back to DC 5 for +86 when no existing session exists
+        base = os.path.join(self.tmp, "missing")
+        self.assertEqual(5, tg_auth._read_preferred_dc(base, "+8613800138000"))
+        self.assertEqual(0, tg_auth._read_preferred_dc(base, "+14155550100"))
+
+        # Reads dc_id from existing session file
+        sess = os.path.join(self.tmp, "existing.session")
+        conn = sqlite3.connect(sess)
+        conn.execute("CREATE TABLE sessions (dc_id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO sessions (dc_id) VALUES (4)")
+        conn.commit()
+        conn.close()
+        self.assertEqual(4, tg_auth._read_preferred_dc(os.path.join(self.tmp, "existing"), "+8613800138000"))
+
+        # Blank TimeoutError never formats to empty string
+        self.assertEqual("TimeoutError", tg_auth._format_exception(TimeoutError()))
+
 
 if __name__ == "__main__":
     unittest.main()

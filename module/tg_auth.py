@@ -6,10 +6,12 @@ new sign-in completes successfully. All Pyrogram coroutines run on the host
 application's asyncio event loop.
 """
 import asyncio
+import concurrent.futures
 import logging
 import os
 import re
 import shutil
+import sqlite3
 import threading
 import time
 from typing import Any, Awaitable, Callable, Dict, Optional
@@ -76,6 +78,60 @@ def _format_user_name(me: Any) -> str:
     if username:
         return f"@{username}"
     return full
+
+
+def _read_preferred_dc(target_base: str, phone: str) -> int:
+    """Infer Telegram DC ID to avoid a slow DC2 -> PhoneMigrate roundtrip over proxy."""
+    target_file = f"{target_base}.session"
+    if os.path.isfile(target_file):
+        try:
+            conn = sqlite3.connect(f"file:{target_file}?mode=ro", uri=True)
+            try:
+                row = conn.execute("SELECT dc_id FROM sessions LIMIT 1").fetchone()
+            finally:
+                conn.close()
+            if row and row[0] in (1, 2, 3, 4, 5):
+                return int(row[0])
+        except Exception:
+            pass
+    if str(phone or "").startswith("+86"):
+        return 5
+    return 0
+
+
+async def _connect_staging_client(client: Any, preferred_dc: int) -> None:
+    """Connect staging client directly to ``preferred_dc`` when supported."""
+    if preferred_dc in (1, 2, 3, 4, 5):
+        try:
+            from pyrogram.session import Auth
+            from module.pyrogram_extension import HookSession
+
+            storage = getattr(client, "storage", None)
+            if storage is not None and hasattr(storage, "dc_id") and hasattr(storage, "auth_key"):
+                await storage.open()
+                await storage.api_id(client.api_id)
+                await storage.dc_id(preferred_dc)
+                await storage.date(0)
+                await storage.test_mode(client.test_mode)
+                auth_key = await Auth(client, preferred_dc, client.test_mode).create()
+                await storage.auth_key(auth_key)
+                await storage.user_id(None)
+                await storage.is_bot(None)
+                client.session = HookSession(client, preferred_dc, auth_key, client.test_mode)
+                client.session.start_timeout(getattr(client, "START_TIME_OUT", 60))
+                await client.session.start()
+                client.is_connected = True
+                return
+        except Exception as exc:
+            logger.warning("Direct DC%s connect fallback to default connect: %s", preferred_dc, exc)
+    await client.connect()
+
+
+def _format_exception(exc: Exception) -> str:
+    text = str(exc).strip()
+    if text:
+        return text
+    return exc.__class__.__name__
 
 
 def _remove_session_files(session_base: str) -> None:
@@ -256,14 +312,18 @@ class _TgAuthManager:
                 "user_name": self._user_name,
             }
 
-    def _run_coro(self, coro: Awaitable[Any], timeout: float = 60.0) -> Any:
+    def _run_coro(self, coro: Awaitable[Any], timeout: float = 180.0) -> Any:
         loop = self._loop
         if loop is None:
             raise RuntimeError("Telegram 事件循环未就绪")
         if loop.is_closed():
             raise RuntimeError("Telegram 事件循环已关闭")
         future = asyncio.run_coroutine_threadsafe(coro, loop)
-        return future.result(timeout=timeout)
+        try:
+            return future.result(timeout=timeout)
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            future.cancel()
+            raise TimeoutError(f"等待 Telegram 响应超时（>{int(timeout)} 秒），请检查代理网络后重试")
 
     async def _cleanup_pending_async(self, *, remove_files: bool = True) -> None:
         with self._state_lock:
@@ -376,7 +436,7 @@ class _TgAuthManager:
             return f"触发 Telegram 频率限制，请等待 {wait_sec} 秒后再试", False
         if cls_name == "ApiIdInvalid":
             return "api_id / api_hash 配置无效，请检查 config.yaml", False
-        return f"{fallback_prefix}：{exc}", False
+        return f"{fallback_prefix}：{_format_exception(exc)}", False
 
     def send_code(self, phone_number: str) -> Dict[str, Any]:
         if not self._can_login():
@@ -397,12 +457,21 @@ class _TgAuthManager:
         try:
             async def _do() -> Dict[str, Any]:
                 await self._cleanup_pending_async(remove_files=True)
-                staging_base, _, staging_name = self._session_bases()
+                staging_base, target_base, staging_name = self._session_bases()
                 _remove_session_files(staging_base)
+                preferred_dc = _read_preferred_dc(target_base, phone)
                 client = self._client_factory(self._app, staging_name)
                 try:
-                    await client.connect()
+                    t0 = time.time()
+                    await _connect_staging_client(client, preferred_dc)
+                    t_conn = time.time() - t0
                     sent = await client.send_code(phone)
+                    logger.info(
+                        "Telegram Web login send_code succeeded (dc=%s, connect=%.1fs, total=%.1fs)",
+                        preferred_dc or "default",
+                        t_conn,
+                        time.time() - t0,
+                    )
                 except Exception as exc:
                     try:
                         await client.disconnect()
@@ -412,7 +481,7 @@ class _TgAuthManager:
                     err_msg, _ = self._map_pyrogram_error(exc, "发送验证码失败")
                     web_log.append_log(
                         "WARNING",
-                        f"Telegram Web login send_code failed for {mask_phone(phone)}: {exc}",
+                        f"Telegram Web login send_code failed for {mask_phone(phone)}: {_format_exception(exc)}",
                         "module.tg_auth:send_code",
                     )
                     return {"ok": False, "message": err_msg, "status": self.get_status()}
@@ -431,9 +500,15 @@ class _TgAuthManager:
                 web_log.append_log("INFO", msg, "module.tg_auth:send_code")
                 return {"ok": True, "message": msg, "status": self.get_status()}
 
-            return self._run_coro(_do(), timeout=60.0)
+            return self._run_coro(_do(), timeout=180.0)
         except Exception as exc:
-            return {"ok": False, "message": f"发送验证码超时或失败：{exc}", "status": self.get_status()}
+            err = _format_exception(exc)
+            web_log.append_log(
+                "WARNING",
+                f"Telegram Web login send_code outer error: {err}",
+                "module.tg_auth:send_code",
+            )
+            return {"ok": False, "message": f"发送验证码超时或失败：{err}", "status": self.get_status()}
         finally:
             self._op_lock.release()
 
@@ -489,9 +564,9 @@ class _TgAuthManager:
 
                 return await self._finalize_login_async(client)
 
-            return self._run_coro(_do(), timeout=90.0)
+            return self._run_coro(_do(), timeout=120.0)
         except Exception as exc:
-            return {"ok": False, "message": f"验证超时或失败：{exc}", "status": self.get_status()}
+            return {"ok": False, "message": f"验证超时或失败：{_format_exception(exc)}", "status": self.get_status()}
         finally:
             self._op_lock.release()
 
@@ -535,9 +610,9 @@ class _TgAuthManager:
 
                 return await self._finalize_login_async(client)
 
-            return self._run_coro(_do(), timeout=90.0)
+            return self._run_coro(_do(), timeout=120.0)
         except Exception as exc:
-            return {"ok": False, "message": f"两步验证超时或失败：{exc}", "status": self.get_status()}
+            return {"ok": False, "message": f"两步验证超时或失败：{_format_exception(exc)}", "status": self.get_status()}
         finally:
             self._op_lock.release()
 
