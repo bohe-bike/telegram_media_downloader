@@ -31,7 +31,7 @@ function encrypt(word: string): string {
 export function LoginPage({ theme, setTheme, onSuccess }: Props) {
   const [password, setPassword] = useState('')
   const [show, setShow] = useState(false)
-  const [error, setError] = useState(false)
+  const [errorMsg, setErrorMsg] = useState('')
   const [loading, setLoading] = useState(false)
   const [version, setVersion] = useState('')
 
@@ -42,11 +42,11 @@ export function LoginPage({ theme, setTheme, onSuccess }: Props) {
   async function submit(e: React.FormEvent) {
     e.preventDefault()
     if (!password) {
-      setError(true)
+      setErrorMsg('请输入访问密码')
       return
     }
     setLoading(true)
-    setError(false)
+    setErrorMsg('')
     try {
       const body = new URLSearchParams()
       body.set('password', encrypt(password))
@@ -56,15 +56,24 @@ export function LoginPage({ theme, setTheme, onSuccess }: Props) {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
       })
-      const data = await res.json()
-      if (data.code === '1') {
+      let data: { code?: string; message?: string } = {}
+      try {
+        data = await res.json()
+      } catch {
+        data = {}
+      }
+      if (res.ok && data.code === '1') {
         onSuccess()
+      } else if (res.status === 429) {
+        setErrorMsg(data.message || '登录尝试过于频繁，请稍后再试')
+      } else if (!res.ok) {
+        setErrorMsg(data.message || `服务异常 (HTTP ${res.status})，请查看容器日志`)
       } else {
-        setError(true)
+        setErrorMsg(data.message || '密码校验失败，请重试')
         setPassword('')
       }
     } catch {
-      setError(true)
+      setErrorMsg('无法连接后端服务（可能正在重启或网络异常），请稍后重试')
     } finally {
       setLoading(false)
     }
@@ -158,9 +167,9 @@ export function LoginPage({ theme, setTheme, onSuccess }: Props) {
             {loading ? 'AUTHENTICATING…' : '接入控制台 // JACK IN'}
           </button>
 
-          {error && (
+          {errorMsg && (
             <div className="err show mono">
-              <Icon name="inbox" size={15} /> [DENIED] 密码校验失败，请重试
+              <Icon name="inbox" size={15} /> [DENIED] {errorMsg}
             </div>
           )}
 
