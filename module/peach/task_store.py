@@ -106,6 +106,30 @@ class TaskStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_move_journal_stage ON move_journal(stage)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS archive_metadata (
+                    current_path TEXT PRIMARY KEY,
+                    original_path TEXT NOT NULL DEFAULT '',
+                    source_tag TEXT NOT NULL DEFAULT '',
+                    channel_folder TEXT NOT NULL DEFAULT '',
+                    source_name TEXT NOT NULL DEFAULT '',
+                    extra_hint TEXT NOT NULL DEFAULT '',
+                    detected_code TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    manual_override INTEGER NOT NULL DEFAULT 0,
+                    dst_dev TEXT NOT NULL DEFAULT '',
+                    dst_ino TEXT NOT NULL DEFAULT '',
+                    dst_size INTEGER NOT NULL DEFAULT 0,
+                    dst_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_archive_metadata_orig ON archive_metadata(original_path)"
+            )
 
     def recover_on_startup(self) -> int:
         now = time.time()
@@ -485,3 +509,160 @@ class TaskStore:
                 "SELECT stage, COUNT(*) AS cnt FROM move_journal WHERE stage != 'committed' GROUP BY stage"
             ).fetchall()
         return {r["stage"]: r["cnt"] for r in rows}
+
+    def lookup_journal_identity(self, undo_log: str, dst: str, src: str) -> Optional[Dict[str, Any]]:
+        """Lookup recorded destination identity from move_journal for legacy 2-column undo CSVs."""
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT dst_dev, dst_ino, src_size, src_mtime_ns
+                  FROM move_journal
+                 WHERE undo_log = ? AND dst = ? AND src = ? AND dst_dev != '' AND dst_ino != ''
+                 ORDER BY updated_at DESC
+                 LIMIT 1
+                """,
+                (undo_log, dst, src),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def record_archive_metadata(
+        self,
+        *,
+        current_path: str,
+        original_path: str = "",
+        source_tag: str = "",
+        channel_folder: str = "",
+        source_name: str = "",
+        extra_hint: str = "",
+        detected_code: str = "",
+        category: str = "",
+        reason: str = "",
+        manual_override: bool = False,
+        dst_dev: str = "",
+        dst_ino: str = "",
+        dst_size: int = 0,
+        dst_mtime_ns: int = 0,
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO archive_metadata(
+                    current_path, original_path, source_tag, channel_folder, source_name,
+                    extra_hint, detected_code, category, reason, manual_override,
+                    dst_dev, dst_ino, dst_size, dst_mtime_ns, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(current_path) DO UPDATE SET
+                    original_path = excluded.original_path,
+                    source_tag = excluded.source_tag,
+                    channel_folder = excluded.channel_folder,
+                    source_name = excluded.source_name,
+                    extra_hint = excluded.extra_hint,
+                    detected_code = excluded.detected_code,
+                    category = excluded.category,
+                    reason = excluded.reason,
+                    manual_override = excluded.manual_override,
+                    dst_dev = excluded.dst_dev,
+                    dst_ino = excluded.dst_ino,
+                    dst_size = excluded.dst_size,
+                    dst_mtime_ns = excluded.dst_mtime_ns,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    current_path,
+                    original_path,
+                    source_tag,
+                    channel_folder,
+                    source_name,
+                    extra_hint,
+                    detected_code,
+                    category,
+                    reason,
+                    1 if manual_override else 0,
+                    str(dst_dev),
+                    str(dst_ino),
+                    int(dst_size),
+                    int(dst_mtime_ns),
+                    now,
+                ),
+            )
+
+    def move_archive_metadata(
+        self,
+        old_path: str,
+        new_path: str,
+        *,
+        category: Optional[str] = None,
+        detected_code: Optional[str] = None,
+        reason: Optional[str] = None,
+        dst_dev: str = "",
+        dst_ino: str = "",
+        dst_size: Optional[int] = None,
+        dst_mtime_ns: Optional[int] = None,
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT * FROM archive_metadata WHERE current_path = ?",
+                (old_path,),
+            ).fetchone()
+            if not row:
+                return
+            conn.execute("DELETE FROM archive_metadata WHERE current_path = ?", (old_path,))
+            conn.execute(
+                """
+                INSERT INTO archive_metadata(
+                    current_path, original_path, source_tag, channel_folder, source_name,
+                    extra_hint, detected_code, category, reason, manual_override,
+                    dst_dev, dst_ino, dst_size, dst_mtime_ns, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(current_path) DO UPDATE SET
+                    original_path = excluded.original_path,
+                    source_tag = excluded.source_tag,
+                    channel_folder = excluded.channel_folder,
+                    source_name = excluded.source_name,
+                    extra_hint = excluded.extra_hint,
+                    detected_code = excluded.detected_code,
+                    category = excluded.category,
+                    reason = excluded.reason,
+                    manual_override = excluded.manual_override,
+                    dst_dev = excluded.dst_dev,
+                    dst_ino = excluded.dst_ino,
+                    dst_size = excluded.dst_size,
+                    dst_mtime_ns = excluded.dst_mtime_ns,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    new_path,
+                    row["original_path"],
+                    row["source_tag"],
+                    row["channel_folder"],
+                    row["source_name"],
+                    row["extra_hint"],
+                    row["detected_code"] if detected_code is None else detected_code,
+                    row["category"] if category is None else category,
+                    row["reason"] if reason is None else reason,
+                    row["manual_override"],
+                    str(dst_dev) if dst_dev else row["dst_dev"],
+                    str(dst_ino) if dst_ino else row["dst_ino"],
+                    row["dst_size"] if dst_size is None else int(dst_size),
+                    row["dst_mtime_ns"] if dst_mtime_ns is None else int(dst_mtime_ns),
+                    now,
+                ),
+            )
+
+    def delete_archive_metadata(self, current_path: str) -> None:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM archive_metadata WHERE current_path = ?", (current_path,))
+
+    def list_archive_metadata(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM archive_metadata").fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            data = dict(r)
+            data["manual_override"] = bool(data.get("manual_override"))
+            out[data["current_path"]] = data
+        return out

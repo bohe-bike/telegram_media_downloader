@@ -2947,6 +2947,30 @@ def _verify_file_stat(
     return True, ""
 
 
+def _is_x_peach_source(channel_folder: str, peach_source_tag: str) -> bool:
+    return (
+        peach_source_tag.lower() == "x"
+        or channel_folder.lower() == "x-likes"
+    )
+
+
+def _effective_peach_by_author(
+    channel_folder: str,
+    peach_source_tag: str,
+    rule_by_author: bool,
+) -> bool:
+    if not rule_by_author:
+        return False
+    if _is_x_peach_source(channel_folder, peach_source_tag):
+        try:
+            from module import x_likes
+
+            return bool(x_likes.get_config().archive_by_author)
+        except Exception:
+            return True
+    return True
+
+
 def _resolve_peach_source_name(
     source: str,
     meta: dict,
@@ -2957,10 +2981,7 @@ def _resolve_peach_source_name(
     """Resolve the archive subdirectory name; prefers X @author when applicable."""
     if not peach_by_author:
         return ""
-    is_x_source = (
-        peach_source_tag.lower() == "x"
-        or channel_folder.lower() == "x-likes"
-    )
+    is_x_source = _is_x_peach_source(channel_folder, peach_source_tag)
     if is_x_source:
         chat_title = str(meta.get("chat_title") or "").strip()
         if chat_title.startswith("@") and len(chat_title) > 1:
@@ -3046,6 +3067,54 @@ def _reserve_peach_target(source: str, raw_dst: Path, targets: Any) -> Path:
     return targets.reserve(raw_dst)
 
 
+def _reserve_peach_group_targets(
+    source: str,
+    raw_dst: Path,
+    sidecars: List[Path],
+    orig_stem: str,
+    targets: Any,
+) -> Tuple[Path, List[Path]]:
+    """把主视频和配套文件作为完整文件组分配无冲突路径，同时保留主视频磁盘冲突检测。"""
+    suffixes = [
+        _peach_companion_suffix(comp.name, orig_stem, comp.suffix)
+        for comp in sidecars
+    ]
+    if (
+        raw_dst not in targets.reserved
+        and raw_dst.exists()
+        and not _same_file(source, str(raw_dst))
+    ):
+        targets.reserved.add(raw_dst)
+        return raw_dst, [raw_dst.with_name(f"{raw_dst.stem}{sfx}") for sfx in suffixes]
+    return targets.reserve_group(raw_dst, suffixes)
+
+
+def _unique_group_target_paths(
+    target: str,
+    companions: List[str],
+    orig_stem: str,
+) -> Tuple[str, Dict[str, str]]:
+    """为 policy='rename' 选择对主视频及全部配套文件都无冲突的统一文件主干（与 _unique_target_path 同为 ' (1)' 规则）。"""
+    dst_path = Path(target)
+    suffix_map = {
+        comp: _peach_companion_suffix(Path(comp).name, orig_stem, Path(comp).suffix)
+        for comp in companions
+    }
+    counter = 1
+    while True:
+        cand_stem = f"{dst_path.stem} ({counter})"
+        cand_vid = dst_path.with_name(f"{cand_stem}{dst_path.suffix}")
+        cand_comps = {
+            comp: dst_path.with_name(f"{cand_stem}{sfx}")
+            for comp, sfx in suffix_map.items()
+        }
+        if not os.path.lexists(str(cand_vid)) and all(
+            not os.path.lexists(str(cp)) for cp in cand_comps.values()
+        ):
+            return str(cand_vid), {k: str(v) for k, v in cand_comps.items()}
+        counter += 1
+
+
 def _build_peach_entries(
     config: OrganizeConfig,
     peach_items: List[Tuple[str, dict, dict]],
@@ -3129,7 +3198,11 @@ def _build_peach_entries(
             peach_source_tag = _sanitize_peach_source_tag(ctx.get("peach_source_tag", ""))
             peach_clean_names = _as_bool_default(ctx.get("peach_clean_names"), True)
             peach_include_images = _as_bool_default(ctx.get("peach_include_images"), True)
-            peach_by_author = _as_bool_default(ctx.get("peach_by_author"), True)
+            peach_by_author = _effective_peach_by_author(
+                channel_folder,
+                peach_source_tag,
+                _as_bool_default(ctx.get("peach_by_author"), True),
+            )
 
             raw_rel_parts = _peach_relative_parent(config, source, channel_folder)
             rel_parts = tuple(p for p in raw_rel_parts if not _PEACH_DATE_DIR_RE.match(p))
@@ -3149,7 +3222,12 @@ def _build_peach_entries(
             new_stem = clean_filename_stem(vid_path.stem) if peach_clean_names else vid_path.stem
             directories = tuple(d for d in (channel_folder, *rel_parts) if d)
             vt = video_type(new_stem, directories, extra_hint=extra_hint)
-            if vt.category == "04_待整理_Inbox" and peach_source_tag:
+            if (
+                vt.category == "04_待整理_Inbox"
+                and peach_source_tag
+                and "多个番号" not in vt.reason
+                and "冲突" not in vt.reason
+            ):
                 vt = video_type(
                     new_stem,
                     (peach_source_tag, *directories),
@@ -3178,16 +3256,12 @@ def _build_peach_entries(
                         reason = "目标路径超出 PeachVault 根目录，已拦截"
                     else:
                         raw_dst = dst_dir / f"{new_stem}{vid_path.suffix.lower()}"
-                        dst_vid = _reserve_peach_target(source, raw_dst, targets)
+                        dst_vid, comp_dsts = _reserve_peach_group_targets(
+                            source, raw_dst, sidecars, vid_path.stem, targets
+                        )
                         if _is_path_within_root(str(dst_vid), effective_root):
                             dst_vid_str = str(dst_vid)
-                            for comp in sidecars:
-                                suffix_part = _peach_companion_suffix(
-                                    comp.name, vid_path.stem, comp.suffix
-                                )
-                                comp_dst = targets.reserve(
-                                    dst_vid.parent / f"{dst_vid.stem}{suffix_part}"
-                                )
+                            for comp, comp_dst in zip(sidecars, comp_dsts):
                                 if _is_path_within_root(str(comp_dst), effective_root):
                                     companion_targets[str(comp)] = str(comp_dst)
                                     comp_stat = _snapshot_file_stat(str(comp))
@@ -3231,6 +3305,9 @@ def _build_peach_entries(
                 "peach_code": vt.code,
                 "peach_review": bool(vt.review),
                 "peach_source_tag": peach_source_tag,
+                "peach_extra_hint": extra_hint,
+                "peach_base_reason": vt.reason,
+                "peach_manual_override": False,
                 "peach_companions": [
                     str(comp) for comp in sidecars if str(comp) in companion_targets
                 ],
@@ -3984,7 +4061,15 @@ def _execute_peach_entry(
 
                 if not archived_to_trash:
                     try:
-                        backup_ref = _backup_file(source, backup_root)
+                        # 避免 PeachVault 重复文件回退写入 ASMR sync_root/.organize_backup
+                        dup_backup_root = backup_root
+                        if effective_root and os.path.normcase(
+                            os.path.abspath(effective_root)
+                        ) != os.path.normcase(os.path.abspath(config.sync_root or "")):
+                            dup_backup_root = os.path.join(
+                                effective_root, config.backup_dir, batch_id
+                            )
+                        backup_ref = _backup_file(source, dup_backup_root)
                         os.remove(source)
                     except Exception as exc:
                         entry["status"] = "failed"
@@ -4028,9 +4113,16 @@ def _execute_peach_entry(
                 return entry
 
             if not is_identical and policy == "rename":
-                target = _unique_target_path(target)
+                renamed_target, renamed_comp_map = _unique_group_target_paths(
+                    target,
+                    list(entry.get("peach_companions") or []),
+                    Path(source).stem,
+                )
+                target = renamed_target
                 entry["target"] = target
                 entry["conflict"] = False
+                if renamed_comp_map:
+                    entry["peach_companion_targets"] = renamed_comp_map
             else:
                 entry["status"] = "skipped"
                 entry["message"] = (
@@ -4106,9 +4198,29 @@ def _execute_peach_entry(
             entry["message"] = f"移动失败: {exc}"
             return entry
 
+        dst_dev = dst_ino = ""
+        dst_size: Optional[int] = None
+        dst_mtime_ns: Optional[int] = None
+        try:
+            dst_st = dst_path.stat(follow_symlinks=False)
+            dst_dev = str(dst_st.st_dev)
+            dst_ino = str(dst_st.st_ino)
+            dst_size = int(dst_st.st_size)
+            dst_mtime_ns = int(dst_st.st_mtime_ns)
+        except OSError:
+            pass
+
         undo_error = ""
         try:
-            append_undo_row_dedup(undo_log_path, str(dst_path), str(src_path))
+            append_undo_row_dedup(
+                undo_log_path,
+                str(dst_path),
+                str(src_path),
+                dst_dev=dst_dev,
+                dst_ino=dst_ino,
+                dst_size=dst_size,
+                dst_mtime_ns=dst_mtime_ns,
+            )
         except Exception as exc:
             # 保留 move_journal 的 published 记录，供下次启动或人工核对自动补齐回滚 CSV
             undo_error = str(exc)
@@ -4119,6 +4231,26 @@ def _execute_peach_entry(
                 )
             except Exception:
                 pass
+            if entry.get("kind") == "video":
+                try:
+                    svc.task_store.record_archive_metadata(
+                        current_path=str(dst_path),
+                        original_path=str(src_path),
+                        source_tag=str(entry.get("peach_source_tag") or ""),
+                        channel_folder=str(entry.get("channel_folder") or ""),
+                        source_name=str(entry.get("peach_source_name") or ""),
+                        extra_hint=str(entry.get("peach_extra_hint") or ""),
+                        detected_code=str(entry.get("peach_code") or ""),
+                        category=str(entry.get("peach_category") or ""),
+                        reason=str(entry.get("peach_base_reason") or entry.get("reason") or ""),
+                        manual_override=bool(entry.get("peach_manual_override")),
+                        dst_dev=dst_dev,
+                        dst_ino=dst_ino,
+                        dst_size=dst_size or 0,
+                        dst_mtime_ns=dst_mtime_ns or 0,
+                    )
+                except Exception:
+                    pass
             try:
                 svc.file_index.record_move(src_path, dst_path)
             except Exception:
@@ -4162,8 +4294,6 @@ def _execute_peach_entry(
                 companion_errors.append(f"{comp_src.name}: 目标越界")
                 continue
             try:
-                if comp_dst.exists() and policy == "rename":
-                    comp_dst = Path(_unique_target_path(str(comp_dst)))
                 comp_st = comp_src.stat(follow_symlinks=False)
                 comp_plan_stat = planned_comp_stats.get(comp_str) or {}
                 comp_expected = MovePlan(
@@ -4202,8 +4332,27 @@ def _execute_peach_entry(
                         pass
                     companion_errors.append(f"{comp_src.name}: {exc}")
                     continue
+                comp_dst_dev = comp_dst_ino = ""
+                comp_dst_size: Optional[int] = None
+                comp_dst_mtime_ns: Optional[int] = None
                 try:
-                    append_undo_row_dedup(undo_log_path, str(comp_dst), str(comp_src))
+                    comp_dst_st = comp_dst.stat(follow_symlinks=False)
+                    comp_dst_dev = str(comp_dst_st.st_dev)
+                    comp_dst_ino = str(comp_dst_st.st_ino)
+                    comp_dst_size = int(comp_dst_st.st_size)
+                    comp_dst_mtime_ns = int(comp_dst_st.st_mtime_ns)
+                except OSError:
+                    pass
+                try:
+                    append_undo_row_dedup(
+                        undo_log_path,
+                        str(comp_dst),
+                        str(comp_src),
+                        dst_dev=comp_dst_dev,
+                        dst_ino=comp_dst_ino,
+                        dst_size=comp_dst_size,
+                        dst_mtime_ns=comp_dst_mtime_ns,
+                    )
                 except Exception as exc:
                     companion_errors.append(
                         f"{comp_src.name}: 已移动但写入回滚日志失败（已保留移动日志待恢复）：{exc}"
@@ -5081,6 +5230,8 @@ def update_entry_peach_category(
 
         target_entry["peach_category"] = clean_category
         target_entry["peach_review"] = False
+        target_entry["peach_manual_override"] = True
+        target_entry["peach_base_reason"] = f"手动指定 Peach 分类：{clean_category}"
         target_entry["confidence"] = 1.0
         target_entry["target"] = new_target
 

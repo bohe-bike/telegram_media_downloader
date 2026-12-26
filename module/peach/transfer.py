@@ -7,6 +7,7 @@ from __future__ import annotations
 import csv
 import errno
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -169,26 +170,136 @@ def file_sha256(
     return h.hexdigest()
 
 
+UNDO_CSV_FIELDS = (
+    "current_path",
+    "original_path",
+    "dst_dev",
+    "dst_ino",
+    "dst_size",
+    "dst_mtime_ns",
+)
+
+
+def _undo_state_path(undo_log_path: Path) -> Path:
+    return undo_log_path.with_name(f"{undo_log_path.name}.state.json")
+
+
+def _load_undo_state(undo_log_path: Path) -> Dict[str, Any]:
+    state_path = _undo_state_path(undo_log_path)
+    default: Dict[str, Any] = {
+        "completed": False,
+        "restored_rows": [],
+        "absent_rows": [],
+        "undone_at": None,
+        "restored": 0,
+        "failed": 0,
+    }
+    if not state_path.is_file():
+        return default
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return default
+        default.update(data)
+        if not isinstance(default.get("restored_rows"), list):
+            default["restored_rows"] = []
+        if not isinstance(default.get("absent_rows"), list):
+            default["absent_rows"] = []
+        return default
+    except (OSError, ValueError):
+        return default
+
+
+def _save_undo_state(undo_log_path: Path, state: Dict[str, Any]) -> None:
+    state_path = _undo_state_path(undo_log_path)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = state_path.with_name(f".{state_path.name}.{uuid4().hex}.tmp")
+    tmp_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, state_path)
+
+
+def _stat_identity(path: Path) -> Tuple[str, str, int, int]:
+    st = path.stat(follow_symlinks=False)
+    return str(st.st_dev), str(st.st_ino), int(st.st_size), int(st.st_mtime_ns)
+
+
+def _identity_matches(
+    attrs: os.stat_result,
+    *,
+    dst_dev: str,
+    dst_ino: str,
+    dst_size: Optional[int],
+    dst_mtime_ns: Optional[int],
+) -> bool:
+    if dst_dev and str(attrs.st_dev) != str(dst_dev):
+        return False
+    if dst_ino and str(attrs.st_ino) != str(dst_ino):
+        return False
+    if dst_size is not None and int(attrs.st_size) != int(dst_size):
+        return False
+    if dst_mtime_ns is not None and int(attrs.st_mtime_ns) != int(dst_mtime_ns):
+        return False
+    return True
+
+
+def _parse_optional_int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
 class TargetNames:
     def __init__(self):
         self.reserved: Set[Path] = set()
         self.existing_dirs: Dict[Path, bool] = {}
         self.next_suffix: Dict[Path, int] = {}
 
-    def reserve(self, dst: Path) -> Path:
-        parent = dst.parent
+    def _dir_exists(self, parent: Path) -> bool:
         if parent not in self.existing_dirs:
             self.existing_dirs[parent] = parent.exists()
-        check_disk = self.existing_dirs[parent]
+        return self.existing_dirs[parent]
+
+    def reserve(self, dst: Path) -> Path:
+        check_disk = self._dir_exists(dst.parent)
         candidate = dst
         counter = self.next_suffix.get(dst, 1)
-        while candidate in self.reserved or (check_disk and candidate.exists()):
+        while candidate in self.reserved or (check_disk and os.path.lexists(candidate)):
             candidate = dst.with_name(f"{dst.stem}_{counter}{dst.suffix}")
             counter += 1
         if counter > 1:
             self.next_suffix[dst] = counter
         self.reserved.add(candidate)
         return candidate
+
+    def reserve_group(
+        self,
+        video_dst: Path,
+        companion_suffixes: List[str],
+    ) -> Tuple[Path, List[Path]]:
+        """把主视频与全部配套文件作为完整文件组统一分配无冲突的新文件名。"""
+        check_disk = self._dir_exists(video_dst.parent)
+        counter = 0
+        while True:
+            cand_stem = video_dst.stem if counter == 0 else f"{video_dst.stem}_{counter}"
+            cand_video = video_dst.with_name(f"{cand_stem}{video_dst.suffix}")
+            cand_comps = [video_dst.with_name(f"{cand_stem}{sfx}") for sfx in companion_suffixes]
+            group = [cand_video, *cand_comps]
+            collision = any(
+                item in self.reserved or (check_disk and os.path.lexists(item))
+                for item in group
+            )
+            if not collision:
+                self.reserved.update(group)
+                if counter > 0:
+                    self.next_suffix[video_dst] = max(self.next_suffix.get(video_dst, 1), counter + 1)
+                return cand_video, cand_comps
+            counter += 1
 
 
 class DuplicateIndex:
@@ -419,17 +530,24 @@ def execute_plans(
     write_header = True
     open_mode = "x"
     open_encoding = "utf-8-sig"
+    include_identity = True
     if undo_append:
         if undo_log_path.exists():
             open_mode = "a"
             if undo_log_path.stat().st_size > 0:
                 write_header = False
                 open_encoding = "utf-8"
+                with undo_log_path.open("r", newline="", encoding="utf-8-sig") as rf:
+                    existing_header = next(csv.reader(rf), [])
+                include_identity = "dst_dev" in existing_header
+
+    is_code_review = undo_log_path.name.startswith("undo_log_codes_")
+    from .classifier import VIDEO_EXTS
 
     with undo_log_path.open(open_mode, newline="", encoding=open_encoding) as f:
         writer = csv.writer(f)
         if write_header:
-            writer.writerow(["current_path", "original_path"])
+            writer.writerow(UNDO_CSV_FIELDS)
         f.flush()
         failed_video = None
         for seq, p in enumerate(planned_list, start=1):
@@ -480,10 +598,55 @@ def execute_plans(
                     progress.touch()
                 continue
 
-            writer.writerow([str(p.dst), str(p.src)])
+            dst_dev = dst_ino = ""
+            dst_size: Optional[int] = None
+            dst_mtime_ns: Optional[int] = None
+            try:
+                dst_dev, dst_ino, dst_size, dst_mtime_ns = _stat_identity(p.dst)
+            except OSError:
+                pass
+            if include_identity:
+                writer.writerow([
+                    str(p.dst),
+                    str(p.src),
+                    dst_dev,
+                    dst_ino,
+                    "" if dst_size is None else str(dst_size),
+                    "" if dst_mtime_ns is None else str(dst_mtime_ns),
+                ])
+            else:
+                writer.writerow([str(p.dst), str(p.src)])
             f.flush()
             if task_store is not None and task_id and hook is not None:
                 task_store.journal_update(task_id, seq, stage="committed")
+            if task_store is not None and p.src.suffix.lower() in VIDEO_EXTS:
+                try:
+                    if is_code_review:
+                        task_store.move_archive_metadata(
+                            str(p.src),
+                            str(p.dst),
+                            category=p.category,
+                            detected_code=p.detected_code,
+                            reason=p.reason,
+                            dst_dev=dst_dev,
+                            dst_ino=dst_ino,
+                            dst_size=dst_size,
+                            dst_mtime_ns=dst_mtime_ns,
+                        )
+                    else:
+                        task_store.record_archive_metadata(
+                            current_path=str(p.dst),
+                            original_path=str(p.src),
+                            detected_code=p.detected_code,
+                            category=p.category,
+                            reason=p.reason,
+                            dst_dev=dst_dev,
+                            dst_ino=dst_ino,
+                            dst_size=dst_size or 0,
+                            dst_mtime_ns=dst_mtime_ns or 0,
+                        )
+                except Exception:
+                    pass
             if file_index is not None:
                 try:
                     file_index.record_move(p.src, p.dst)
@@ -503,24 +666,51 @@ def execute_plans(
     return moved, failed, errors, removed_dirs
 
 
-def append_undo_row_dedup(undo_log_path: Path, dst_str: str, src_str: str) -> None:
-    """幂等补写回滚 CSV，避免重复恢复同一项产生多条记录。"""
+def append_undo_row_dedup(
+    undo_log_path: Path,
+    dst_str: str,
+    src_str: str,
+    *,
+    dst_dev: str = "",
+    dst_ino: str = "",
+    dst_size: Optional[int] = None,
+    dst_mtime_ns: Optional[int] = None,
+) -> None:
+    """幂等补写回滚 CSV（含目标文件身份指纹），避免重复恢复同一项产生多条记录。"""
     existing: Set[Tuple[str, str]] = set()
     exists = undo_log_path.exists() and undo_log_path.stat().st_size > 0
+    include_identity = True
     if exists:
         with undo_log_path.open("r", newline="", encoding="utf-8-sig") as f:
-            for row in csv.DictReader(f):
+            reader = csv.DictReader(f)
+            include_identity = "dst_dev" in (reader.fieldnames or [])
+            for row in reader:
                 existing.add((row.get("current_path", ""), row.get("original_path", "")))
     if (dst_str, src_str) in existing:
         return
+    if include_identity and not dst_dev:
+        try:
+            dst_dev, dst_ino, dst_size, dst_mtime_ns = _stat_identity(Path(dst_str))
+        except OSError:
+            pass
     undo_log_path.parent.mkdir(parents=True, exist_ok=True)
     open_mode = "a" if exists else "w"
     open_encoding = "utf-8" if exists else "utf-8-sig"
     with undo_log_path.open(open_mode, newline="", encoding=open_encoding) as f:
         writer = csv.writer(f)
         if not exists:
-            writer.writerow(["current_path", "original_path"])
-        writer.writerow([dst_str, src_str])
+            writer.writerow(UNDO_CSV_FIELDS)
+        if include_identity:
+            writer.writerow([
+                dst_str,
+                src_str,
+                str(dst_dev or ""),
+                str(dst_ino or ""),
+                "" if dst_size is None else str(int(dst_size)),
+                "" if dst_mtime_ns is None else str(int(dst_mtime_ns)),
+            ])
+        else:
+            writer.writerow([dst_str, src_str])
 
 
 _append_undo_row_dedup = append_undo_row_dedup
@@ -549,7 +739,15 @@ def reconcile_interrupted_moves(task_store: Any, file_index: Any = None) -> Dict
                     and dst_st.st_size == row["src_size"]
                 ):
                     if row["undo_log"]:
-                        append_undo_row_dedup(Path(row["undo_log"]), str(dst), str(src))
+                        append_undo_row_dedup(
+                            Path(row["undo_log"]),
+                            str(dst),
+                            str(src),
+                            dst_dev=str(dst_st.st_dev),
+                            dst_ino=str(dst_st.st_ino),
+                            dst_size=int(dst_st.st_size),
+                            dst_mtime_ns=int(dst_st.st_mtime_ns),
+                        )
                     if file_index is not None:
                         file_index.record_move(src, dst)
                     task_store.journal_update(task_id, seq, stage="committed", error="")
@@ -719,8 +917,10 @@ def review_archived_codes(
     progress: ScanProgress,
     legacy_source: Optional[Path] = None,
     legacy_target: Optional[Path] = None,
+    *,
+    task_store: Any = None,
 ) -> List[MovePlan]:
-    """结合原来源和当前文件名复核三大类，同时处理待整理目录。"""
+    """结合持久化分类依据、原来源和当前文件名复核三大类，同时处理待整理目录。"""
     from .classifier import (
         INBOX,
         SCRAPABLE,
@@ -735,7 +935,25 @@ def review_archived_codes(
 
     source, target = source.resolve(), target.resolve()
     originals: Dict[Path, Path] = {}
+    archive_meta: Dict[Path, Dict[str, Any]] = {}
     progress.stage = "读取归档记录"
+    if task_store is not None and hasattr(task_store, "list_archive_metadata"):
+        try:
+            raw_meta = task_store.list_archive_metadata() or {}
+        except Exception:
+            raw_meta = {}
+        for cur_str, item in raw_meta.items():
+            progress.check_cancelled()
+            cur_path = remap_legacy_path(Path(cur_str), legacy_target, target)
+            if cur_path.suffix.lower() not in VIDEO_EXTS or not cur_path.is_relative_to(target):
+                continue
+            archive_meta[cur_path] = item
+            orig_str = str(item.get("original_path") or "").strip()
+            if orig_str:
+                orig_path = remap_legacy_path(Path(orig_str), legacy_source, source)
+                if orig_path.is_relative_to(source) and ".." not in orig_path.parts + cur_path.parts:
+                    originals[cur_path] = orig_path
+
     for log in sorted(logs.glob("undo_log_*.csv")):
         if log.is_symlink() or log.name.startswith("undo_log_codes_"):
             continue
@@ -771,23 +989,76 @@ def review_archived_codes(
             for video in videos:
                 progress.check_cancelled()
                 progress.files += 1
+                if video.is_symlink() or not video.is_file() or video.resolve() != video:
+                    continue
                 relative = parent.relative_to(root)
                 original = originals.get(video)
+                meta = archive_meta.get(video)
+                if meta is not None and (meta.get("dst_dev") or meta.get("dst_ino")):
+                    try:
+                        v_attrs = video.stat(follow_symlinks=False)
+                        if not _identity_matches(
+                            v_attrs,
+                            dst_dev=str(meta.get("dst_dev") or ""),
+                            dst_ino=str(meta.get("dst_ino") or ""),
+                            dst_size=_parse_optional_int(meta.get("dst_size")),
+                            dst_mtime_ns=_parse_optional_int(meta.get("dst_mtime_ns")),
+                        ):
+                            meta = None
+                    except OSError:
+                        meta = None
+                if meta is not None and meta.get("manual_override"):
+                    continue
+
                 directories = relative.parts
                 if original:
                     directories += original.parent.relative_to(source).parts
-                match = video_type(video.stem, directories, archived_category=category)
+                if meta is not None:
+                    extra_dirs = tuple(
+                        d
+                        for d in (
+                            str(meta.get("source_tag") or "").strip(),
+                            str(meta.get("channel_folder") or "").strip(),
+                            str(meta.get("source_name") or "").strip(),
+                        )
+                        if d
+                    )
+                    directories += extra_dirs
+                extra_hint = str(meta.get("extra_hint") or "") if meta is not None else ""
+                match = video_type(
+                    video.stem,
+                    directories,
+                    archived_category=category,
+                    extra_hint=extra_hint,
+                )
                 dest_category = match.category
                 if dest_category == category:
                     continue
                 if dest_category == INBOX and category != SCRAPABLE:
                     continue
-                if video.is_symlink() or not video.is_file() or video.resolve() != video:
-                    continue
                 if original and not match.code and identify_code(clean_filename_stem(original.stem)).code:
                     plans.append(MovePlan(video, video, "待核对", "原始文件名含番号", status="REVIEW", review=True))
                     continue
-                if original:
+                if dest_category == INBOX and category == SCRAPABLE:
+                    if (
+                        "多个番号" in match.reason
+                        or "冲突" in match.reason
+                        or (meta is not None and str(meta.get("detected_code") or "").strip())
+                    ):
+                        review_reason = match.reason or "历史分类含番号，待核对"
+                        plans.append(MovePlan(video, video, "待核对", review_reason, status="REVIEW", review=True))
+                        continue
+                if meta is not None and str(meta.get("source_tag") or "").strip():
+                    src_name = str(meta.get("source_name") or "").strip()
+                    folder = video_folder(
+                        target,
+                        dest_category,
+                        src_name,
+                        Path("."),
+                        source_tag=str(meta.get("source_tag") or "").strip(),
+                        by_author=bool(src_name),
+                    )
+                elif original:
                     origin = original.relative_to(source)
                     origin_root = source / origin.parts[0] if len(origin.parts) > 1 else source
                     folder = video_folder(target, dest_category, origin_root.name, original.parent.relative_to(origin_root))
@@ -829,11 +1100,16 @@ def run_undo(
     legacy_source_root: Optional[Path] = None,
     legacy_target_root: Optional[Path] = None,
     allowed_source_roots: Optional[List[Path]] = None,
+    task_store: Any = None,
 ) -> Tuple[int, int, List[str]]:
-    from .classifier import VIDEO_CATEGORIES
+    from .classifier import VIDEO_CATEGORIES, VIDEO_EXTS
 
     if not undo_log_path.exists():
         return 0, 1, [f"找不到撤销日志: {undo_log_path}"]
+
+    state = _load_undo_state(undo_log_path)
+    if state.get("completed"):
+        return 0, 1, ["该回滚批次已执行完成，禁止重复回滚"]
 
     restored = 0
     failed = 0
@@ -858,42 +1134,104 @@ def run_undo(
         allowed_roots.append(source_root)
 
     code_review = undo_log_path.name.startswith("undo_log_codes_")
-    for row in reversed(rows):
-        raw_cur = Path(row["current_path"])
-        raw_orig = Path(row["original_path"])
-        if ".." in raw_cur.parts or ".." in raw_orig.parts:
-            failed += 1
-            errors.append(f"{raw_cur} -> {raw_orig}: 路径包含非法越界组件")
-            continue
-        cur = remap_legacy_path(raw_cur, legacy_target_root, target_root)
-        if code_review:
-            orig = remap_legacy_path(raw_orig, legacy_target_root, target_root)
-        else:
-            orig = remap_legacy_path(raw_orig, legacy_source_root, source_root)
-        if not cur.exists():
-            continue
-        try:
-            orig_resolved = orig.resolve()
-            cur_resolved = cur.resolve()
+    restored_rows: Set[str] = {str(x) for x in state.get("restored_rows") or []}
+    absent_rows: Set[str] = {str(x) for x in state.get("absent_rows") or []}
+
+    try:
+        for idx in range(len(rows) - 1, -1, -1):
+            row_key = str(idx)
+            if row_key in restored_rows or row_key in absent_rows:
+                continue
+            row = rows[idx]
+            raw_cur = Path(row["current_path"])
+            raw_orig = Path(row["original_path"])
+            if ".." in raw_cur.parts or ".." in raw_orig.parts:
+                failed += 1
+                errors.append(f"{raw_cur} -> {raw_orig}: 路径包含非法越界组件")
+                continue
+            cur = remap_legacy_path(raw_cur, legacy_target_root, target_root)
             if code_review:
-                for item in (orig, cur):
-                    parts = item.resolve().relative_to(target_root).parts
-                    if len(parts) < 2 or parts[0] not in VIDEO_CATEGORIES or item.resolve() != item:
-                        raise ValueError("路径超出归档复核范围")
+                orig = remap_legacy_path(raw_orig, legacy_target_root, target_root)
             else:
-                if target_root not in cur_resolved.parents:
-                    raise ValueError("目标路径超出媒体库挂载目录")
-                if not any(root in orig_resolved.parents for root in allowed_roots):
-                    raise ValueError("原始路径超出允许的回滚目录")
-            move_exclusive(cur, orig)
-            if file_index is not None:
-                try:
-                    file_index.record_move(cur, orig)
-                except Exception:
-                    pass
-            restored += 1
-        except Exception as exc:
-            failed += 1
-            errors.append(f"{cur} -> {orig}: {exc}")
+                orig = remap_legacy_path(raw_orig, legacy_source_root, source_root)
+            if not cur.exists():
+                absent_rows.add(row_key)
+                continue
+            try:
+                orig_resolved = orig.resolve()
+                cur_resolved = cur.resolve()
+                if code_review:
+                    for item in (orig, cur):
+                        parts = item.resolve().relative_to(target_root).parts
+                        if len(parts) < 2 or parts[0] not in VIDEO_CATEGORIES or item.resolve() != item:
+                            raise ValueError("路径超出归档复核范围")
+                else:
+                    if target_root not in cur_resolved.parents:
+                        raise ValueError("目标路径超出媒体库挂载目录")
+                    if not any(root in orig_resolved.parents for root in allowed_roots):
+                        raise ValueError("原始路径超出允许的回滚目录")
+
+                dst_dev = str(row.get("dst_dev") or "").strip()
+                dst_ino = str(row.get("dst_ino") or "").strip()
+                dst_size = _parse_optional_int(row.get("dst_size"))
+                dst_mtime_ns = _parse_optional_int(row.get("dst_mtime_ns"))
+                if not dst_dev and not dst_ino and task_store is not None and hasattr(task_store, "lookup_journal_identity"):
+                    journal_id = task_store.lookup_journal_identity(
+                        str(undo_log_path), str(raw_cur), str(raw_orig)
+                    )
+                    if journal_id:
+                        dst_dev = str(journal_id.get("dst_dev") or "")
+                        dst_ino = str(journal_id.get("dst_ino") or "")
+                        dst_size = _parse_optional_int(journal_id.get("src_size"))
+                        dst_mtime_ns = None
+                if dst_dev or dst_ino or dst_size is not None or dst_mtime_ns is not None:
+                    cur_attrs = cur.stat(follow_symlinks=False)
+                    if not _identity_matches(
+                        cur_attrs,
+                        dst_dev=dst_dev,
+                        dst_ino=dst_ino,
+                        dst_size=dst_size,
+                        dst_mtime_ns=dst_mtime_ns,
+                    ):
+                        raise ValueError("当前文件身份与回滚记录不符（可能为后续新文件），已拒绝移出")
+
+                move_exclusive(cur, orig)
+                restored_rows.add(row_key)
+                if file_index is not None:
+                    try:
+                        file_index.record_move(cur, orig)
+                    except Exception:
+                        pass
+                if task_store is not None and cur.suffix.lower() in VIDEO_EXTS:
+                    try:
+                        if code_review:
+                            o_dev, o_ino, o_size, o_mtime = _stat_identity(orig)
+                            task_store.move_archive_metadata(
+                                str(cur),
+                                str(orig),
+                                dst_dev=o_dev,
+                                dst_ino=o_ino,
+                                dst_size=o_size,
+                                dst_mtime_ns=o_mtime,
+                            )
+                        else:
+                            task_store.delete_archive_metadata(str(cur))
+                    except Exception:
+                        pass
+                restored += 1
+            except Exception as exc:
+                failed += 1
+                errors.append(f"{cur} -> {orig}: {exc}")
+    finally:
+        state["restored_rows"] = sorted(restored_rows, key=int)
+        state["absent_rows"] = sorted(absent_rows, key=int)
+        state["restored"] = int(state.get("restored") or 0) + restored
+        state["failed"] = failed
+        state["completed"] = failed == 0
+        state["undone_at"] = time.time()
+        try:
+            _save_undo_state(undo_log_path, state)
+        except OSError:
+            pass
 
     return restored, failed, errors

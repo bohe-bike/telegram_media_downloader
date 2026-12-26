@@ -279,6 +279,7 @@ class PeachService:
             peach_cfg,
             self.data_dir / "cleanup.sqlite3",
             file_index=self.file_index,
+            extra_roots_provider=self.allowed_rollback_roots,
         )
         self._scan_actions: Dict[str, Callable[..., Dict[str, Any]]] = {
             "maintenance": self.check_maintenance,
@@ -687,6 +688,7 @@ class PeachService:
                 progress,
                 self.legacy_sources_dir,
                 self.legacy_target_dir,
+                task_store=self.task_store,
             )
         else:
             all_sources = self.list_source_subdirs()
@@ -1342,7 +1344,15 @@ class PeachService:
             [p.name for p in self.data_dir.glob("undo_log_*.csv")],
             reverse=True,
         ) if self.data_dir.exists() else []
-        return {"logs": logs}
+        statuses: Dict[str, Dict[str, Any]] = {}
+        for name in logs:
+            state_path = self.data_dir / f"{name}.state.json"
+            if state_path.is_file():
+                try:
+                    statuses[name] = json.loads(state_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+        return {"logs": logs, "statuses": statuses}
 
     def run_undo_log(self, log_name: str) -> Dict[str, Any]:
         safe_name = Path(str(log_name or "")).name
@@ -1351,18 +1361,30 @@ class PeachService:
         target_dir = self._require_library_root()
         with self.task_lock:
             self.latest_preview_path.unlink(missing_ok=True)
+            log_path = self.data_dir / safe_name
+            state_path = self.data_dir / f"{safe_name}.state.json"
+            was_completed = False
+            if state_path.is_file():
+                try:
+                    was_completed = bool(json.loads(state_path.read_text(encoding="utf-8")).get("completed"))
+                except (OSError, ValueError):
+                    was_completed = False
             restored, failed, errors = run_undo(
-                self.data_dir / safe_name,
+                log_path,
                 self._fallback_source_root(),
                 target_dir,
                 file_index=self.file_index,
                 legacy_source_root=self.legacy_sources_dir,
                 legacy_target_root=self.legacy_target_dir,
                 allowed_source_roots=self.allowed_rollback_roots(),
+                task_store=self.task_store,
             )
             self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance"])
             self.record_log(f"[撤销回滚] {safe_name}: 恢复 {restored} 个，失败 {failed} 个")
-            return {"restored": restored, "failed": failed, "errors": errors[:50]}
+            out: Dict[str, Any] = {"restored": restored, "failed": failed, "errors": errors[:50]}
+            if was_completed:
+                out["already_undone"] = True
+            return out
 
     def get_rules(self) -> Dict[str, Any]:
         if self.rules_path.exists():

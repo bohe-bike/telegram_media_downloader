@@ -95,12 +95,24 @@ class CodeTests(unittest.TestCase):
             video_type("MMD demo", ("misc",), extra_hint="推荐 SSIS-123").category,
             ANIMATION,
         )
-        # 正文含多个杂乱番号时不强行归为 SCRAPABLE
+        # 正文含多个杂乱番号时不强行归为 SCRAPABLE，且必须进入待核对而非落入 TG 平台兜底
         r_multi = video_type("clip_005", ("misc",), extra_hint="SSIS-123 和 SONE-321 混剪")
         self.assertEqual(r_multi.category, INBOX)
-        # 主文件名含多个番号时不采信正文单个番号
-        r_fn_multi = video_type("SSIS-123 SONE-321", ("misc",), extra_hint="SSIS-123")
+        self.assertTrue(r_multi.review)
+
+        r_tg_multi = video_type("clip", ("tg",), extra_hint="SSIS-123 ABP-888")
+        self.assertEqual(r_tg_multi.category, INBOX)
+        self.assertTrue(r_tg_multi.review)
+
+        # 主文件名含多个番号时不采信正文单个番号，也不被平台目录自动放行
+        r_fn_multi = video_type("SSIS-123 SONE-321", ("tg",), extra_hint="SSIS-123")
         self.assertEqual(r_fn_multi.category, INBOX)
+        self.assertTrue(r_fn_multi.review)
+
+        # 主文件名与正文番号冲突时进入待核对
+        r_conflict = video_type("SSIS-123", ("tg",), extra_hint="ABP-888")
+        self.assertEqual(r_conflict.category, INBOX)
+        self.assertTrue(r_conflict.review)
 
     def test_video_folder_source_tag_by_author_and_traversal_guard(self):
         target = Path("/lib")

@@ -207,12 +207,24 @@ def duplicate_files(
 
 
 class Cleanup:
-    def __init__(self, mounts, database, config, journal, file_index=None):
+    def __init__(
+        self,
+        mounts,
+        database,
+        config,
+        journal,
+        file_index=None,
+        *,
+        extra_roots=None,
+        extra_roots_provider=None,
+    ):
         self.mounts = {prefix: path.resolve() for prefix, path in mounts.items()}
         self.database = database
         self.config = config
         self.journal = journal
         self.file_index = file_index
+        self.extra_roots = [Path(p).resolve() for p in (extra_roots or []) if p]
+        self.extra_roots_provider = extra_roots_provider
         self.auto_since = None
 
     def connect(self):
@@ -228,6 +240,18 @@ class Cleanup:
         for directory in self.mounts.values():
             if path.is_relative_to(directory):
                 return directory
+        candidates = list(self.extra_roots)
+        if self.extra_roots_provider is not None:
+            try:
+                for raw in self.extra_roots_provider() or []:
+                    if raw:
+                        candidates.append(Path(raw).resolve())
+            except Exception:
+                pass
+        # 优先归入最外层的非根下载目录（如 /data/downloads/.peach-tidy-trash），避免在子目录散落隐藏回收站
+        matched = [d for d in candidates if len(d.parts) > 1 and path.is_relative_to(d)]
+        if matched:
+            return min(matched, key=lambda d: len(d.parts))
         raise ValueError('路径超出允许的媒体目录')
 
     def enable_sync(self, now):

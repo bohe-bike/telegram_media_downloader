@@ -904,6 +904,240 @@ class PeachVaultOrganizerTestCase(unittest.TestCase):
             upd["entry"]["target"],
         )
 
+    # ==================== 第二轮审核（a0c06b0）回归测试 ====================
+
+    def test_old_undo_log_cannot_move_replacement_file_or_replay(self):
+        self._add_peach_rule(channels=["PeachChan"], peach_source_tag="tg")
+        svc = peach_service.get_service()
+        orig = os.path.join(self.downloads, "PeachChan", "same_name.mp4")
+
+        # 1. 视频 A 入库并回滚
+        self._touch(orig, b"video-A-original")
+        organizer.build_plan(self.config)
+        res_a = organizer.execute_plan(self.config)
+        self.assertTrue(res_a["ok"])
+        dst = res_a["results"][0]["target"]
+        log1_name = os.path.basename(res_a["results"][0]["backup"])
+
+        rb1 = svc.run_undo_log(log1_name)
+        self.assertEqual(1, rb1["restored"])
+        self.assertEqual(0, rb1["failed"])
+        self.assertEqual(b"video-A-original", open(orig, "rb").read())
+
+        # 2. 原路径换入同名但内容不同的视频 B 并再次入库
+        os.unlink(orig)
+        self._touch(orig, b"video-B-replacement-different-content")
+        organizer.build_plan(self.config)
+        res_b = organizer.execute_plan(self.config)
+        self.assertTrue(res_b["ok"])
+        self.assertEqual(dst, res_b["results"][0]["target"])
+
+        # 3. 再次执行第一次的回滚日志 -> 必须拒绝，视频 B 留在媒体库
+        rb1_again = svc.run_undo_log(log1_name)
+        self.assertEqual(0, rb1_again["restored"])
+        self.assertGreaterEqual(rb1_again["failed"], 1)
+        self.assertTrue(rb1_again.get("already_undone"))
+        self.assertTrue(os.path.isfile(dst))
+        self.assertEqual(b"video-B-replacement-different-content", open(dst, "rb").read())
+
+        # 4. 即使删除 .state.json 状态文件，文件身份校验仍必须拒绝移出视频 B
+        state_file = os.path.join(self.peach_data_dir, f"{log1_name}.state.json")
+        self.assertTrue(os.path.isfile(state_file))
+        os.unlink(state_file)
+        rb1_identity = svc.run_undo_log(log1_name)
+        self.assertEqual(0, rb1_identity["restored"])
+        self.assertEqual(1, rb1_identity["failed"])
+        self.assertTrue(os.path.isfile(dst))
+        self.assertEqual(b"video-B-replacement-different-content", open(dst, "rb").read())
+
+    def test_archive_review_preserves_caption_code_and_manual_override(self):
+        from module.peach.transfer import ScanProgress, review_archived_codes
+
+        self._add_peach_rule(channels=["tg-news"], peach_source_tag="tg")
+        svc = peach_service.get_service()
+
+        clip = self._touch(os.path.join(self.downloads, "tg-news", "clip.mp4"), b"ssis-clip")
+        organizer.enqueue_downloaded_file(clip, "tg-news", caption="SSIS-123")
+
+        manual = self._touch(os.path.join(self.downloads, "tg-news", "manual_clip.mp4"), b"manual-clip")
+        organizer.enqueue_downloaded_file(manual, "tg-news", caption="普通日常")
+
+        plan = organizer.build_plan(self.config)
+        by_src = {e["source"]: e for e in plan["entries"]}
+        self.assertEqual("01_可刮削影视", by_src[clip]["peach_category"])
+
+        upd = organizer.update_entry_peach_category(
+            by_src[manual]["id"], "03_动漫_3D", config=self.config
+        )
+        self.assertTrue(upd["ok"])
+
+        exec_res = organizer.execute_plan(self.config)
+        self.assertTrue(exec_res["ok"])
+
+        # 归档复核必须保留原始正文与人工修正结果，不得推翻回 04_待整理_Inbox 或 02_素人_社媒
+        review_plans = review_archived_codes(
+            Path(self.peach_data_dir),
+            Path(self.downloads),
+            Path(self.peach_root),
+            ScanProgress(),
+            task_store=svc.task_store,
+        )
+        self.assertEqual([], review_plans)
+
+    def test_multi_code_caption_routes_to_inbox_review(self):
+        self._add_peach_rule(channels=["tg-news"], peach_source_tag="tg")
+        clip = self._touch(os.path.join(self.downloads, "tg-news", "clip.mp4"), b"multi")
+        organizer.enqueue_downloaded_file(clip, "tg-news", caption="SSIS-123 ABP-888")
+
+        plan = organizer.build_plan(self.config)
+        entry = next(e for e in plan["entries"] if e["source"] == clip)
+        self.assertEqual("04_待整理_Inbox", entry["peach_category"])
+        self.assertTrue(entry["peach_review"])
+
+    def test_companion_nfo_conflict_renames_whole_video_group(self):
+        self._add_peach_rule(channels=["PeachChan"], peach_source_tag="tg")
+        scrap_dir = os.path.join(self.peach_root, "01_可刮削影视")
+        old_nfo = self._touch(os.path.join(scrap_dir, "SSIS-123.nfo"), b"<old/>")
+
+        # 场景 1：仅目标 NFO 已存在，视频与新 NFO 必须作为一个组整体顺延为 SSIS-123_1.*
+        vid = self._touch(os.path.join(self.downloads, "PeachChan", "SSIS-123.mp4"), b"new-video")
+        new_nfo = self._touch(os.path.join(self.downloads, "PeachChan", "SSIS-123.nfo"), b"<new/>")
+        plan = organizer.build_plan(self.config)
+        entry = next(e for e in plan["entries"] if e["source"] == vid)
+        self.assertEqual(os.path.join(scrap_dir, "SSIS-123_1.mp4"), entry["target"])
+        self.assertEqual(
+            os.path.join(scrap_dir, "SSIS-123_1.nfo"),
+            entry["peach_companion_targets"][new_nfo],
+        )
+
+        exec_res = organizer.execute_plan(self.config, [entry["id"]])
+        self.assertTrue(exec_res["ok"], exec_res["message"])
+        self.assertEqual(b"<old/>", open(old_nfo, "rb").read())
+        self.assertFalse(os.path.exists(os.path.join(scrap_dir, "SSIS-123.mp4")))
+        self.assertEqual(b"new-video", open(os.path.join(scrap_dir, "SSIS-123_1.mp4"), "rb").read())
+        self.assertEqual(b"<new/>", open(os.path.join(scrap_dir, "SSIS-123_1.nfo"), "rb").read())
+
+        # 场景 2：主视频与 NFO 都已存在且内容不同，policy='rename' 时也必须成组重命名
+        old_vid = self._touch(os.path.join(scrap_dir, "SSIS-123.mp4"), b"old-video")
+        vid2 = self._touch(os.path.join(self.downloads, "PeachChan", "SSIS-123.mp4"), b"third-video")
+        nfo2 = self._touch(os.path.join(self.downloads, "PeachChan", "SSIS-123.nfo"), b"<third/>")
+        plan2 = organizer.build_plan(self.config)
+        entry2 = next(e for e in plan2["entries"] if e["source"] == vid2)
+        res2 = organizer.execute_plan(self.config, [entry2["id"]], conflict_policy="rename")
+        self.assertTrue(res2["ok"], res2["message"])
+        self.assertEqual(b"old-video", open(old_vid, "rb").read())
+        self.assertEqual(b"<old/>", open(old_nfo, "rb").read())
+        self.assertEqual(b"third-video", open(os.path.join(scrap_dir, "SSIS-123 (1).mp4"), "rb").read())
+        self.assertEqual(b"<third/>", open(os.path.join(scrap_dir, "SSIS-123 (1).nfo"), "rb").read())
+
+    def test_x_archive_by_author_toggle_controls_author_subdir(self):
+        from module import x_likes
+
+        self.config.media_rules.append({
+            "id": "peach_x_rule",
+            "name": "Peach X",
+            "kind": "video",
+            "layout": "peach_vault",
+            "target_root": self.peach_root,
+            "peach_source_tag": "x",
+            "peach_clean_names": True,
+            "peach_include_images": True,
+            "peach_by_author": True,
+            "channels": ["x-likes"],
+        })
+        organizer.configure(self.config)
+        x_clip = self._touch(
+            os.path.join(self.downloads, "x-likes", "20261226_sampleAuthor_demo_1999999999999999999_1.mp4"),
+            b"x-vid",
+        )
+        organizer.enqueue_downloaded_file(x_clip, "@sampleAuthor", caption="日常分享")
+
+        old_cfg = x_likes.get_config()
+        try:
+            off_cfg = x_likes.XLikesConfig()
+            off_cfg.archive_by_author = False
+            x_likes.configure(off_cfg)
+            plan_off = organizer.build_plan(self.config)
+            e_off = next(e for e in plan_off["entries"] if e["source"] == x_clip)
+            self.assertEqual(
+                os.path.join(
+                    self.peach_root,
+                    "02_素人_社媒",
+                    "x",
+                    "20261226_sampleAuthor_demo_1999999999999999999_1.mp4",
+                ),
+                e_off["target"],
+            )
+
+            on_cfg = x_likes.XLikesConfig()
+            on_cfg.archive_by_author = True
+            x_likes.configure(on_cfg)
+            plan_on = organizer.build_plan(self.config)
+            e_on = next(e for e in plan_on["entries"] if e["source"] == x_clip)
+            self.assertEqual(
+                os.path.join(
+                    self.peach_root,
+                    "02_素人_社媒",
+                    "x",
+                    "@sampleAuthor",
+                    "20261226_sampleAuthor_demo_1999999999999999999_1.mp4",
+                ),
+                e_on["target"],
+            )
+        finally:
+            x_likes.configure(old_cfg)
+
+    def test_recommended_config_archives_duplicates_to_peach_trash_not_asmr_backup(self):
+        other_dir = os.path.join(self.root, "other")
+        metube_dir = os.path.join(self.downloads, "metube")
+        x_dir = os.path.join(self.downloads, "x-likes")
+        os.makedirs(other_dir, exist_ok=True)
+        os.makedirs(metube_dir, exist_ok=True)
+        os.makedirs(x_dir, exist_ok=True)
+
+        # 复现 docs/peach-and-x-migration.md 推荐配置：mounts 不含 downloads，但 rollback_roots 含之
+        rec_cfg = PeachConfig(
+            enable=True,
+            library_root=self.peach_root,
+            external_sources_dir=other_dir,
+            rollback_roots=[self.downloads, metube_dir, x_dir],
+            data_dir=self.peach_data_dir,
+            mounts={
+                "/media/PeachVault": self.peach_root,
+                "/media/other": other_dir,
+            },
+            auto_dislike_seconds=0,
+            auto_organize_minutes=0,
+            auto_clean_tags_minutes=0,
+            maintenance_hours=0,
+        )
+        svc = peach_service.get_service()
+        svc.configure(rec_cfg)
+
+        self.config.extra_scan_dirs = [metube_dir, x_dir]
+        self._add_peach_rule(channels=["TGChan"], peach_source_tag="tg")
+
+        dup_src = self._touch(os.path.join(self.downloads, "TGChan", "dup.mp4"), b"same-content-xyz")
+        self._touch(
+            os.path.join(self.peach_root, "02_素人_社媒", "tg", "TGChan", "dup.mp4"),
+            b"same-content-xyz",
+        )
+        plan = organizer.build_plan(self.config)
+        entry = next(e for e in plan["entries"] if e["source"] == dup_src)
+        self.assertTrue(entry["duplicate"])
+
+        res = organizer.execute_plan(self.config, [entry["id"]], conflict_policy="dedupe")
+        self.assertTrue(res["ok"], res["message"])
+        self.assertFalse(os.path.exists(os.path.join(self.sync_root, ".organize_backup")))
+        self.assertTrue(os.path.isdir(os.path.join(self.downloads, ".peach-tidy-trash")))
+        trash_items = svc.get_trash_payload()["items"]
+        self.assertEqual(1, len(trash_items))
+        self.assertEqual(str(Path(dup_src).resolve()), trash_items[0]["original"])
+
+        svc.restore_trash(trash_items[0]["id"])
+        self.assertTrue(os.path.isfile(dup_src))
+        self.assertEqual(b"same-content-xyz", open(dup_src, "rb").read())
+
 
 if __name__ == "__main__":
     unittest.main()

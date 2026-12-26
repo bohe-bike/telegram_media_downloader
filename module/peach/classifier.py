@@ -145,15 +145,28 @@ def video_type(
     archived_category: str = "",
     extra_hint: str = "",
 ) -> VideoType:
-    """按统一优先级判定视频分类：有效番号 > 动漫/3D/MMD > 社媒内容 > 平台来源兜底 > 待整理。"""
+    """按统一优先级判定视频分类：冲突复核 > 有效番号 > 动漫/3D/MMD > 社媒内容 > 平台来源兜底 > 待整理。"""
     stem = clean_filename_stem(stem)
     match = identify_code(stem)
+    if match.review and "多个番号" in match.reason:
+        return VideoType(INBOX, match.reason, review=True)
+
+    hint_raw = (extra_hint or "").strip()
+    hint_code = identify_code(hint_raw) if hint_raw else None
+    if hint_code is not None and hint_code.review and "多个番号" in hint_code.reason:
+        return VideoType(INBOX, "正文/简介含多个番号，待核对", review=True)
+
     if match.code:
+        if hint_code is not None and hint_code.code and hint_code.code != match.code:
+            return VideoType(
+                INBOX,
+                f"文件名番号 {match.code} 与正文番号 {hint_code.code} 冲突，待核对",
+                review=True,
+            )
         return VideoType(SCRAPABLE, match.reason, match.code)
 
     name = unicodedata.normalize("NFKC", stem).casefold()
     folders = [unicodedata.normalize("NFKC", d).casefold() for d in reversed(directories)]
-    hint_raw = (extra_hint or "").strip()
     hint_text = unicodedata.normalize("NFKC", hint_raw).casefold() if hint_raw else ""
 
     # TG、X、YouTube 等平台也会分发动画/社媒，作品内容特征（文件名、目录、正文）均优先于发布平台。
@@ -174,10 +187,8 @@ def video_type(
                 )
 
     # 正文/简介包含单个明确番号（且主文件名不含多个冲突番号）时归为可刮削
-    if hint_raw and "多个番号" not in match.reason:
-        hint_code = identify_code(hint_raw)
-        if hint_code.code:
-            return VideoType(SCRAPABLE, f"正文/简介含番号 {hint_code.code}", hint_code.code)
+    if hint_code is not None and hint_code.code:
+        return VideoType(SCRAPABLE, f"正文/简介含番号 {hint_code.code}", hint_code.code)
 
     # 平台来源仅作为兜底依据，且不推翻原有动漫归档分类。
     if archived_category != ANIMATION:
@@ -351,7 +362,11 @@ def build_plans(
                 orig_stem = vid.stem
                 new_stem = clean_filename_stem(orig_stem) if clean_names else orig_stem
                 category, dst_dir, code, reason, review = classify_video(vid, src_root_resolved, target_root)
-                dst_vid = targets.reserve(dst_dir / f"{new_stem}{vid.suffix.lower()}")
+                comp_suffixes = [comp.name[len(vid.stem):] for comp in sidecars]
+                dst_vid, comp_dsts = targets.reserve_group(
+                    dst_dir / f"{new_stem}{vid.suffix.lower()}",
+                    comp_suffixes,
+                )
                 plans.append(MovePlan(
                     src=vid,
                     dst=dst_vid,
@@ -361,10 +376,8 @@ def build_plans(
                     review=review,
                 ))
 
-                for comp in sidecars:
+                for comp, comp_dst in zip(sidecars, comp_dsts):
                     progress.files += 1
-                    comp_suffix_part = comp.name[len(vid.stem):]
-                    comp_dst = targets.reserve(dst_vid.parent / f"{dst_vid.stem}{comp_suffix_part}")
                     plans.append(MovePlan(
                         src=comp,
                         dst=comp_dst,
