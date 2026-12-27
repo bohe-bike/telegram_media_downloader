@@ -192,15 +192,23 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
     }
   }
 
+  useEffect(() => {
+    if (!showNewTask) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submittingTask) setShowNewTask(false)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [showNewTask, submittingTask])
+
   const isPaused = downloadState === 'continue'
 
   return (
     <>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">实时监控</span>
-          <h1>下载任务面板</h1>
-          <p>下载进度、速率与存储空间概览</p>
+          <h1>下载任务</h1>
+          <p>管理 Telegram 频道与 MeTube 下载队列</p>
         </div>
         <div className="topbar__spacer" />
         {diskStatus && diskStatus.ok && (
@@ -227,14 +235,19 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
         </div>
         <button
           className="btn"
+          onClick={toggleState}
+          disabled={toggling}
+          title={downloadState === 'pause' ? '暂停全部 Telegram 下载队列' : '继续 Telegram 下载队列'}
+        >
+          {downloadState === 'pause'
+            ? <><Icon name="pause" /> 暂停队列</>
+            : <><Icon name="arrow-right" /> 继续队列</>}
+        </button>
+        <button
+          className="btn btn--primary"
           onClick={() => { setTaskError(''); setShowNewTask(true) }}
         >
           <Icon name="plus" size={15} /> 新建任务
-        </button>
-        <button className="btn btn--primary" onClick={toggleState} disabled={toggling}>
-          {downloadState === 'pause'
-            ? <><Icon name="pause" /> 暂停全部</>
-            : <><Icon name="arrow-right" /> 继续下载</>}
         </button>
       </div>
 
@@ -257,39 +270,25 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
         </div>
       )}
 
-      <section className="kpis">
-        <article className="kpi kpi--active">
-          <div className="kpi__top">
-            <span className="kpi__code">CH.01 // ACTIVE</span>
-            <span className="kpi__label">进行中</span>
-          </div>
-          <div className="kpi__val">{summary.downloading + summary.queued}<small>项</small></div>
-          <div className="kpi__foot">DL {summary.downloading} · QUEUE {summary.queued}</div>
-        </article>
-        <article className="kpi kpi--retry">
-          <div className="kpi__top">
-            <span className="kpi__code">CH.02 // RETRY</span>
-            <span className="kpi__label">等待重试</span>
-          </div>
-          <div className="kpi__val">{summary.retrying}<small>项</small></div>
-          <div className="kpi__foot">AUTO RE-QUEUE</div>
-        </article>
-        <article className="kpi kpi--success">
-          <div className="kpi__top">
-            <span className="kpi__code">CH.03 // VERIFIED</span>
-            <span className="kpi__label">已完成</span>
-          </div>
-          <div className="kpi__val">{summary.success}<small>项</small></div>
-          <div className="kpi__foot">SESSION TOTAL</div>
-        </article>
-        <article className="kpi kpi--fail">
-          <div className="kpi__top">
-            <span className="kpi__code">CH.04 // FAULT</span>
-            <span className="kpi__label">失败</span>
-          </div>
-          <div className="kpi__val">{summary.failed}<small>项</small></div>
-          <div className="kpi__foot">CHECK ARCHIVE LOG</div>
-        </article>
+      {/* 紧凑单行状态摘要：避免移动端 4 张大卡片堆叠占满首屏 */}
+      <section className="dash-summary" aria-label="下载状态摘要">
+        <div className="dash-stat dash-stat--active">
+          <span className="dash-stat__label">进行中</span>
+          <b className="num">{summary.downloading + summary.queued}</b>
+          <span className="dash-stat__sub">下载 {summary.downloading} · 排队 {summary.queued}</span>
+        </div>
+        <div className="dash-stat dash-stat--retry">
+          <span className="dash-stat__label">等待重试</span>
+          <b className="num">{summary.retrying}</b>
+        </div>
+        <div className="dash-stat dash-stat--done">
+          <span className="dash-stat__label">已完成</span>
+          <b className="num">{summary.success}</b>
+        </div>
+        <div className="dash-stat dash-stat--fail">
+          <span className="dash-stat__label">失败</span>
+          <b className="num">{summary.failed}</b>
+        </div>
       </section>
 
       <div className="toolbar">
@@ -302,7 +301,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
         <span className="toolbar__spacer" />
         {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
         <button className="btn btn--sm" onClick={handleRefresh} disabled={refreshing}>
-          <Icon name="refresh" size={14} /> {refreshing ? 'SYNCING…' : '刷新'}
+          <Icon name="refresh" size={14} /> {refreshing ? '刷新中…' : '刷新'}
         </button>
       </div>
 
@@ -313,10 +312,10 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
               <th style={{ width: '32%' }}>文件</th>
               <th style={{ width: '15%' }}>频道</th>
               <th style={{ width: '21%' }}>进度</th>
-              <th>SIZE</th>
-              <th>RATE</th>
-              <th>STATUS</th>
-              <th style={{ width: 76 }}>OP</th>
+              <th>大小</th>
+              <th>速率</th>
+              <th>状态</th>
+              <th style={{ width: 76 }}>操作</th>
             </tr>
           </thead>
           <tbody>
@@ -425,7 +424,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
                 <span className="mono faint" style={{ fontSize: 11 }}>FP [{analytics.totals.unique_fingerprints}]</span>
               </div>
               {analytics.top_channels.length === 0 ? (
-                <div className="empty" style={{ padding: '32px 10px' }}>[ NO ARCHIVE DATA ]</div>
+                <div className="empty" style={{ padding: '32px 10px' }}>暂无归档统计数据</div>
               ) : (
                 <div className="rank-list">
                   {(() => {
@@ -460,7 +459,14 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
 
       {showNewTask && (
         <div className="hud-modal-backdrop" onClick={() => !submittingTask && setShowNewTask(false)}>
-          <form className="card hud-modal" onClick={(e) => e.stopPropagation()} onSubmit={handleCreateTask}>
+          <form
+            className="card hud-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="新建下载任务"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleCreateTask}
+          >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
               <div>
                 <span className="hud-kicker">新建下载任务</span>
@@ -599,7 +605,7 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
                 取消
               </button>
               <button type="submit" className="btn btn--primary" disabled={submittingTask}>
-                <Icon name="send" size={14} /> {submittingTask ? 'DISPATCHING…' : '立即入队'}
+                <Icon name="send" size={14} /> {submittingTask ? '提交中…' : '立即入队'}
               </button>
             </div>
           </form>

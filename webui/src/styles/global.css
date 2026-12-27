@@ -1295,6 +1295,43 @@ select.field {
   font-size: 12.5px;
 }
 
+/* ---------- 下载首页紧凑摘要条 ---------- */
+.dash-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.dash-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 13px;
+  min-width: 0;
+}
+.dash-stat__label {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+.dash-stat b {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.1;
+}
+.dash-stat__sub {
+  color: var(--text-faint);
+  font-size: 12px;
+}
+.dash-stat--active b { color: var(--primary-on); }
+.dash-stat--retry b { color: var(--warning); }
+.dash-stat--done b { color: var(--success); }
+.dash-stat--fail b { color: var(--danger); }
+
 /* ---------- 响应式断点 ---------- */
 @media (max-width: 1200px) and (min-width: 1100px) {
   .app { grid-template-columns: 184px minmax(0, 1fr); }

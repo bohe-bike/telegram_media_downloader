@@ -283,6 +283,7 @@ export function XLikesPage({ onAuthRequired }: Props) {
   const [autoScroll, setAutoScroll] = useState(true)
   const [logClearMarker, setLogClearMarker] = useState<LogClearMarker | null>(null)
   const [copyFeedback, setCopyFeedback] = useState('')
+  const [showInstallGuide, setShowInstallGuide] = useState(false)
 
   // Tab 2: Cookie 与去重库
   const [cookieMode, setCookieMode] = useState<CookieMode>('tokens')
@@ -439,6 +440,16 @@ export function XLikesPage({ onAuthRequired }: Props) {
 
   async function handleStartSync(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
+    if (status && !status.gallery_dl.available) {
+      setShowInstallGuide(true)
+      setNotice({ kind: 'warning', text: '未检测到 gallery-dl，请先查看下方安装说明' })
+      return
+    }
+    if (status && !status.cookies.ready) {
+      setTab('auth')
+      setNotice({ kind: 'warning', text: '请先配置登录 Cookie 后再开始同步' })
+      return
+    }
     const sinceVal = since.trim()
     const untilVal = until.trim()
     if (sinceVal && !DATE_RE.test(sinceVal)) {
@@ -526,8 +537,10 @@ export function XLikesPage({ onAuthRequired }: Props) {
   }
 
   async function handleCopyLogs() {
-    const text = visibleLogs.join('\n')
-    if (!text) return
+    if (visibleLogs.length === 0) return
+    const text = privacyMode
+      ? visibleLogs.map(() => `${MASK_TEXT}（已开启隐私模式，关闭后可复制日志原文）`).join('\n')
+      : visibleLogs.join('\n')
     let copied = false
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       try {
@@ -539,7 +552,7 @@ export function XLikesPage({ onAuthRequired }: Props) {
     } else {
       copied = copyTextFallback(text)
     }
-    setCopyFeedback(copied ? `已复制 ${visibleLogs.length} 行` : '复制失败')
+    setCopyFeedback(copied ? (privacyMode ? `已复制 ${visibleLogs.length} 行（已脱敏）` : `已复制 ${visibleLogs.length} 行`) : '复制失败')
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
     copyTimerRef.current = window.setTimeout(() => {
       if (aliveRef.current) setCopyFeedback('')
@@ -733,13 +746,25 @@ export function XLikesPage({ onAuthRequired }: Props) {
   const tweetsTotal = tweetsData?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(tweetsTotal / PAGE_SIZE))
 
+  const missingGalleryDl = Boolean(status && !status.gallery_dl.available)
+  const missingCookies = Boolean(status && status.gallery_dl.available && !status.cookies.ready)
+  const syncScopeText = (() => {
+    const parts: string[] = []
+    const s = since.trim()
+    const u = until.trim()
+    const n = Number(maxPosts) || 0
+    if (s || u) parts.push(`${s || '不限'} ~ ${u || '不限'}`)
+    parts.push(n > 0 ? `最近 ${Math.floor(n)} 条` : '全部')
+    if (videoOnly) parts.push('仅视频')
+    return `将同步 ${parts.join(' · ')}`
+  })()
+
   return (
     <>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">X 点赞管理</span>
           <h1>X 点赞同步</h1>
-          <p>内置 gallery-dl · 自动防重下 · 元数据入库 · 同卷秒移直通 PeachVault</p>
+          <p>增量拉取点赞媒体并自动去重入库</p>
         </div>
         <div className="topbar__spacer" />
         <button
@@ -781,7 +806,7 @@ export function XLikesPage({ onAuthRequired }: Props) {
           <b>{cookieMeta.label}</b>
         </div>
 
-        <div className="hud-chip" title={archive?.path || ''}>
+        <div className="hud-chip" title={privacyMode ? undefined : (archive?.path || '')}>
           <span
             className="hud-chip__dot"
             style={{ background: archive?.exists ? 'var(--primary)' : 'var(--text-faint)' }}
@@ -866,14 +891,31 @@ export function XLikesPage({ onAuthRequired }: Props) {
       {/* ==================== Tab 1: 同步与日志 ==================== */}
       {tab === 'sync' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          {status && !status.gallery_dl.available && (
-            <div className="card" style={{ padding: '12px 16px', fontSize: 13, ...noticeStyle('error') }}>
-              未检测到 <code className="mono">gallery-dl</code> 可执行程序。请在容器或 Python 环境中安装{' '}
-              <code className="mono">gallery-dl&gt;=1.32.0</code> 后刷新状态。
+          {/* 优先只提示当前唯一阻塞项，避免同时弹出两条错误 */}
+          {missingGalleryDl && (
+            <div className="card" style={{ padding: '12px 16px', fontSize: 13, display: 'flex', flexDirection: 'column', gap: 10, ...noticeStyle('error') }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                <span>
+                  未检测到 <code className="mono">gallery-dl</code> 依赖，安装完成后再配置登录 Cookie。
+                </span>
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  onClick={() => setShowInstallGuide((v) => !v)}
+                >
+                  {showInstallGuide ? '收起安装说明' : '查看安装说明'}
+                </button>
+              </div>
+              {showInstallGuide && (
+                <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--surface)', color: 'var(--text)', fontSize: 12.5, lineHeight: 1.65 }}>
+                  <div>Docker 部署：重新构建镜像（已内置 <code className="mono">gallery-dl&gt;=1.32.0</code>）并重启容器。</div>
+                  <div>本地运行：执行 <code className="mono">pip install &quot;gallery-dl&gt;=1.32.0&quot;</code> 后点击右上角「刷新状态」。</div>
+                </div>
+              )}
             </div>
           )}
 
-          {status && !status.cookies.ready && (
+          {missingCookies && (
             <div
               className="card"
               style={{
@@ -1015,13 +1057,35 @@ export function XLikesPage({ onAuthRequired }: Props) {
                 borderTop: '1px solid var(--line-soft)',
               }}
             >
-              <button
-                type="submit"
-                className="btn btn--primary"
-                disabled={isRunning || busy === 'start'}
-              >
-                <Icon name="play" size={14} /> {busy === 'start' ? '启动中…' : isRunning ? '同步运行中…' : '开始同步'}
-              </button>
+              {missingGalleryDl ? (
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => setShowInstallGuide(true)}
+                >
+                  <Icon name="sliders" size={14} /> 查看安装说明
+                </button>
+              ) : missingCookies ? (
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => setTab('auth')}
+                >
+                  <Icon name="shield" size={14} /> 配置登录
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  className="btn btn--primary"
+                  disabled={isRunning || busy === 'start'}
+                >
+                  <Icon name="play" size={14} /> {busy === 'start' ? '启动中…' : isRunning ? '同步运行中…' : '开始同步'}
+                </button>
+              )}
+
+              {!missingGalleryDl && !missingCookies && !isRunning && (
+                <span className="muted" style={{ fontSize: 12.5 }}>{syncScopeText}</span>
+              )}
 
               <button
                 type="button"
@@ -1270,8 +1334,8 @@ export function XLikesPage({ onAuthRequired }: Props) {
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
                 <span className="muted">Cookie 路径</span>
-                <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '68%' }} title={cookies?.path || ''}>
-                  {cookies?.path || '—'}
+                <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '68%' }} title={privacyMode ? undefined : (cookies?.path || '')}>
+                  {privacyMode ? MASK_TEXT : (cookies?.path || '—')}
                 </span>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
@@ -1467,8 +1531,8 @@ export function XLikesPage({ onAuthRequired }: Props) {
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
                 <span className="muted">去重库路径</span>
-                <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '68%' }} title={archive?.path || ''}>
-                  {archive?.path || '—'}
+                <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '68%' }} title={privacyMode ? undefined : (archive?.path || '')}>
+                  {privacyMode ? MASK_TEXT : (archive?.path || '—')}
                 </span>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
@@ -1575,6 +1639,9 @@ export function XLikesPage({ onAuthRequired }: Props) {
               <Icon name="refresh" size={13} /> 刷新
             </button>
             <span className="toolbar__spacer" />
+            {privacyMode && (
+              <span className="faint" style={{ fontSize: 12 }}>导出 CSV 包含原始推文与链接</span>
+            )}
             <a
               className="btn btn--sm"
               href={api.exportXLikesCsvUrl()}
