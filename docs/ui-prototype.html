@@ -1,0 +1,1443 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <title>媒体助手 · 交互样稿</title>
+    <style>
+      :root {
+        --ink: #192d32;
+        --dim: #55666e;
+        --edge: #dfe6e6;
+        --paper: #fff;
+        --bg: #f5f8f8;
+        --accent: #087361;
+        --soft: #e3f4ed;
+        --on: #fff;
+        --hot: #91520c;
+        --cream: #fff3de;
+        --danger: #a43937;
+        --shade: 0 2px 4px #14332b05;
+        --side: 216px;
+      }
+      html.dark {
+        color-scheme: dark;
+        --ink: #e4eff0;
+        --dim: #b2c6c8;
+        --edge: #33474a;
+        --paper: #18292c;
+        --bg: #102023;
+        --accent: #72dac0;
+        --soft: #1c413d;
+        --on: #112e28;
+        --hot: #ffd593;
+        --cream: #473621;
+        --danger: #ffaaa6;
+        --shade: none;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          14px/1.55 'Segoe UI',
+          'Microsoft YaHei',
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      button,
+      select,
+      input {
+        font: inherit;
+        color: inherit;
+        accent-color: var(--accent);
+      }
+      button,
+      select,
+      .field {
+        cursor: pointer;
+        background: var(--paper);
+        border: 1px solid var(--edge);
+        border-radius: 9px;
+        min-height: 38px;
+        padding: 7px 13px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        font-weight: 500;
+      }
+      button:enabled:hover,
+      select:hover {
+        background: var(--bg);
+        border-color: var(--accent);
+      }
+      button:disabled {
+        cursor: default;
+        opacity: 0.54;
+      }
+      :focus-visible {
+        outline: 3px solid #4b99c9;
+        outline-offset: 3px;
+      }
+      button.primary {
+        background: var(--accent);
+        color: var(--on);
+        border-color: transparent;
+        font-weight: 600;
+      }
+      button.primary:enabled:hover {
+        background: var(--accent);
+        filter: brightness(1.09);
+      }
+      button.plain {
+        background: transparent;
+        border-color: transparent;
+        color: var(--dim);
+        padding: 5px 8px;
+      }
+      button.plain:hover {
+        border-color: transparent;
+        color: var(--accent);
+      }
+      svg {
+        display: block;
+        flex-shrink: 0;
+      }
+      .row,
+      .spread,
+      header,
+      .logo {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+      }
+      .spread,
+      header {
+        justify-content: space-between;
+      }
+      .wrap {
+        flex-wrap: wrap;
+      }
+      .side {
+        position: fixed;
+        inset: 0 auto 0 0;
+        width: var(--side);
+        display: flex;
+        flex-direction: column;
+        overflow: auto;
+        background: var(--paper);
+        border-right: 1px solid var(--edge);
+        padding: 0 15px 18px;
+        z-index: 5;
+      }
+      .logo {
+        font-size: 19px;
+        font-weight: 700;
+        letter-spacing: 0.6px;
+        padding: 22px 9px 12px;
+      }
+      .side nav {
+        flex: 1;
+      }
+      .side small {
+        display: block;
+        font-size: 12px;
+        letter-spacing: 1.5px;
+        padding: 23px 14px 9px;
+        color: var(--dim);
+      }
+      .side button {
+        width: 100%;
+        justify-content: flex-start;
+        gap: 12px;
+        padding: 11px 14px;
+        margin: 2px 0;
+        border: 0;
+        color: var(--dim);
+      }
+      .side button.active,
+      .active {
+        background: var(--soft);
+        color: var(--accent);
+        font-weight: 650;
+      }
+      .badge,
+      .hint {
+        border-radius: 6px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        min-height: 24px;
+        padding: 2px 8px;
+        font-size: 12px;
+        color: var(--dim);
+        background: var(--bg);
+        font-weight: 500;
+      }
+      .active .badge,
+      .good {
+        background: var(--soft);
+        color: var(--accent);
+      }
+      .active .badge {
+        background: var(--paper);
+      }
+      .side .badge {
+        margin-left: auto;
+      }
+      .note {
+        font-size: 13px;
+        color: var(--dim);
+      }
+      .amber {
+        background: var(--cream);
+        color: var(--hot);
+      }
+      .foot {
+        padding: 16px 12px 0;
+        border-top: 1px solid var(--edge);
+      }
+      .dot {
+        border-radius: 50%;
+        background: var(--accent);
+        width: 7px;
+        height: 7px;
+        display: inline-block;
+        margin-right: 6px;
+      }
+      main {
+        margin-left: var(--side);
+      }
+      header {
+        height: 66px;
+        padding: 0 3.3%;
+        background: var(--paper);
+        border-bottom: 1px solid var(--edge);
+      }
+      #content {
+        max-width: 1500px;
+        margin: auto;
+        padding: 30px 3.3% 72px;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 27px;
+        letter-spacing: -0.6px;
+        line-height: 1.4;
+      }
+      h2 {
+        font-size: 17px;
+      }
+      h3 {
+        font-size: 15px;
+      }
+      h1 + p {
+        margin-top: 6px;
+      }
+      .title {
+        margin-bottom: 26px;
+      }
+      .count {
+        font-size: 15px;
+        vertical-align: middle;
+        margin-left: 8px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 302px;
+        gap: 24px;
+        align-items: start;
+      }
+      .tools {
+        min-height: 42px;
+        margin-bottom: 15px;
+      }
+      .filters {
+        display: flex;
+        gap: 5px;
+      }
+      .filters button {
+        background: none;
+        border: 0;
+        border-radius: 8px;
+        padding: 6px 12px;
+        color: var(--dim);
+        min-height: 36px;
+      }
+      .filters button.active {
+        background: var(--paper);
+        box-shadow:
+          0 0 0 1px var(--edge),
+          var(--shade);
+        color: var(--accent);
+        font-weight: 650;
+      }
+      .filters span {
+        font-size: 12px;
+      }
+      .field {
+        color: var(--dim);
+        padding: 4px 10px;
+        cursor: text;
+        max-width: 100%;
+      }
+      .field input {
+        width: 124px;
+        min-width: 0;
+        font-size: 13px;
+        outline: 0;
+        background: transparent;
+        border: none;
+      }
+      .field input::placeholder {
+        color: var(--dim);
+      }
+      .field:focus-within {
+        border-color: var(--accent);
+      }
+      .card {
+        background: var(--paper);
+        border: 1px solid var(--edge);
+        border-radius: 14px;
+        box-shadow: var(--shade);
+        min-width: 0;
+      }
+      .group {
+        margin: 0 0 14px;
+        padding: 15px 17px 13px;
+      }
+      .group.checked,
+      .choice.chosen {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 0.5px var(--accent);
+      }
+      .group h3 {
+        word-break: break-word;
+      }
+      input[type='checkbox'],
+      input[type='radio'] {
+        width: 17px;
+        height: 17px;
+        margin: 0;
+        cursor: pointer;
+        flex: none;
+      }
+      label.row {
+        cursor: pointer;
+        min-height: 34px;
+      }
+      .group .plain {
+        font-size: 13px;
+        white-space: nowrap;
+      }
+      .media {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 9px;
+        margin: 10px 0 8px;
+      }
+      .shot {
+        position: relative;
+        overflow: hidden;
+        aspect-ratio: 2/1;
+        border-radius: 8px;
+        background: var(--bg);
+        display: grid;
+        place-items: center;
+        color: var(--dim);
+      }
+      .shot svg.art {
+        width: 100%;
+        height: 100%;
+      }
+      .shot span {
+        position: absolute;
+        bottom: 6px;
+        right: 7px;
+        background: #122429b8;
+        color: white;
+        font-size: 11px;
+        padding: 1px 6px;
+        border-radius: 5px;
+      }
+      .detail {
+        border-top: 1px solid var(--edge);
+        margin-top: 10px;
+        padding-top: 8px;
+        overflow-wrap: anywhere;
+      }
+      .detail label {
+        min-height: 40px;
+      }
+      .panel {
+        padding: 20px;
+        position: sticky;
+        top: 16px;
+      }
+      .choice {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        padding: 11px;
+        border: 1px solid var(--edge);
+        border-radius: 10px;
+        margin: 10px 0;
+        cursor: pointer;
+      }
+      .choice.chosen {
+        background: var(--soft);
+        color: var(--accent);
+      }
+      .choice input {
+        margin-left: auto;
+      }
+      .choice .mark,
+      .tile {
+        width: 36px;
+        height: 36px;
+        display: grid;
+        place-items: center;
+        border-radius: 9px;
+        background: var(--bg);
+        color: var(--accent);
+        flex-shrink: 0;
+      }
+      .choice.chosen .mark {
+        background: var(--paper);
+      }
+      .split {
+        border-top: 1px solid var(--edge);
+        margin-top: 17px;
+        padding-top: 16px;
+      }
+      .wide {
+        width: 100%;
+        min-height: 43px;
+      }
+      .box {
+        background: var(--bg);
+        padding: 13px;
+        border-radius: 9px;
+        overflow-wrap: anywhere;
+        margin: 14px 0;
+        line-height: 1.8;
+      }
+      .box strong {
+        font-size: 13px;
+        display: block;
+      }
+      summary {
+        cursor: pointer;
+        padding: 8px 0;
+        font-weight: 500;
+      }
+      select {
+        max-width: 100%;
+        background: var(--paper);
+      }
+      .mobile,
+      #bar,
+      .only-small {
+        display: none;
+      }
+      .list {
+        padding: 0 22px;
+      }
+      .item {
+        padding: 19px 0;
+        overflow-wrap: anywhere;
+      }
+      .item + .item {
+        border-top: 1px solid var(--edge);
+      }
+      .item p,
+      .item progress {
+        margin-top: 6px;
+      }
+      progress {
+        height: 7px;
+        width: 100%;
+        accent-color: var(--accent);
+        display: block;
+      }
+      .grow {
+        flex: 1;
+        min-width: 0;
+      }
+      dialog {
+        border: 1px solid var(--edge);
+        border-radius: 18px;
+        color: var(--ink);
+        background: var(--paper);
+        width: min(620px, 94vw);
+        padding: 0;
+        max-height: 90dvh;
+        box-shadow: 0 25px 100px #0819232b;
+      }
+      dialog[open] {
+        display: flex;
+        flex-direction: column;
+      }
+      dialog::backdrop {
+        background: #061c2866;
+        backdrop-filter: blur(3px);
+      }
+      body:has(dialog[open]) {
+        overflow: hidden;
+      }
+      dialog section {
+        overflow-y: auto;
+        min-height: 0;
+        padding: 2px 24px 20px;
+        overflow-wrap: anywhere;
+      }
+      dialog .head,
+      dialog footer {
+        padding: 16px 24px;
+        flex: none;
+      }
+      dialog footer {
+        border-top: 1px solid var(--edge);
+        justify-content: flex-end;
+      }
+      dialog footer:empty {
+        display: none;
+      }
+      .path {
+        white-space: normal;
+        overflow-wrap: anywhere;
+        font-size: 13px;
+      }
+      #toast {
+        position: fixed;
+        bottom: 26px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: var(--ink);
+        color: var(--paper);
+        padding: 12px 18px;
+        border-radius: 10px;
+        max-width: 90vw;
+        width: max-content;
+        z-index: 10;
+      }
+      #toast:empty {
+        display: none;
+      }
+      @media (max-width: 1200px) {
+        :root {
+          --side: 184px;
+        }
+        .grid {
+          gap: 16px;
+          grid-template-columns: minmax(0, 1fr) 265px;
+        }
+        .panel {
+          padding: 15px;
+        }
+        .side {
+          padding-inline: 10px;
+        }
+        .side button {
+          padding-inline: 9px;
+          gap: 9px;
+        }
+        .group {
+          padding: 12px;
+        }
+        .filters button {
+          padding: 6px 9px;
+        }
+      }
+      @media (max-width: 1099px) {
+        :root {
+          --side: 0px;
+        }
+        .side {
+          display: none;
+        }
+        .mobile {
+          display: inline-flex;
+        }
+        #menu .side {
+          display: block;
+          width: 100%;
+          position: static;
+          border: 0;
+        }
+        .logo {
+          display: none;
+        }
+        .grid {
+          grid-template-columns: minmax(0, 1fr) 270px;
+        }
+        #content {
+          padding: 24px;
+        }
+        header {
+          padding: 0 18px;
+        }
+        button,
+        select,
+        .filters button,
+        .field {
+          min-height: 44px;
+        }
+      }
+      @media (max-width: 899px) {
+        .grid {
+          display: block;
+        }
+        .grid > .panel {
+          display: none;
+        }
+        #bar:not(:empty) {
+          display: flex;
+          position: fixed;
+          inset: auto 0 0 0;
+          background: var(--paper);
+          padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+          box-shadow: 0 -2px 14px #14332b09;
+          border-top: 1px solid var(--edge);
+          align-items: center;
+          justify-content: space-between;
+          z-index: 2;
+        }
+        #content {
+          padding-bottom: 110px;
+        }
+        #toast {
+          bottom: 96px;
+        }
+        .panel {
+          position: static;
+          padding: 0;
+          border: 0;
+          box-shadow: none;
+        }
+        .only-small {
+          display: inline;
+        }
+        .crumb {
+          display: none;
+        }
+      }
+      @media (max-width: 600px) {
+        header {
+          height: 56px;
+          padding: 0 10px;
+        }
+        #content {
+          padding: 18px 14px 110px;
+        }
+        .title {
+          margin-bottom: 14px;
+        }
+        h1 {
+          font-size: 23px;
+        }
+        .tools {
+          gap: 7px;
+          margin-bottom: 10px;
+        }
+        .filters {
+          width: 100%;
+          justify-content: space-between;
+          gap: 2px;
+        }
+        .filters button {
+          font-size: 13px;
+          padding: 5px 8px;
+          gap: 5px;
+        }
+        .field,
+        .field input {
+          width: 100%;
+        }
+        .group .row,
+        .group .spread {
+          gap: 6px;
+        }
+        .media {
+          gap: 5px;
+          margin: 5px 0;
+        }
+        .shot {
+          aspect-ratio: 1.4;
+        }
+        .shot span {
+          font-size: 10px;
+          right: 4px;
+          bottom: 4px;
+        }
+        .shot .art {
+          object-fit: cover;
+        }
+        .group .plain {
+          padding: 4px;
+        }
+        .group {
+          padding: 10px 12px;
+        }
+        .group h3 {
+          font-size: 14px;
+        }
+        .note {
+          font-size: 12px;
+        }
+        .hide-sm {
+          display: none;
+        }
+        .item {
+          padding: 14px 0;
+        }
+        .list {
+          padding: 0 14px;
+        }
+        dialog {
+          width: 100%;
+          max-width: 100%;
+          max-height: 94dvh;
+          margin: auto 0 0;
+          border-radius: 18px 18px 0 0;
+        }
+        dialog .head,
+        dialog footer {
+          padding: 12px 16px;
+        }
+        dialog section {
+          padding: 0 16px 16px;
+        }
+        dialog footer {
+          padding-bottom: calc(12px + env(safe-area-inset-bottom));
+        }
+        button,
+        select,
+        .plain {
+          min-width: 44px;
+        }
+        input[type='checkbox'],
+        input[type='radio'] {
+          width: 19px;
+          height: 19px;
+        }
+        .detail label,
+        label.row {
+          min-height: 44px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <aside class="side" id="side"></aside>
+    <main>
+      <header id="header"></header>
+      <div id="content"></div>
+    </main>
+    <div id="bar"></div>
+    <div id="toast" role="status"></div>
+    <dialog id="pop" aria-labelledby="modalTitle"></dialog>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const paths = {
+        inbox: 'M3 14l3-10h12l3 10v6H3z M3 14h5l2 3h4l2-3h5',
+        download: 'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
+        heart: 'M12 21 4 13C-4 5 7-1 12 6 17-1 28 5 20 13z',
+        folder: 'M3 19V5h7l2 3h9v11zM3 11h18',
+        clear: 'M6 8l1 13h10l1-13M3 5h18M9 5V2h6v3M10 10v7m4-7v7',
+        history: 'M3 4v6h6M4 10a9 9 0 1 1 1 7m7-10v5l3 2',
+        check: 'M5 12l5 5L20 6',
+        movie: 'M3 4h18v16H3zM7 4v16M17 4v16M3 9h4M3 15h4m10 0h4m-4-6h4',
+        users:
+          'M15 20v-2a6 5 0 0 0-12 0v2M9 10a3.5 3.5 0 1 0 0-7 3.5 3.5 0 1 0 0 7M16 4q6 3 0 6M18 14q4 1 3 6',
+        cube: 'M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5',
+        refresh: 'M20 4v6h-6m6 0a8.5 8.5 0 1 0 0 5',
+        eye: 'M2 12Q12 -3 22 12 12 27 2 12zM15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0',
+        hide: 'M3 3l18 18M8 6q8-3 14 6l-3 3M5 8l-3 4q6 9 14 6',
+        moon: 'M19 16A9 9 0 0 1 8 4a9 9 0 1 0 11 12z',
+        search: 'M17 10.5a6.5 6.5 0 1 0-13 0 6.5 6.5 0 1 0 13 0M15 15l6 6',
+        menu: 'M3 5h18M3 12h18M3 19h18',
+        close: 'M5 5l14 14M5 19 19 5',
+        arrow: 'M4 12h16m-6-6 6 6-6 6',
+        down: 'M6 9l6 6 6-6',
+        up: 'M6 15l6-6 6 6',
+        more: 'M5 12h.5m6.25 0h.5M19 12h.5',
+      };
+      function icon(k, n = 18) {
+        return (
+          '<svg width="' +
+          n +
+          '" height="' +
+          n +
+          '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' +
+          paths[k] +
+          '"/></svg>'
+        );
+      }
+      const pages = {
+        download: '下载任务',
+        heart: 'X 点赞同步',
+        folder: '下载后入库',
+        inbox: '待整理',
+        clear: '媒体清理',
+        history: '操作记录',
+      };
+      const cats = ['可刮削影视', '素人 / 社媒', '动漫 / 3D'],
+        dirs = ['01_可刮削影视', '02_素人_社媒', '03_动漫_3D'];
+      const groups = [
+        ['海岸漫游', 6, 'X', '@coast', 1, '账号来自发布信息'],
+        ['等风来', 4, 'TG', '风景工作室', 2, '标题含 3D 动画'],
+        ['夏日放映室', 5, 'TG', '影像频道', 0, '文件名含可识别的编号'],
+        ['山野来信', 3, 'TG', '徒步日记', 1, '账号来自频道信息'],
+      ];
+      const files = groups.flatMap(([g, n], i) =>
+        Array.from({ length: n }, (_, j) => ({
+          g,
+          i,
+          id: i * 100 + j,
+          name: g + '_' + String(j + 1).padStart(2, '0') + '.mp4',
+        })),
+      );
+      let chosen = new Set([0, 1, 2, 3, 4, 5]),
+        moved = new Set(),
+        page = 'inbox',
+        filter = 0,
+        query = '',
+        cat = 1,
+        mode = 0,
+        expanded = new Set(),
+        priv = false,
+        when = '刚刚',
+        batches = [],
+        trashed = false,
+        keep = 0,
+        paused = false,
+        synced = false,
+        planned = [true, false, false],
+        archived = [],
+        timer,
+        orig;
+      const logo =
+        '<div class="logo"><svg width="34" height="34" viewBox="0 0 36 36"><rect width="36" height="36" rx="11" fill="#087361"/><path d="M6 17L28 7 18 29l-3-9z" fill="#d9fff1"/><path d="M15 20L28 7 12 18z" fill="#5bc8b0"/></svg>媒体助手</div>';
+      function nav() {
+        return (
+          logo +
+          '<nav>' +
+          Object.entries(pages)
+            .map(
+              ([k, v], i) =>
+                ([0, 2, 4].includes(i)
+                  ? '<small>' + { 0: '下载', 2: '整理', 4: '维护' }[i] + '</small>'
+                  : '') +
+                '<button ' +
+                (page === k ? 'aria-current="page" class="active"' : '') +
+                ' onclick="go(\'' +
+                k +
+                '\')">' +
+                icon(k) +
+                ' ' +
+                v +
+                (k === 'inbox' ? '<span class="badge">' + (files.length - moved.size) + '</span>' : '') +
+                '</button>',
+            )
+            .join('') +
+          '</nav><div class="foot note"><span class="dot"></span>交互样稿 · 模拟数据</div>'
+        );
+      }
+      function remember() {
+        const e = document.activeElement;
+        const a = e?.getAttribute('onchange') || e?.getAttribute('onclick');
+        return () => {
+          if (a)
+            Array.from(
+              document.querySelectorAll(
+                'dialog[open] [onchange],dialog[open] [onclick],body:not(:has(dialog[open])) [onchange],body:not(:has(dialog[open])) [onclick]',
+              ),
+            )
+              .find(
+                (el) =>
+                  el.getClientRects().length &&
+                  (el.getAttribute('onchange') === a || el.getAttribute('onclick') === a),
+              )
+              ?.focus({ preventScroll: true });
+        };
+      }
+      function paint() {
+        const back = remember();
+        $('side').innerHTML = nav();
+        $('header').innerHTML =
+          '<div class="row"><button class="plain mobile" aria-label="打开导航" onclick="menu()">' +
+          icon('menu', 20) +
+          '</button><span class="crumb note">媒体助手　 /　 ' +
+          (page === 'download' || page === 'heart'
+            ? '下载'
+            : page === 'folder'
+              ? '整理'
+              : page === 'history'
+                ? '维护'
+                : 'Peach 媒体库') +
+          '</span><span class="only-small note">交互样稿</span></div><div class="row"><button class="' +
+          (priv ? 'active' : 'plain') +
+          '" aria-pressed="' +
+          priv +
+          '" onclick="priv=!priv;paint()">' +
+          icon(priv ? 'hide' : 'eye') +
+          (priv ? '隐私已开' : '隐私模式') +
+          '</button><button class="plain" aria-label="切换深浅色" onclick="document.documentElement.classList.toggle(\'dark\')">' +
+          icon('moon', 20) +
+          '</button></div>';
+        $('bar').innerHTML = '';
+        if (page === 'inbox') inbox();
+        else other();
+        back();
+      }
+      function go(k) {
+        $('pop').close();
+        page = k;
+        paint();
+        scrollTo(0, 0);
+      }
+      function tell(t) {
+        clearTimeout(timer);
+        $('toast').textContent = t;
+        timer = setTimeout(() => ($('toast').textContent = ''), 2600);
+      }
+      function modal(title, html, foot = '') {
+        const d = $('pop');
+        if (!d.open) orig = remember();
+        d.innerHTML =
+          '<div class="spread head"><h2 id="modalTitle">' +
+          title +
+          '</h2><button autofocus aria-label="关闭" class="plain" onclick="closePop()">' +
+          icon('close') +
+          '</button></div><section>' +
+          html +
+          '</section><footer class="row wrap">' +
+          foot +
+          '</footer>';
+        if (!d.open) d.showModal();
+        d.querySelector('button').focus();
+      }
+      function closePop() {
+        $('pop').close();
+      }
+      $('pop').onclose = () => {
+        if (orig) orig();
+      };
+      function menu() {
+        modal('切换页面', '<div id="menu"><div class="side">' + nav() + '</div></div>');
+      }
+      function title(sub, action = '') {
+        return (
+          '<div class="title spread wrap"><div><h1>' +
+          pages[page] +
+          '</h1><p class="note">' +
+          sub +
+          '</p></div>' +
+          action +
+          '</div>'
+        );
+      }
+      function art(i, j) {
+        const pal = [
+            ['#74b8cc', '#ffe7bd', '#568ba1', '#2b6477', '#113d4c'],
+            ['#77a9b6', '#f7efd2', '#679599', '#417379', '#234f52'],
+            ['#eba487', '#ffeecc', '#bd7663', '#814e54', '#4d3945'],
+            ['#bdafdf', '#fff1d9', '#9e94be', '#61628f', '#293555'],
+            ['#80a8d6', '#f6dec1', '#8489ad', '#4b5b85', '#1f345a'],
+            ['#df928c', '#f8d09a', '#b86964', '#8f4a56', '#512d46'],
+            ['#92bba7', '#fff1bc', '#8a9f75', '#436e61', '#193e38'],
+            ['#d8ad85', '#ffefa9', '#bea16c', '#726747', '#363f38'],
+            ['#a4cbd6', '#fce8be', '#6899a1', '#487075', '#234557'],
+          ][(3 * i + j) % 9],
+          [a, b, c, d, e] = pal;
+        let id = 'grad' + i + j,
+          sx = [147, 80, 107][j],
+          v = i * 4 + j;
+        if (priv) return '<div class="shot">' + icon('hide', 23) + '</div>';
+        let trees = Array.from({ length: 19 }, (_, k) => {
+          let x = j === 1 ? 210 - k * 4 : k * 4,
+            h = 10 + 15 * (1 + Math.sin(k * 52 + v)) + (19 - k);
+          return '<path fill="' + e + '" d="M' + x + ' 105l-6 0 6-' + h + ' 6 ' + h + 'z"/>';
+        }).join('');
+        return (
+          '<div class="shot"><svg class="art" viewBox="0 0 210 105" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><defs><linearGradient id="' +
+          id +
+          '" x2="0" y2="1"><stop stop-color="' +
+          a +
+          '"/><stop offset=".7" stop-color="' +
+          b +
+          '"/><stop offset="1" stop-color="' +
+          c +
+          '"/></linearGradient></defs><path fill="url(#' +
+          id +
+          ')" d="M0 0h210v105H0z"/><circle fill="#fff5cd" opacity=".94" cx="' +
+          sx +
+          '" cy="' +
+          (30 + (v % 4) * 6) +
+          '" r="' +
+          (10 + (v % 3) * 4) +
+          '"/><path stroke="#fff" opacity=".52" fill="none" d="M14 29h55m-24 3h45m65-10h44M130 49h55"/><path fill="' +
+          c +
+          '" d="M0 48L25 55 49 ' +
+          (21 + ((v * 7) % 36)) +
+          ' 60 41 79 50 91 48 119 61 153 51 170 ' +
+          (35 + ((v * 9) % 20)) +
+          ' 210 55V73H0z"/><path fill="' +
+          d +
+          '" d="M0 ' +
+          (35 + (v % 3) * 9) +
+          'Q32 48 55 61T131 69L190 52 210 44V75H0z"/><path fill="' +
+          b +
+          '" opacity=".36" d="M0 75h210v30H0z"/><path stroke="' +
+          b +
+          '" opacity=".9" d="M32 81h65m10-4h30m-40 7h56m-32 5h72"/><path fill="' +
+          e +
+          '" d="M0 63 Q16 73 48 83L93 95Q124 98 157 89L210 69V105H0z"/>' +
+          (v % 3 === 2
+            ? '<path fill="' + e + '" d="M12 88L25 64 41 71 55 83ZM111 85h19l-5 4h-9zM120 66v17h-9z"/>'
+            : trees) +
+          '<path stroke="' +
+          e +
+          '" fill="none" d="M96 27q4 0 6 3 1-3 6-3m-18 7q3 0 4 2 1-2 4-2"/></svg><span>0' +
+          ((v % 7) + 1) +
+          ':' +
+          (12 + v * 3) +
+          '</span></div>'
+        );
+      }
+      function inbox() {
+        $('content').innerHTML =
+          title(
+            files.length - moved.size + ' 部视频待归类　·　' + when + '检查过',
+            "<button onclick=\"when='刚刚';paint();tell('检查完成，没有新增视频')\">" +
+              icon('refresh', 16) +
+              '检查变化</button>',
+          ) +
+          '<div class="grid"><div><div class="tools spread wrap"><div class="filters">' +
+          ['全部', '已选', '未选']
+            .map(
+              (n, i) =>
+                '<button aria-pressed="' +
+                (filter === i) +
+                '" class="' +
+                (filter === i ? 'active' : '') +
+                '" onclick="filter=' +
+                i +
+                ';paint()">' +
+                n +
+                '<span>' +
+                [files.length - moved.size, chosen.size, files.length - moved.size - chosen.size][i] +
+                '</span></button>',
+            )
+            .join('') +
+          '</div>' +
+          (priv
+            ? ''
+            : '<label class="field">' +
+              icon('search', 16) +
+              '<input aria-label="搜索分组或账号" id="q" placeholder="搜索分组或账号" oninput="query=this.value;cards()"></label>') +
+          '</div><div id="cards"></div></div><aside class="card panel">' +
+          panel() +
+          '</aside></div>';
+        if ($('q')) $('q').value = query;
+        cards();
+        $('bar').innerHTML =
+          '<div><b>已选 ' +
+          chosen.size +
+          ' 部</b><div class="note">' +
+          cats[cat] +
+          '</div></div><button class="primary" ' +
+          (!chosen.size ? 'disabled' : '') +
+          ' onclick="modal(\'选择去向\',panel(true))">选择去向 ' +
+          icon('arrow') +
+          '</button>';
+      }
+      function visible(i) {
+        return files.filter(
+          (f) => f.i === i && !moved.has(f.id) && (filter === 0 || chosen.has(f.id) === (filter === 1)),
+        );
+      }
+      function cards() {
+        $('cards').innerHTML =
+          groups
+            .map(([g, n, src, acc, c, reason], i) => {
+              let items = visible(i),
+                num = items.filter((f) => chosen.has(f.id)).length,
+                all = num === items.length,
+                open = expanded.has(i);
+              if (!items.length || (!priv && !(g + acc).toLowerCase().includes(query.trim().toLowerCase())))
+                return '';
+              return (
+                '<article class="card group ' +
+                (num ? 'checked' : '') +
+                '"><div class="spread"><label class="row"><input type="checkbox" ' +
+                (all ? 'checked' : num ? 'data-mixed' : '') +
+                ' onchange="toggleGroup(' +
+                i +
+                ',this.checked)"><h3>' +
+                (priv ? '分组 ' + (i + 1) : g) +
+                '</h3><span class="note">' +
+                items.length +
+                ' 部</span></label><button class="plain" aria-expanded="' +
+                open +
+                '" onclick="expand(' +
+                i +
+                ')">' +
+                (open ? '收起' : '展开') +
+                icon(open ? 'up' : 'down', 15) +
+                '</button></div><div class="media">' +
+                items
+                  .slice(0, 3)
+                  .map((f, j) => art(i, j))
+                  .join('') +
+                '</div><div class="spread wrap"><span class="note">' +
+                (priv ? '来源已隐藏' : src + '　·　' + acc) +
+                '</span><span class="badge ' +
+                (c === cat ? 'good' : '') +
+                '">建议　' +
+                cats[c] +
+                '</span></div>' +
+                (open
+                  ? '<div class="detail"><p class="note">推荐依据　' +
+                    (priv ? '已隐藏' : reason) +
+                    '</p>' +
+                    items
+                      .map(
+                        (f) =>
+                          '<label class="row"><input type="checkbox" ' +
+                          (chosen.has(f.id) ? 'checked' : '') +
+                          ' onchange="toggleOne(' +
+                          f.id +
+                          ',this.checked)">' +
+                          (priv ? '视频 ' + ((f.id % 100) + 1) : f.name) +
+                          '</label>',
+                      )
+                      .join('') +
+                    '</div>'
+                  : '') +
+                '</article>'
+              );
+            })
+            .join('') ||
+          '<div class="card" style="padding:20px">没有符合条件的视频。<button class="plain" onclick="query=\'\';filter=0;paint()">查看全部</button></div>';
+        document.querySelectorAll('[data-mixed]').forEach((el) => (el.indeterminate = true));
+      }
+      function toggleGroup(i, on) {
+        visible(i).forEach((f) => (on ? chosen.add(f.id) : chosen.delete(f.id)));
+        paint();
+      }
+      function toggleOne(id, on) {
+        on ? chosen.add(id) : chosen.delete(id);
+        paint();
+      }
+      function expand(i) {
+        const back = remember();
+        expanded.has(i) ? expanded.delete(i) : expanded.add(i);
+        cards();
+        back();
+      }
+      function panel(small = false) {
+        let diff = files.filter((f) => chosen.has(f.id) && groups[f.i][4] !== cat).length;
+        return (
+          '<div class="spread"><h2>整理到</h2><span class="badge good">已选 ' +
+          chosen.size +
+          ' 部</span></div><div style="margin:16px 0">' +
+          cats
+            .map(
+              (name, i) =>
+                '<label class="choice ' +
+                (cat === i ? 'chosen' : '') +
+                '"><span class="mark">' +
+                icon(['movie', 'users', 'cube'][i], 20) +
+                '</span><b>' +
+                name +
+                '</b><input type="radio" name="' +
+                (small ? 'small' : 'large') +
+                '" ' +
+                (cat === i ? 'checked' : '') +
+                ' onchange="setCat(' +
+                i +
+                ')"></label>',
+            )
+            .join('') +
+          '</div>' +
+          '<label class="note">子目录规则<select class="wide" style="margin-top:6px" onchange="mode=+this.value;updatePanel()"><option value="0" ' +
+          (mode ? '' : 'selected') +
+          '>' +
+          ['按影片分目录', '按平台和账号', '按合集'][cat] +
+          '</option><option value="1" ' +
+          (mode ? 'selected' : '') +
+          '>直接归入目录</option></select></label><div class="box"><span class="note">目标示例</span><strong>' +
+          (priv ? '路径已隐藏' : target(files.find((f) => chosen.has(f.id)) || files[0])) +
+          '</strong></div><p class="note">' +
+          (diff
+            ? '<span class="hint amber">' + diff + ' 部与建议分类不同</span>'
+            : '同名文件默认跳过，保留原文件。') +
+          '</p><div class="split"><button class="primary wide" ' +
+          (!chosen.size ? 'disabled' : '') +
+          ' onclick="preview()">' +
+          (chosen.size ? '预览移动 ' + chosen.size + ' 部' : '请先选择视频') +
+          icon('arrow', 16) +
+          '</button><p class="note" style="margin-top:10px;text-align:center">确认前不会移动文件</p></div>'
+        );
+      }
+      function target(f) {
+        let [g, , src, acc] = groups[f.i];
+        return (
+          dirs[cat] +
+          '/' +
+          (cat === 1 ? src.toLowerCase() + '/' : '') +
+          (mode ? '' : [f.name.slice(0, -4), acc, g][cat] + '/')
+        );
+      }
+      function updatePanel() {
+        const back = remember();
+        paint();
+        if ($('pop').open) {
+          modal('选择去向', panel(true));
+          back();
+        }
+      }
+      function setCat(i) {
+        cat = i;
+        updatePanel();
+      }
+      function preview() {
+        let picks = files.filter((f) => chosen.has(f.id));
+        let hidden = picks.filter(
+          (f) =>
+            filter === 2 ||
+            (!priv && !(f.g + groups[f.i][3]).toLowerCase().includes(query.trim().toLowerCase())),
+        ).length;
+        modal(
+          '确认移动 ' + picks.length + ' 部视频',
+          (hidden ? '<p class="box amber">含筛选外已选 ' + hidden + ' 部，请核对清单。</p>' : '') +
+            '<p class="note">同名跳过 · 本批无冲突 · 可从操作记录整批回滚</p><div class="box">目标分类　<b>' +
+            cats[cat] +
+            '</b></div>' +
+            picks
+              .map(
+                (f) =>
+                  '<div class="item path"><b>' +
+                  (priv ? '视频 ' + f.id : f.name) +
+                  '</b><p class="note">从　' +
+                  (priv ? '已隐藏' : '04_待整理_Inbox/' + f.g + '/') +
+                  '</p><p>到　' +
+                  (priv ? '已隐藏' : target(f)) +
+                  '</p>' +
+                  (groups[f.i][4] !== cat ? '<span class="hint amber">与推荐分类不同</span>' : '') +
+                  '</div>',
+              )
+              .join(''),
+          '<button onclick="closePop()">返回调整</button><button class="primary" onclick="move()">确认移动 ' +
+            picks.length +
+            ' 部</button>',
+        );
+      }
+      function move() {
+        batches.unshift({ ids: [...chosen], cat });
+        chosen.forEach((id) => moved.add(id));
+        chosen.clear();
+        closePop();
+        filter = 0;
+        query = '';
+        paint();
+        tell('模拟移动完成，可在操作记录中回滚');
+      }
+      function item(i, name, note, action = '') {
+        return (
+          '<div class="item row wrap"><span class="tile">' +
+          icon(i) +
+          '</span><div class="grow"><h3>' +
+          name +
+          '</h3><p class="note">' +
+          note +
+          '</p></div>' +
+          action +
+          '</div>'
+        );
+      }
+      function safe(s) {
+        return priv ? '内容已隐藏' : s;
+      }
+      function other() {
+        let h = '';
+        const primary = (text, fn) => '<button class="primary" onclick="' + fn + '">' + text + '</button>';
+        if (page === 'download')
+          h =
+            title(
+              '1 项' + (paused ? '已暂停' : '下载中') + ' · 1 项排队',
+              '<button onclick="paused=!paused;paint()">' + (paused ? '继续全部' : '暂停全部') + '</button>',
+            ) +
+            '<div class="card list">' +
+            item(
+              'download',
+              safe('海岛摄影课.mp4'),
+              (paused ? '已暂停' : '正在下载　3.2 MB/s') +
+                '　45%<progress aria-label="任务进度" value="45" max="100"></progress>',
+            ) +
+            item('download', safe('城市日出.mp4'), '等待下载') +
+            item('check', safe('山间小路.mp4'), '已下载，等待入库', primary('查看入库计划', "go('folder')")) +
+            '</div>';
+        if (page === 'heart')
+          h =
+            title('X 账号已连接 · 去重记录已就绪') +
+            '<div class="card list">' +
+            item(
+              'heart',
+              '增量同步',
+              '最近 80 条 · 仅视频 · 跳过已下载项',
+              primary(synced ? '重新同步' : '开始同步', "synced=true;paint();tell('模拟同步完成')"),
+            ) +
+            (synced ? item('check', '同步完成', '新增 0 条 · 已跳过 80 条') : '') +
+            '</div>';
+        if (page === 'folder') {
+          const n = planned.filter(Boolean).length;
+          h =
+            title('只处理下载目录。已入库但分类不明的文件在「待整理」中处理。') +
+            '<div class="card list">' +
+            ['山间小路.mp4', '摄影笔记.mp4', '镜头练习.mp4']
+              .map((v, i) =>
+                archived.includes(i)
+                  ? ''
+                  : '<div class="item"><label class="row"><input type="checkbox" ' +
+                    (planned[i] ? 'checked' : '') +
+                    ' onchange="planned[' +
+                    i +
+                    ']=this.checked;paint()">' +
+                    safe(v) +
+                    '</label><p class="note">将归入　' +
+                    safe('素人 / 社媒 · 摄影社') +
+                    '</p></div>',
+              )
+              .join('') +
+            '<div class="item spread wrap"><b>已选 ' +
+            n +
+            ' 项</b><button class="primary" ' +
+            (n ? '' : 'disabled') +
+            ' onclick="planPreview()">预览已选 ' +
+            n +
+            ' 项</button></div></div>';
+          if (archived.length === 3) h = title('全部入库完成') + primary('查看待整理', "go('inbox')");
+        }
+        if (page === 'clear')
+          h =
+            title('先确认保留项，移入回收站后可在 7 天内恢复。') +
+            '<div class="card list">' +
+            (trashed
+              ? item('check', '已处理全部重复项', '上次检查未发现其他重复项')
+              : item(
+                  'clear',
+                  '重复文件 · 1 组',
+                  '两份内容相同，请选择保留哪一份。',
+                  primary('预览清理', 'cleanPreview()'),
+                )) +
+            item(
+              'history',
+              '回收站 · ' + (trashed ? 1 : 0) + ' 项',
+              trashed ? safe((keep ? '媒体库' : '下载目录') + '/湖畔.mp4') : '暂无可恢复的文件',
+              trashed ? '<button onclick="trashed=false;paint();tell(\'已模拟恢复\')">恢复</button>' : '',
+            ) +
+            '</div>';
+        if (page === 'history')
+          h =
+            title('待整理批次 · 回滚时跳过同名文件') +
+            '<div class="card list">' +
+            (batches
+              .map((b, i) =>
+                item(
+                  'history',
+                  '移动 ' + b.ids.length + ' 部 · ' + cats[b.cat],
+                  b.undone ? '已回滚' : '待整理批次 ' + (batches.length - i),
+                  b.undone ? '' : '<button onclick="rollback(' + i + ')">回滚整批</button>',
+                ),
+              )
+              .join('') ||
+              item(
+                'history',
+                '还没有移动记录',
+                '在待整理完成一次模拟移动后，可在此回滚。',
+                primary('前往待整理', "go('inbox')"),
+              )) +
+            '</div>';
+        $('content').innerHTML = h;
+      }
+      function planPreview() {
+        modal(
+          '确认入库范围',
+          '<p>仅处理以下勾选项，将移入素人 / 社媒。</p>' +
+            planned
+              .map((b, i) =>
+                b
+                  ? '<div class="box">' + safe(['山间小路', '摄影笔记', '镜头练习'][i] + '.mp4') + '</div>'
+                  : '',
+              )
+              .join(''),
+          '<button onclick="closePop()">返回</button><button class="primary" onclick="finishPlan()">确认入库 ' +
+            planned.filter(Boolean).length +
+            ' 项</button>',
+        );
+      }
+      function finishPlan() {
+        planned.forEach((b, i) => {
+          if (b) archived.push(i);
+        });
+        planned.fill(false);
+        closePop();
+        paint();
+        tell('已模拟入库');
+      }
+      function cleanPreview() {
+        modal(
+          '保留哪一份？',
+          '<p>两份文件内容一致。未保留的文件将移入回收站，7 天后到期。</p>' +
+            ['媒体库', '下载目录']
+              .map(
+                (v, i) =>
+                  '<label class="choice"><input type="radio" style="margin:0" name="keep" ' +
+                  (i === keep ? 'checked' : '') +
+                  ' onchange="keep=' +
+                  i +
+                  ';cleanPreview()">保留 ' +
+                  v +
+                  ' / ' +
+                  safe('湖畔.mp4') +
+                  '</label>',
+              )
+              .join('') +
+            '<p class="note">移入回收站　' +
+            (keep ? '媒体库' : '下载目录') +
+            '中的副本</p>',
+          '<button onclick="closePop()">取消</button><button style="color:var(--danger)" onclick="trashed=true;closePop();paint();tell(\'已模拟移入回收站\')">移入回收站 1 项</button>',
+        );
+      }
+      function rollback(i) {
+        modal(
+          '回滚本批移动？',
+          '将 ' + batches[i].ids.length + ' 部视频移回待整理。同名文件会跳过。',
+          '<button onclick="closePop()">取消</button><button class="primary" onclick="restore(' +
+            i +
+            ')">确认回滚</button>',
+        );
+      }
+      function restore(i) {
+        batches[i].undone = true;
+        batches[i].ids.forEach((id) => moved.delete(id));
+        closePop();
+        paint();
+        tell('本批已模拟回滚');
+      }
+      paint();
+    </script>
+  </body>
+</html>
