@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AppShell } from './components/AppShell'
 import { DashboardPage } from './pages/DashboardPage'
@@ -9,6 +9,7 @@ import { XLikesPage } from './pages/XLikesPage'
 import { ChannelsPage } from './pages/ChannelsPage'
 import { LogsPage } from './pages/LogsPage'
 import { SettingsPage } from './pages/SettingsPage'
+import type { SettingsDraftSnapshot } from './pages/SettingsPage'
 import { LoginPage } from './pages/LoginPage'
 import { api, AuthRequiredError, probeAuth } from './api/client'
 import type { DiskStatus, DownloadSummary, TgAuthSummary } from './api/types'
@@ -31,6 +32,22 @@ function AppInner() {
   const [organizeCount, setOrganizeCount] = useState(0)
   const [resultsCount, setResultsCount] = useState(0)
   const [channelsCount, setChannelsCount] = useState(0)
+  const settingsDirtyRef = useRef(false)
+  const settingsDraftRef = useRef<SettingsDraftSnapshot | null>(null)
+
+  const handleSettingsDirtyChange = useCallback((dirty: boolean) => {
+    settingsDirtyRef.current = dirty
+  }, [])
+
+  const confirmLeaveSettings = useCallback(() => {
+    if (!settingsDirtyRef.current) return true
+    const ok = window.confirm('系统设置还有未保存修改，确定离开并放弃当前修改吗？')
+    if (ok) {
+      settingsDirtyRef.current = false
+      settingsDraftRef.current = null
+    }
+    return ok
+  }, [])
 
   const onAuthRequired = useCallback(() => setAuth('login_required'), [])
 
@@ -106,6 +123,8 @@ function AppInner() {
   }, [])
 
   const handleLogout = useCallback(async () => {
+    settingsDirtyRef.current = false
+    settingsDraftRef.current = null
     try {
       await api.logout()
     } finally {
@@ -162,6 +181,7 @@ function AppInner() {
       counts={counts}
       systemStatus={systemStatus}
       onLogout={auth === 'authenticated' ? handleLogout : undefined}
+      confirmLeaveSettings={confirmLeaveSettings}
     >
       <Routes>
         <Route path="/" element={
@@ -181,7 +201,16 @@ function AppInner() {
         <Route path="/x-likes" element={<XLikesPage onAuthRequired={onAuthRequired} />} />
         <Route path="/channels" element={<ChannelsPage onAuthRequired={onAuthRequired} onCount={setChannelsCount} />} />
         <Route path="/logs" element={<LogsPage onAuthRequired={onAuthRequired} />} />
-        <Route path="/settings" element={<SettingsPage onAuthRequired={onAuthRequired} />} />
+        <Route
+          path="/settings"
+          element={
+            <SettingsPage
+              onAuthRequired={onAuthRequired}
+              onDirtyChange={handleSettingsDirtyChange}
+              draftRef={settingsDraftRef}
+            />
+          }
+        />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </AppShell>

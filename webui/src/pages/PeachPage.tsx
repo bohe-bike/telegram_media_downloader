@@ -350,6 +350,10 @@ export function PeachPage({ onAuthRequired }: Props) {
   }, [onAuthRequired])
   useEffect(() => {
     privacyRef.current = privacyMode
+    if (privacyMode) {
+      // 切换进入隐私模式时清空顶部已有提示，避免残留分组名、路径或报错原文
+      setNotice(null)
+    }
   }, [privacyMode])
   useEffect(() => {
     activeTaskMetaRef.current = activeTask

@@ -175,6 +175,7 @@ export function PeachInboxTab({
   const [showScanDetail, setShowScanDetail] = useState(false)
   const [confirmFullScanOpen, setConfirmFullScanOpen] = useState(false)
   const [failedOtherOpsCount, setFailedOtherOpsCount] = useState(0)
+  const [reloadingSelection, setReloadingSelection] = useState(false)
 
   const onNoticeRef = useRef(onNotice)
   const onAuthRequiredRef = useRef(onAuthRequired)
@@ -251,7 +252,7 @@ export function PeachInboxTab({
   }, [])
 
   // 仅读取本地 SQLite 分组快照，绝不在挂载或切视图时自动触发磁盘扫描
-  const loadGroups = useCallback(async () => {
+  const loadGroups = useCallback(async (): Promise<boolean> => {
     const seq = ++loadGroupsSeqRef.current
     const reqQuery = {
       view,
@@ -274,7 +275,7 @@ export function PeachInboxTab({
         || cur.dir !== reqQuery.dir
         || cur.status !== reqQuery.status
         || cur.sampleSeed !== reqQuery.sampleSeed
-      ) return
+      ) return false
       const prevVersion = snapshotVersionRef.current
       snapshotVersionRef.current = res.version || 0
       if (prevVersion > 0 && res.version > 0 && res.version !== prevVersion) {
@@ -305,6 +306,7 @@ export function PeachInboxTab({
         }
         return res
       })
+      return true
     } catch (err) {
       const cur = activeQueryRef.current
       if (
@@ -313,8 +315,9 @@ export function PeachInboxTab({
         || cur.dir !== reqQuery.dir
         || cur.status !== reqQuery.status
         || cur.sampleSeed !== reqQuery.sampleSeed
-      ) return
+      ) return false
       handleErr(err, '读取待整理分组失败')
+      return false
     } finally {
       if (seq === loadGroupsSeqRef.current) {
         setLoading(false)
@@ -322,7 +325,7 @@ export function PeachInboxTab({
     }
   }, [dirFilter, handleErr, sampleSeed, statusFilter, view])
 
-  const loadGroupsRef = useRef(loadGroups)
+  const loadGroupsRef = useRef<() => Promise<boolean>>(loadGroups)
   loadGroupsRef.current = loadGroups
 
   useEffect(() => {
@@ -1171,16 +1174,30 @@ export function PeachInboxTab({
           <button
             type="button"
             className="btn btn--sm"
+            disabled={reloadingSelection}
             onClick={() => {
-              failedOtherOpsRef.current.clear()
-              setFailedOtherOpsCount(0)
-              if (lastSaveErrorRef.current?.kind === 'other' && !lastSaveErrorRef.current.isConflict) {
-                lastSaveErrorRef.current = null
-              }
-              void loadGroupsRef.current()
+              void (async () => {
+                setReloadingSelection(true)
+                try {
+                  await saveChainRef.current
+                  const ok = await loadGroupsRef.current()
+                  if (!ok) {
+                    onNoticeRef.current('warning', '刷新实际选区失败，预览仍保持暂停，请稍后重试')
+                    return
+                  }
+                  failedOtherOpsRef.current.clear()
+                  setFailedOtherOpsCount(0)
+                  if (lastSaveErrorRef.current?.kind === 'other' && !lastSaveErrorRef.current.isConflict) {
+                    lastSaveErrorRef.current = null
+                  }
+                  onNoticeRef.current('info', '已按服务端实际选区刷新，请确认勾选范围后再预览')
+                } finally {
+                  setReloadingSelection(false)
+                }
+              })()
             }}
           >
-            刷新并确认实际选区
+            {reloadingSelection ? '刷新中…' : '刷新并确认实际选区'}
           </button>
         </div>
       )}

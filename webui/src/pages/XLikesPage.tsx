@@ -752,9 +752,14 @@ export function XLikesPage({ onAuthRequired }: Props) {
     const parts: string[] = []
     const s = since.trim()
     const u = until.trim()
-    const n = Number(maxPosts) || 0
+    const skip = Math.max(0, Math.floor(Number(skipPosts) || 0))
+    const n = Math.max(0, Math.floor(Number(maxPosts) || 0))
     if (s || u) parts.push(`${s || '不限'} ~ ${u || '不限'}`)
-    parts.push(n > 0 ? `最近 ${Math.floor(n)} 条` : '全部')
+    if (skip > 0) {
+      parts.push(n > 0 ? `跳过前 ${skip} 条，再同步 ${n} 条` : `跳过前 ${skip} 条，同步其余全部`)
+    } else {
+      parts.push(n > 0 ? `最近 ${n} 条` : '全部')
+    }
     if (videoOnly) parts.push('仅视频')
     return `将同步 ${parts.join(' · ')}`
   })()

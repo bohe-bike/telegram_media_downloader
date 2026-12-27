@@ -17,6 +17,7 @@ interface ShellProps {
     tgAuthRequired?: boolean
   }
   onLogout?: () => void
+  confirmLeaveSettings?: () => boolean
   children: ReactNode
 }
 
@@ -48,7 +49,7 @@ function pageTitleForLocation(pathname: string, tab: string | null): string {
   return '媒体助手'
 }
 
-export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, children }: ShellProps) {
+export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, confirmLeaveSettings, children }: ShellProps) {
   const { privacyMode, togglePrivacy } = usePrivacy()
   const location = useLocation()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
@@ -206,7 +207,18 @@ export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, chil
                       to={item.to}
                       className={active ? 'is-active' : ''}
                       aria-current={active ? 'page' : undefined}
-                      onClick={() => setMobileMenuOpen(false)}
+                      onClick={(e) => {
+                        if (
+                          location.pathname === '/settings'
+                          && !item.to.startsWith('/settings')
+                          && confirmLeaveSettings
+                          && !confirmLeaveSettings()
+                        ) {
+                          e.preventDefault()
+                          return
+                        }
+                        setMobileMenuOpen(false)
+                      }}
                     >
                       <Icon name={item.icon} size={16} />
                       <span>{item.label}</span>

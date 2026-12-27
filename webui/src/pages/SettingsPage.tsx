@@ -1,12 +1,30 @@
 import { useEffect, useMemo, useState } from 'react'
+import type { MutableRefObject } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, AuthRequiredError } from '../api/client'
 import type { AppSettings, ConflictPolicy, VerifyTargetMode } from '../api/types'
 import { Icon } from '../components/Icon'
 import { TelegramAuthCard } from '../components/TelegramAuthCard'
+import { MASK_TEXT, usePrivacy } from '../lib/usePrivacy'
+
+export interface SettingsDraftSnapshot {
+  settings: AppSettings
+  savedSnapshot: string
+  markersText: string
+  extraDirsText: string
+  archivePasswordsText: string
+  peachExtSourcesText: string
+  peachMountsText: string
+  tgBotTokenInput: string
+  embyKeyInput: string
+  jellyfinKeyInput: string
+  navidromePassInput: string
+}
 
 interface Props {
   onAuthRequired: () => void
+  onDirtyChange?: (dirty: boolean) => void
+  draftRef?: MutableRefObject<SettingsDraftSnapshot | null>
 }
 
 type SettingsTab = 'general' | 'organize' | 'integrations' | 'notify'
@@ -25,11 +43,13 @@ function parseSettingsTab(raw: string | null): SettingsTab {
   return 'general'
 }
 
-export function SettingsPage({ onAuthRequired }: Props) {
+export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props) {
+  const { privacyMode } = usePrivacy()
   const [searchParams, setSearchParams] = useSearchParams()
   const [tab, setTab] = useState<SettingsTab>(() => parseSettingsTab(searchParams.get('section')))
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [savedSnapshot, setSavedSnapshot] = useState('')
+  const [revealSensitive, setRevealSensitive] = useState(false)
   const [markersText, setMarkersText] = useState('')
   const [extraDirsText, setExtraDirsText] = useState('')
   const [archivePasswordsText, setArchivePasswordsText] = useState('')
@@ -91,6 +111,47 @@ export function SettingsPage({ onAuthRequired }: Props) {
   const isDirty = Boolean(savedSnapshot && currentSnapshot && savedSnapshot !== currentSnapshot)
 
   useEffect(() => {
+    if (privacyMode) setRevealSensitive(false)
+  }, [privacyMode])
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty)
+    if (!draftRef) return
+    if (isDirty && settings) {
+      draftRef.current = {
+        settings,
+        savedSnapshot,
+        markersText,
+        extraDirsText,
+        archivePasswordsText,
+        peachExtSourcesText,
+        peachMountsText,
+        tgBotTokenInput,
+        embyKeyInput,
+        jellyfinKeyInput,
+        navidromePassInput,
+      }
+    } else if (!isDirty) {
+      draftRef.current = null
+    }
+  }, [
+    archivePasswordsText,
+    draftRef,
+    embyKeyInput,
+    extraDirsText,
+    isDirty,
+    jellyfinKeyInput,
+    markersText,
+    navidromePassInput,
+    onDirtyChange,
+    peachExtSourcesText,
+    peachMountsText,
+    savedSnapshot,
+    settings,
+    tgBotTokenInput,
+  ])
+
+  useEffect(() => {
     if (!isDirty) return
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault()
@@ -101,6 +162,21 @@ export function SettingsPage({ onAuthRequired }: Props) {
   }, [isDirty])
 
   useEffect(() => {
+    const cached = draftRef?.current
+    if (cached) {
+      setSettings(cached.settings)
+      setSavedSnapshot(cached.savedSnapshot)
+      setMarkersText(cached.markersText)
+      setExtraDirsText(cached.extraDirsText)
+      setArchivePasswordsText(cached.archivePasswordsText)
+      setPeachExtSourcesText(cached.peachExtSourcesText)
+      setPeachMountsText(cached.peachMountsText)
+      setTgBotTokenInput(cached.tgBotTokenInput)
+      setEmbyKeyInput(cached.embyKeyInput)
+      setJellyfinKeyInput(cached.jellyfinKeyInput)
+      setNavidromePassInput(cached.navidromePassInput)
+      return
+    }
     api.getSettings()
       .then((data) => {
         const nextMarkers = (data.organize.source_markers || []).join('\n')
@@ -132,7 +208,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
       .catch((e) => {
         if (e instanceof AuthRequiredError) onAuthRequired()
       })
-  }, [onAuthRequired])
+  }, [draftRef, onAuthRequired])
 
   function patchOrg<K extends keyof AppSettings['organize']>(key: K, val: AppSettings['organize'][K]) {
     setSettings((prev) => (prev ? { ...prev, organize: { ...prev.organize, [key]: val } } : prev))
@@ -213,6 +289,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
     setToast('')
     try {
       const res = await api.extractArchivesNow()
+      if (draftRef) draftRef.current = null
+      onDirtyChange?.(false)
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -230,6 +308,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
     try {
       const res = await api.testMeTube(settings.metube)
       setMetubeTestResult({ ok: Boolean(res.ok), message: res.message })
+      if (draftRef) draftRef.current = null
+      onDirtyChange?.(false)
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -254,6 +334,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
         ...(jellyfinKeyInput.trim() ? { jellyfin_api_key: jellyfinKeyInput.trim() } : {}),
         ...(navidromePassInput.trim() ? { navidrome_password: navidromePassInput.trim() } : {}),
       })
+      if (draftRef) draftRef.current = null
+      onDirtyChange?.(false)
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -269,6 +351,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
     setToast('')
     try {
       const res = await api.runAutoOrganizeNow(settings.organize.auto_backup_cleanup_enable)
+      if (draftRef) draftRef.current = null
+      onDirtyChange?.(false)
       setToast(res.message)
       setSettings((prev) =>
         prev
@@ -298,6 +382,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
         ...settings.notify,
         ...(tgBotTokenInput.trim() ? { telegram_bot_token: tgBotTokenInput.trim() } : {}),
       })
+      if (draftRef) draftRef.current = null
+      onDirtyChange?.(false)
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -390,6 +476,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
         jellyfinKeyInput: '',
         navidromePassInput: '',
       }))
+      if (draftRef) draftRef.current = null
+      onDirtyChange?.(false)
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -407,6 +495,16 @@ export function SettingsPage({ onAuthRequired }: Props) {
           <p>切换页签保留已修改内容，统一点击右侧保存生效</p>
         </div>
         <div className="topbar__spacer" />
+        {privacyMode && (
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={() => setRevealSensitive((v) => !v)}
+          >
+            <Icon name={revealSensitive ? 'eye-off' : 'eye'} size={14} />
+            {revealSensitive ? '隐藏路径与密码' : '显示路径与密码'}
+          </button>
+        )}
         {isDirty && (
           <span className="badge badge--retrying" role="status">
             <i className="dot" /> 有未保存修改
@@ -566,19 +664,23 @@ export function SettingsPage({ onAuthRequired }: Props) {
                         <tbody>
                           <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
                             <td className="mono muted" style={{ padding: '10px 0', width: 132, fontSize: 12 }}>SAVE_PATH</td>
-                            <td className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>{settings.general.save_path || '—'}</td>
+                            <td className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>
+                              {privacyMode && !revealSensitive ? MASK_TEXT : (settings.general.save_path || '—')}
+                            </td>
                           </tr>
                           <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
                             <td className="mono muted" style={{ padding: '10px 0', fontSize: 12 }}>PROXY</td>
                             <td className="mono" style={{ fontSize: 12, color: settings.proxy.enabled ? 'var(--accent)' : 'var(--text-faint)' }}>
-                              {settings.proxy.enabled ? `${settings.proxy.scheme}://${settings.proxy.hostname}:${settings.proxy.port}` : '未配置'}
+                              {settings.proxy.enabled
+                                ? (privacyMode && !revealSensitive ? MASK_TEXT : `${settings.proxy.scheme}://${settings.proxy.hostname}:${settings.proxy.port}`)
+                                : '未配置'}
                             </td>
                           </tr>
                           <tr style={{ borderBottom: '1px solid var(--line-soft)' }}>
                             <td className="mono muted" style={{ padding: '10px 0', fontSize: 12 }}>CLOUD_DRIVE</td>
                             <td className="mono" style={{ fontSize: 12, color: settings.cloud_drive.enable_upload_file ? 'var(--success)' : 'var(--text-faint)' }}>
                               {settings.cloud_drive.enable_upload_file
-                                ? `${settings.cloud_drive.upload_adapter.toUpperCase()} → ${settings.cloud_drive.remote_dir}`
+                                ? (privacyMode && !revealSensitive ? MASK_TEXT : `${settings.cloud_drive.upload_adapter.toUpperCase()} → ${settings.cloud_drive.remote_dir}`)
                                 : '未启用'}
                             </td>
                           </tr>
@@ -678,14 +780,20 @@ export function SettingsPage({ onAuthRequired }: Props) {
                       </div>
                       <div className="form-row">
                         <label>常用解压密码本（每行一个，按顺序自动尝试）</label>
-                        <textarea
-                          rows={3}
-                          className="field mono"
-                          style={{ height: 'auto', padding: '8px 12px', resize: 'vertical' }}
-                          value={archivePasswordsText}
-                          onChange={(e) => setArchivePasswordsText(e.target.value)}
-                          placeholder="留空仅尝试无密码解压；每行填一个常见密码"
-                        />
+                        {privacyMode && !revealSensitive ? (
+                          <div className="field mono muted" style={{ height: 'auto', padding: '10px 12px', fontSize: 12 }}>
+                            {MASK_TEXT}（已隐藏{archivePasswordsText.trim() ? '已保存的解压密码' : '输入内容'}，点击顶部「显示路径与密码」查看或编辑）
+                          </div>
+                        ) : (
+                          <textarea
+                            rows={3}
+                            className="field mono"
+                            style={{ height: 'auto', padding: '8px 12px', resize: 'vertical' }}
+                            value={archivePasswordsText}
+                            onChange={(e) => setArchivePasswordsText(e.target.value)}
+                            placeholder="留空仅尝试无密码解压；每行填一个常见密码"
+                          />
+                        )}
                       </div>
                       <div className="settings-check-stack">
                         <label className="check-line" style={{ fontSize: 12 }}>
@@ -735,6 +843,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                       <label>下载扫描目录（留空使用 save_path）</label>
                       <input
                         className="field mono"
+                        type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                        autoComplete="off"
                         value={settings.organize.download_root}
                         onChange={(e) => patchOrg('download_root', e.target.value)}
                         placeholder="留空自动使用下载目录"
@@ -743,24 +853,30 @@ export function SettingsPage({ onAuthRequired }: Props) {
 
                     <div className="form-row">
                       <label>额外扫描目录（如 MeTube 下载目录，每行一个）</label>
-                      <textarea
-                        className="field mono"
-                        rows={2}
-                        style={{ height: 'auto', padding: '8px 12px', resize: 'vertical' }}
-                        value={extraDirsText}
-                        onChange={(e) => setExtraDirsText(e.target.value)}
-                        placeholder="例如 /app/downloads/metube"
-                      />
+                      {privacyMode && !revealSensitive ? (
+                        <div className="field mono muted" style={{ height: 'auto', padding: '10px 12px', fontSize: 12 }}>
+                          {MASK_TEXT}（隐私模式已隐藏目录列表）
+                        </div>
+                      ) : (
+                        <textarea
+                          className="field mono"
+                          rows={2}
+                          style={{ height: 'auto', padding: '8px 12px', resize: 'vertical' }}
+                          value={extraDirsText}
+                          onChange={(e) => setExtraDirsText(e.target.value)}
+                          placeholder="例如 /app/downloads/metube"
+                        />
+                      )}
                     </div>
 
                     <div className="form-two">
                       <div className="form-row">
                         <label>音频目录</label>
-                        <input className="field mono" value={settings.organize.audio_dir} onChange={(e) => patchOrg('audio_dir', e.target.value)} />
+                        <input className="field mono" type={privacyMode && !revealSensitive ? 'password' : 'text'} autoComplete="off" value={settings.organize.audio_dir} onChange={(e) => patchOrg('audio_dir', e.target.value)} />
                       </div>
                       <div className="form-row">
                         <label>视频目录</label>
-                        <input className="field mono" value={settings.organize.video_dir} onChange={(e) => patchOrg('video_dir', e.target.value)} />
+                        <input className="field mono" type={privacyMode && !revealSensitive ? 'password' : 'text'} autoComplete="off" value={settings.organize.video_dir} onChange={(e) => patchOrg('video_dir', e.target.value)} />
                       </div>
                     </div>
 
@@ -1007,6 +1123,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                       <label>PeachVault 媒体库根目录（建议与下载目录同处 /data 下支持硬链接秒移）</label>
                       <input
                         className="field mono"
+                        type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                        autoComplete="off"
                         value={settings.peach?.library_root || ''}
                         onChange={(e) => patchPeach('library_root', e.target.value)}
                         placeholder="/data/PeachVault"
@@ -1017,6 +1135,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                         <label>Peach config.toml 只读路径</label>
                         <input
                           className="field mono"
+                          type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                          autoComplete="off"
                           value={settings.peach?.peach_config_path || ''}
                           onChange={(e) => patchPeach('peach_config_path', e.target.value)}
                           placeholder="/peach/config.toml"
@@ -1026,6 +1146,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                         <label>Peach ledger.db 只读路径</label>
                         <input
                           className="field mono"
+                          type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                          autoComplete="off"
                           value={settings.peach?.peach_db_path || ''}
                           onChange={(e) => patchPeach('peach_db_path', e.target.value)}
                           placeholder="/peach/database/ledger.db"
@@ -1037,6 +1159,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                         <label>Peach 访问地址（留空默认当前主机 8900 端口）</label>
                         <input
                           className="field mono"
+                          type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                          autoComplete="off"
                           value={settings.peach?.peach_url || ''}
                           onChange={(e) => patchPeach('peach_url', e.target.value)}
                           placeholder="http://192.168.1.10:8900"
@@ -1046,6 +1170,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                         <label>可选外部存量来源根目录</label>
                         <input
                           className="field mono"
+                          type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                          autoComplete="off"
                           value={settings.peach?.external_sources_dir || ''}
                           onChange={(e) => patchPeach('external_sources_dir', e.target.value)}
                           placeholder="/data/other"
@@ -1054,25 +1180,37 @@ export function SettingsPage({ onAuthRequired }: Props) {
                     </div>
                     <div className="form-row">
                       <label>额外外部来源目录（每行一个，优先于上方单目录）</label>
-                      <textarea
-                        className="field mono"
-                        rows={2}
-                        style={{ height: 'auto', padding: '8px 10px', fontSize: 12, resize: 'vertical' }}
-                        value={peachExtSourcesText}
-                        onChange={(e) => setPeachExtSourcesText(e.target.value)}
-                        placeholder="/data/other/x"
-                      />
+                      {privacyMode && !revealSensitive ? (
+                        <div className="field mono muted" style={{ height: 'auto', padding: '10px 12px', fontSize: 12 }}>
+                          {MASK_TEXT}（隐私模式已隐藏目录列表）
+                        </div>
+                      ) : (
+                        <textarea
+                          className="field mono"
+                          rows={2}
+                          style={{ height: 'auto', padding: '8px 10px', fontSize: 12, resize: 'vertical' }}
+                          value={peachExtSourcesText}
+                          onChange={(e) => setPeachExtSourcesText(e.target.value)}
+                          placeholder="/data/other/x"
+                        />
+                      )}
                     </div>
                     <div className="form-row">
                       <label>Peach 存储根映射（每行格式：Peach容器挂载前缀=本容器路径）</label>
-                      <textarea
-                        className="field mono"
-                        rows={3}
-                        style={{ height: 'auto', padding: '8px 10px', fontSize: 12, resize: 'vertical' }}
-                        value={peachMountsText}
-                        onChange={(e) => setPeachMountsText(e.target.value)}
-                        placeholder={'/media/PeachVault=/data/PeachVault\n/media/other=/data/other\n/media/link/teacher=/data/link/teacher'}
-                      />
+                      {privacyMode && !revealSensitive ? (
+                        <div className="field mono muted" style={{ height: 'auto', padding: '10px 12px', fontSize: 12 }}>
+                          {MASK_TEXT}（隐私模式已隐藏路径映射）
+                        </div>
+                      ) : (
+                        <textarea
+                          className="field mono"
+                          rows={3}
+                          style={{ height: 'auto', padding: '8px 10px', fontSize: 12, resize: 'vertical' }}
+                          value={peachMountsText}
+                          onChange={(e) => setPeachMountsText(e.target.value)}
+                          placeholder={'/media/PeachVault=/data/PeachVault\n/media/other=/data/other\n/media/link/teacher=/data/link/teacher'}
+                        />
+                      )}
                     </div>
                     <div className="form-two">
                       <div className="form-row">
@@ -1156,6 +1294,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                       <label>MeTube 服务地址（填裸 IP:端口 会自动补 http://）</label>
                       <input
                         className="field mono"
+                        type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                        autoComplete="off"
                         value={settings.metube.url}
                         onChange={(e) => {
                           patchMeTube('url', e.target.value)
@@ -1213,6 +1353,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                       <label>下载落盘目录（建议设为 /data/downloads/x-likes 并加入整理「额外扫描目录」）</label>
                       <input
                         className="field mono"
+                        type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                        autoComplete="off"
                         value={settings.x_likes?.download_dir || ''}
                         onChange={(e) => patchXLikes('download_dir', e.target.value)}
                         placeholder="/data/downloads/x-likes"
@@ -1223,6 +1365,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                         <label>去重与元数据目录</label>
                         <input
                           className="field mono"
+                          type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                          autoComplete="off"
                           value={settings.x_likes?.data_dir || 'log/x_likes'}
                           onChange={(e) => patchXLikes('data_dir', e.target.value)}
                           placeholder="log/x_likes"
@@ -1232,6 +1376,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                         <label>Cookie 文件路径（在「X 点赞同步」页管理）</label>
                         <input
                           className="field mono"
+                          type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                          autoComplete="off"
                           value={settings.x_likes?.cookies_file || 'sessions/x_cookies.txt'}
                           onChange={(e) => patchXLikes('cookies_file', e.target.value)}
                           placeholder="sessions/x_cookies.txt"
@@ -1434,6 +1580,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                       <label>Emby 服务地址</label>
                       <input
                         className="field mono"
+                        type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                        autoComplete="off"
                         value={settings.media_server.emby_url}
                         onChange={(e) => patchMediaServer('emby_url', e.target.value)}
                         placeholder="http://192.168.1.10:8096"
@@ -1456,6 +1604,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                       <label>Jellyfin 服务地址</label>
                       <input
                         className="field mono"
+                        type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                        autoComplete="off"
                         value={settings.media_server.jellyfin_url}
                         onChange={(e) => patchMediaServer('jellyfin_url', e.target.value)}
                         placeholder="http://192.168.1.10:8096"
@@ -1477,6 +1627,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                     <label>Navidrome / Subsonic 地址</label>
                     <input
                       className="field mono"
+                      type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                      autoComplete="off"
                       value={settings.media_server.navidrome_url}
                       onChange={(e) => patchMediaServer('navidrome_url', e.target.value)}
                       placeholder="http://192.168.1.10:4533"
@@ -1487,6 +1639,8 @@ export function SettingsPage({ onAuthRequired }: Props) {
                       <label>用户名</label>
                       <input
                         className="field mono"
+                        type={privacyMode && !revealSensitive ? 'password' : 'text'}
+                        autoComplete="off"
                         value={settings.media_server.navidrome_username}
                         onChange={(e) => patchMediaServer('navidrome_username', e.target.value)}
                         placeholder="admin"
