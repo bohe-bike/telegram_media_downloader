@@ -419,6 +419,30 @@ if HAS_FLASK:
     def inbox_preview() -> Any:
         return jsonify(get_service().preview_inbox(_read_json_body()))
 
+    @peach_bp.route("/inbox/previews/<preview_id>/items", methods=["GET"])
+    @_json_errors
+    def inbox_preview_items(preview_id: str) -> Any:
+        safe_id = str(preview_id or "").strip()
+        if (
+            not safe_id.startswith("inbox-")
+            or len(safe_id) > 80
+            or not all(c.isalnum() or c in "-_" for c in safe_id)
+        ):
+            return jsonify({"error": "非法预览 ID"}), 400
+        offset, limit = parse_pagination_args(
+            request.args.get("offset"),
+            request.args.get("limit"),
+        )
+        status_filter = request.args.get("status", "")
+        return jsonify(
+            get_service().get_inbox_preview_items(
+                safe_id,
+                offset=offset,
+                limit=limit,
+                status_filter=status_filter,
+            )
+        )
+
     @peach_bp.route("/inbox/execute", methods=["POST"])
     @_json_errors
     def inbox_execute() -> Any:

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import logging
@@ -35,9 +36,12 @@ from .inbox import (
     VALID_TARGET_MODES,
     VALID_VIEWS,
     _group_key_for_item,
+    _prune_stale_inbox_draft,
+    _scan_dir_files,
     build_inbox_groups_payload,
     build_inbox_move_plans,
     extract_inbox_thumbnail,
+    rescan_inbox_dirs,
     resolve_group_item_ids,
     resolve_inbox_item_file,
     resolve_selected_item_ids,
@@ -985,7 +989,12 @@ class PeachService:
 
         if execute:
             self.latest_preview_path.unlink(missing_ok=True)
-            self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance"])
+            if self.library_root is not None and result.get("removed", 0) > 0:
+                self._refresh_inbox_paths(
+                    self.library_root,
+                    [Path(i.path) for i in items if getattr(i, "path", None) is not None],
+                )
+            self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance", "inbox"])
             self.record_log(
                 f"[媒体清理] 已移入回收站 {result['removed']} 个，失败 {result['failed']} 个"
                 + ("（已按请求提前停止）" if result.get("stopped_early") else "")
@@ -1372,11 +1381,77 @@ class PeachService:
             "configured": self._peach_configured(),
         }
 
+    def _refresh_inbox_paths(self, target_dir: Path, paths: List[Path]) -> bool:
+        """清理/恢复涉及 ``04_待整理_Inbox`` 时，仅增量刷新受影响目录并清理已失效草稿。"""
+        if not paths:
+            return False
+        inbox_root = (target_dir.resolve() / INBOX).resolve()
+        affected_parents: Set[str] = set()
+        for raw_p in paths:
+            try:
+                p_res = Path(raw_p).resolve()
+                rel = p_res.relative_to(inbox_root)
+            except (OSError, ValueError):
+                continue
+            parent_rel = "." if len(rel.parts) <= 1 else "/".join(rel.parts[:-1])
+            affected_parents.add(parent_rel)
+        if not affected_parents:
+            return False
+        try:
+            _, _, _, prior_items = self.task_store.load_inbox_snapshot()
+            prior_in_scope = {
+                str(r["rel_path"]): r
+                for r in prior_items
+                if str(r.get("parent_rel") or ".") in affected_parents
+            }
+            rescan_inbox_dirs(
+                target_dir,
+                affected_parents,
+                file_index=self.file_index,
+                task_store=self.task_store,
+            )
+            _, _, _, cur_items = self.task_store.load_inbox_snapshot()
+            cur_by_rel = {str(r["rel_path"]): r for r in cur_items}
+            stale_ids: Set[str] = set()
+            for rel_path, prev_it in prior_in_scope.items():
+                iid = str(prev_it.get("item_id") or "")
+                if not iid:
+                    continue
+                cur_it = cur_by_rel.get(rel_path)
+                if (
+                    cur_it is None
+                    or str(cur_it.get("dev")) != str(prev_it.get("dev"))
+                    or str(cur_it.get("ino")) != str(prev_it.get("ino"))
+                    or int(cur_it.get("size") or 0) != int(prev_it.get("size") or 0)
+                    or int(cur_it.get("mtime_ns") or 0) != int(prev_it.get("mtime_ns") or 0)
+                ):
+                    stale_ids.add(iid)
+            if stale_ids:
+                _prune_stale_inbox_draft(self.task_store, stale_ids, cur_items)
+            return True
+        except Exception as exc:
+            LOGGER.warning("局部刷新待整理目录失败: %s", exc)
+            if hasattr(self.task_store, "set_inbox_needs_rescan"):
+                self.task_store.set_inbox_needs_rescan(True)
+            return False
+
     def restore_trash(self, token: str) -> Dict[str, Any]:
         with self.task_lock:
             self.latest_preview_path.unlink(missing_ok=True)
+            orig_path: Optional[Path] = None
+            try:
+                for entry in self.cleanup.trash():
+                    if str(entry.get("id") or "") == str(token):
+                        raw_orig = str(entry.get("original") or "").strip()
+                        if raw_orig:
+                            orig_path = Path(raw_orig)
+                        break
+            except Exception:
+                orig_path = None
             self.cleanup.restore(str(token))
-            self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance"])
+            if self.library_root is not None and orig_path is not None:
+                self._refresh_inbox_paths(self.library_root, [orig_path])
+            self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance", "inbox"])
         return {"ok": True}
 
     def _record_batch_roots(self, undo_log_name: str, src_paths: List[Path]) -> None:
@@ -1450,7 +1525,45 @@ class PeachService:
                 task_store=self.task_store,
             )
             after_state = read_undo_batch_status(log_path, task_store=self.task_store)
-            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance"])
+            is_inbox_batch = (
+                str(before_state.get("origin") or "") == "inbox"
+                or str(after_state.get("origin") or "") == "inbox"
+            )
+            inbox_refreshed = False
+            inbox_needs_rescan = False
+            if restored > 0 and log_path.is_file():
+                affected_parents: Set[str] = set()
+                inbox_root = (target_dir / INBOX).resolve()
+                try:
+                    with log_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                        for row in csv.DictReader(fh):
+                            src_val = str(row.get("original_path") or row.get("src") or "").strip()
+                            if not src_val:
+                                continue
+                            src_p = Path(src_val)
+                            if not src_p.is_absolute():
+                                continue
+                            try:
+                                rel = src_p.resolve().relative_to(inbox_root)
+                            except (OSError, ValueError):
+                                continue
+                            parent_rel = "." if len(rel.parts) <= 1 else "/".join(rel.parts[:-1])
+                            affected_parents.add(parent_rel)
+                    if affected_parents:
+                        rescan_inbox_dirs(
+                            target_dir,
+                            affected_parents,
+                            file_index=self.file_index,
+                            task_store=self.task_store,
+                        )
+                        inbox_refreshed = True
+                except Exception as exc:
+                    LOGGER.warning("回滚后局部刷新待整理目录失败: %s", exc)
+                    if is_inbox_batch or affected_parents:
+                        inbox_needs_rescan = True
+                        if hasattr(self.task_store, "set_inbox_needs_rescan"):
+                            self.task_store.set_inbox_needs_rescan(True)
+            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "inbox"])
             self.record_log(f"[撤销回滚] {safe_name}: 恢复 {restored} 个，失败 {failed} 个")
             out: Dict[str, Any] = {
                 "restored": restored,
@@ -1458,6 +1571,10 @@ class PeachService:
                 "status": after_state.get("status", ""),
                 "errors": errors[:50],
             }
+            if inbox_refreshed:
+                out["inbox_refreshed"] = True
+            if inbox_needs_rescan:
+                out["inbox_needs_rescan"] = True
             if was_completed and after_state.get("status") == "completed":
                 out["already_undone"] = True
             return out
@@ -1616,12 +1733,24 @@ class PeachService:
             prev = history.pop()
             prev["history"] = history
             saved = self.task_store.save_inbox_draft(prev)
+            self.task_store.mark_stale(["inbox"])
             safe = {k: v for k, v in saved.items() if k != "history"}
             safe["can_undo"] = bool(history)
             return {"ok": True, "undone": True, "draft": safe}
 
         version, _, _, items = self.task_store.load_inbox_snapshot()
         valid_ids = {str(it["item_id"]) for it in items}
+        if body.get("version") is not None:
+            try:
+                req_ver = int(body.get("version") or 0)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("清单版本号无效") from exc
+            if req_ver > 0 and version > 0 and req_ver != version:
+                raise ValueError("待整理清单已更新，请刷新后重新选择")
+
+        raw_dir_filter = str(body.get("dir_filter") or "").strip()
+        dir_filter = "" if raw_dir_filter in ("", "all") else raw_dir_filter
+        status_filter = str(body.get("status_filter") or "").strip()
 
         def _clean_choice(raw_choice: Any, fallback: Dict[str, Any]) -> Dict[str, Any]:
             if not isinstance(raw_choice, dict):
@@ -1659,38 +1788,104 @@ class PeachService:
         else:
             prev_selected_items = resolve_selected_item_ids(items, current)
 
-        selected_groups = list(
-            dict.fromkeys(
-                str(g)
-                for g in (body.get("selected_groups") if "selected_groups" in body else prev_selected_groups)
-                if isinstance(g, str) and g
+        cur_excluded_set = {str(x) for x in (current.get("excluded_items") or []) if x}
+        cur_deferred_set = {str(x) for x in (current.get("deferred_items") or []) if x}
+
+        def _sync_selected_groups(candidate_keys: List[str], sel_items: Set[str]) -> List[str]:
+            if not valid_ids:
+                return list(dict.fromkeys(candidate_keys))
+            kept: List[str] = []
+            for gk in dict.fromkeys(candidate_keys):
+                full_ids = resolve_group_item_ids(items, gk) - cur_excluded_set - cur_deferred_set
+                if full_ids and full_ids.issubset(sel_items):
+                    kept.append(gk)
+            return kept
+
+        if body.get("action") == "select_group":
+            target_group_key = str(body.get("group_key") or "").strip()
+            if not target_group_key:
+                raise ValueError("缺少 group_key")
+            want_selected = bool(body.get("selected", True))
+            matched_ids = resolve_group_item_ids(
+                items,
+                target_group_key,
+                dir_filter=dir_filter,
+                status_filter=status_filter,
+                excluded_items=cur_excluded_set,
+                deferred_items=cur_deferred_set,
+                selected_items=prev_selected_items,
             )
-        )
-        if "selected_items" in body and isinstance(body.get("selected_items"), (list, set, tuple)):
-            next_selected_items = {
-                str(x) for x in body["selected_items"] if x and (str(x) in valid_ids or not valid_ids)
-            }
-        elif "selected_groups" in body:
-            new_selected_set = set(selected_groups)
-            added_groups = [g for g in selected_groups if g not in prev_selected_set]
-            removed_groups = [g for g in prev_selected_groups if g not in new_selected_set]
             next_selected_items = {
                 x for x in prev_selected_items if x in valid_ids or not valid_ids
             }
-            if removed_groups:
-                removed_ids: Set[str] = set()
-                for gk in removed_groups:
-                    removed_ids |= resolve_group_item_ids(items, gk)
-                remaining_ids: Set[str] = set()
-                for gk in selected_groups:
-                    remaining_ids |= resolve_group_item_ids(items, gk)
-                next_selected_items -= (removed_ids - remaining_ids)
-            for gk in added_groups:
-                next_selected_items |= resolve_group_item_ids(items, gk)
+            if want_selected:
+                # 勾选整组时不重新纳入已排除或已暂缓的成员，并清理本组内残留的已排除/暂缓 ID
+                next_selected_items -= (matched_ids & (cur_excluded_set | cur_deferred_set))
+                next_selected_items |= (matched_ids - cur_excluded_set - cur_deferred_set)
+                candidate_groups = [*prev_selected_groups, target_group_key]
+            else:
+                next_selected_items -= matched_ids
+                candidate_groups = [g for g in prev_selected_groups if g != target_group_key]
+            selected_groups = _sync_selected_groups(candidate_groups, next_selected_items)
         else:
-            next_selected_items = {
-                x for x in prev_selected_items if x in valid_ids or not valid_ids
-            }
+            selected_groups = list(
+                dict.fromkeys(
+                    str(g)
+                    for g in (body.get("selected_groups") if "selected_groups" in body else prev_selected_groups)
+                    if isinstance(g, str) and g
+                )
+            )
+            if "selected_items" in body and isinstance(body.get("selected_items"), (list, set, tuple)):
+                next_selected_items = {
+                    str(x) for x in body["selected_items"] if x and (str(x) in valid_ids or not valid_ids)
+                }
+            elif "selected_groups" in body:
+                new_selected_set = set(selected_groups)
+                added_groups = [g for g in selected_groups if g not in prev_selected_set]
+                removed_groups = [g for g in prev_selected_groups if g not in new_selected_set]
+                next_selected_items = {
+                    x for x in prev_selected_items if x in valid_ids or not valid_ids
+                }
+                if removed_groups:
+                    removed_ids: Set[str] = set()
+                    for gk in removed_groups:
+                        removed_ids |= resolve_group_item_ids(
+                            items,
+                            gk,
+                            dir_filter=dir_filter,
+                            status_filter=status_filter,
+                            excluded_items=cur_excluded_set,
+                            deferred_items=cur_deferred_set,
+                            selected_items=prev_selected_items,
+                        )
+                    remaining_ids: Set[str] = set()
+                    for gk in selected_groups:
+                        remaining_ids |= resolve_group_item_ids(
+                            items,
+                            gk,
+                            dir_filter=dir_filter,
+                            status_filter=status_filter,
+                            excluded_items=cur_excluded_set,
+                            deferred_items=cur_deferred_set,
+                            selected_items=prev_selected_items,
+                        )
+                    next_selected_items -= (removed_ids - remaining_ids)
+                for gk in added_groups:
+                    next_selected_items |= resolve_group_item_ids(
+                        items,
+                        gk,
+                        dir_filter=dir_filter,
+                        status_filter=status_filter,
+                        excluded_items=cur_excluded_set,
+                        deferred_items=cur_deferred_set,
+                        selected_items=prev_selected_items,
+                    )
+                if dir_filter or status_filter:
+                    selected_groups = _sync_selected_groups(selected_groups, next_selected_items)
+            else:
+                next_selected_items = {
+                    x for x in prev_selected_items if x in valid_ids or not valid_ids
+                }
 
         excluded_raw = body.get("excluded_items") if "excluded_items" in body else current.get("excluded_items") or []
         deferred_raw = body.get("deferred_items") if "deferred_items" in body else current.get("deferred_items") or []
@@ -1722,6 +1917,7 @@ class PeachService:
             "history": history,
         }
         saved = self.task_store.save_inbox_draft(new_draft)
+        self.task_store.mark_stale(["inbox"])
         safe = {k: v for k, v in saved.items() if k != "history"}
         safe["can_undo"] = bool(history)
         return {"ok": True, "draft": safe}
@@ -1736,6 +1932,7 @@ class PeachService:
         allow_conflicts = bool((body or {}).get("allow_conflicts", False))
         version, _, _, items = self.task_store.load_inbox_snapshot()
         draft = self.task_store.get_inbox_draft()
+        draft_revision = int(draft.get("revision") or 0)
 
         _, summary, locked_entries = build_inbox_move_plans(
             target_dir,
@@ -1745,12 +1942,17 @@ class PeachService:
             conflict_policy=safe_policy,
             allow_conflicts=allow_conflicts,
         )
+        all_preview_rows = summary.pop("_all_preview_rows", list(summary.get("items") or []))
         summary["version"] = version
+        summary["draft_revision"] = draft_revision
         options = {
             "view": safe_view,
             "conflict_policy": safe_policy,
             "allow_conflicts": allow_conflicts,
+            "draft_revision": draft_revision,
+            "plan_digest": summary.get("plan_digest", ""),
         }
+        self.task_store.save_inbox_preview_rows(summary["preview_id"], all_preview_rows)
         self.task_store.save_preview(
             slot="inbox",
             task_id="",
@@ -1763,6 +1965,31 @@ class PeachService:
             items=locked_entries,
         )
         return summary
+
+    def get_inbox_preview_items(
+        self,
+        preview_id: str,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+        status_filter: str = "",
+    ) -> Dict[str, Any]:
+        safe_id = str(preview_id or "").strip()
+        if not safe_id:
+            raise ValueError("缺少预览 ID")
+        res = self.task_store.get_inbox_preview_items(
+            safe_id,
+            offset=offset,
+            limit=limit,
+            status_filter=status_filter,
+        )
+        if not res.get("found"):
+            raise ValueError("未找到对应预览明细，请重新生成预览")
+        saved = self.task_store.get_preview("inbox")
+        res["stale"] = bool(
+            saved is None or saved.get("stale") or saved.get("preview_id") != safe_id
+        )
+        return res
 
     def execute_inbox(
         self,
@@ -1801,6 +2028,11 @@ class PeachService:
         if saved is None or saved.get("stale") or saved.get("preview_id") != preview_id:
             raise PreviewChanged("待整理预览已过期或发生变化，请重新预览")
 
+        current_draft = self.task_store.get_inbox_draft()
+        saved_rev = (saved.get("options") or {}).get("draft_revision")
+        if saved_rev is None or int(current_draft.get("revision") or 0) != int(saved_rev):
+            raise PreviewChanged("待整理草稿已变更，请重新生成预览后再执行")
+
         locked_entries = list(saved.get("items") or [])
         if not locked_entries:
             raise ValueError("当前预览没有可执行的视频")
@@ -1820,6 +2052,8 @@ class PeachService:
             plans: List[MovePlan] = []
             group_records: List[Dict[str, Any]] = []
             reserved_dsts: Set[Path] = set()
+            inbox_root = (lib_root / INBOX).resolve()
+            dir_comp_cache: Dict[Path, Tuple[Optional[Dict[str, Tuple[List[str], List[str], Optional[Path]]]], str]] = {}
             skipped_groups = 0
             verify_errors: List[str] = []
 
@@ -1858,6 +2092,37 @@ class PeachService:
                 if not video_dst.parent.resolve().is_relative_to(lib_root):
                     skipped_groups += 1
                     group_records.append({"item_id": iid, "status": "needs_review", "reason": "目标路径超出媒体库范围"})
+                    continue
+
+                # 按父目录一次性复核实时旁车归属，防止预览后新增字幕遗留或新转共用旁车被误动
+                parent_dir = video_src.parent
+                cached_dir = dir_comp_cache.get(parent_dir)
+                if cached_dir is None:
+                    try:
+                        _, _, live_map = _scan_dir_files(parent_dir, inbox_root)
+                        cached_dir = (live_map, "")
+                    except (OSError, ValueError) as exc:
+                        cached_dir = (None, f"复核目录旁车失败：{exc}")
+                    dir_comp_cache[parent_dir] = cached_dir
+                live_map, live_dir_err = cached_dir
+                if live_dir_err or live_map is None:
+                    skipped_groups += 1
+                    msg = f"{rel_path}: {live_dir_err or '复核目录旁车失败'}"
+                    verify_errors.append(msg)
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": msg})
+                    continue
+                live_entry = live_map.get(rel_path)
+                expected_excl = {str(cp_entry.get("rel_path") or "") for cp_entry in (entry.get("companions") or []) if cp_entry.get("rel_path")}
+                expected_shared = {str(x) for x in (entry.get("shared_companions") or []) if x}
+                if (
+                    live_entry is None
+                    or set(live_entry[0]) != expected_excl
+                    or set(live_entry[1]) != expected_shared
+                ):
+                    skipped_groups += 1
+                    msg = f"{rel_path}: 配套文件自预览后已变化（新增或转为共用），已整组暂缓，请刷新后重新预览"
+                    verify_errors.append(msg)
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": msg})
                     continue
 
                 comp_tuples: List[Tuple[Path, Path, int, int]] = []
@@ -1981,21 +2246,12 @@ class PeachService:
                     gr["status"] = "failed"
                     failed_groups += 1
 
-            # 从待整理快照和草稿中移除已移出条目，避免再次误勾选
+            # 从待整理快照、当前草稿和草稿撤销历史中移除已移出条目，防止同名新文件被撤销误选中
             if moved_item_ids:
                 moved_set = set(moved_item_ids)
                 self.task_store.remove_inbox_items(moved_item_ids)
-                cur_draft = self.task_store.get_inbox_draft()
-                cur_draft["selected_items"] = [x for x in (cur_draft.get("selected_items") or []) if str(x) not in moved_set]
-                cur_draft["excluded_items"] = [x for x in (cur_draft.get("excluded_items") or []) if str(x) not in moved_set]
-                cur_draft["deferred_items"] = [x for x in (cur_draft.get("deferred_items") or []) if str(x) not in moved_set]
-                ov = dict(cur_draft.get("item_overrides") or {})
-                for mid in moved_set:
-                    ov.pop(mid, None)
-                cur_draft["item_overrides"] = ov
-                if not cur_draft["selected_items"]:
-                    cur_draft["selected_groups"] = []
-                self.task_store.save_inbox_draft(cur_draft)
+                _, _, _, remaining_items = self.task_store.load_inbox_snapshot()
+                _prune_stale_inbox_draft(self.task_store, moved_set, remaining_items)
 
             self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "inbox"])
             all_errors = verify_errors + exec_errors

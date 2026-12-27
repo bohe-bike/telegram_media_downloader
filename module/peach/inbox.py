@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from uuid import uuid4
 
 from .classifier import (
     ANIMATION,
@@ -242,6 +243,391 @@ def _extract_nickname_prefix(stem: str, account: str) -> str:
     return prefix
 
 
+def _scan_dir_files(
+    parent: Path,
+    inbox_root: Path,
+) -> Tuple[List[Path], Counter[str], Dict[str, Tuple[List[str], List[str], Optional[Path]]]]:
+    """只读枚举单个目录内的普通文件并计算专属/共用旁车映射。
+
+    返回 ``(videos, stem_counts, {rel_path: (exclusive_rels, shared_rels, nfo_path)})``。
+    """
+    if parent.is_symlink():
+        raise ValueError("拒绝访问符号链接目录")
+    resolved_parent = parent.resolve(strict=True)
+    resolved_inbox = inbox_root.resolve()
+    if resolved_parent != parent.resolve() or not resolved_parent.is_relative_to(resolved_inbox):
+        raise ValueError("目录超出待整理范围")
+    files: List[Path] = []
+    for name in sorted(os.listdir(resolved_parent)):
+        if name.startswith("."):
+            continue
+        cand = resolved_parent / name
+        try:
+            st = cand.stat(follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if cand.resolve(strict=True) != cand:
+                continue
+        except OSError:
+            continue
+        files.append(cand)
+
+    videos = [f for f in files if f.suffix.lower() in VIDEO_EXTS]
+    if not videos:
+        return [], Counter(), {}
+    non_videos = [f for f in files if f.suffix.lower() not in VIDEO_EXTS]
+    stem_counts = Counter(v.stem.lower() for v in videos)
+    comp_map = index_companions(videos, non_videos)
+
+    comp_claimants: Dict[Path, List[str]] = defaultdict(list)
+    for v in videos:
+        for cp in comp_map.get(v.stem.lower(), []):
+            comp_claimants[cp].append(v.name)
+
+    out: Dict[str, Tuple[List[str], List[str], Optional[Path]]] = {}
+    for video in videos:
+        rel_path = str(video.relative_to(resolved_inbox)).replace("\\", "/")
+        all_comps = comp_map.get(video.stem.lower(), [])
+        exclusive_comps: List[str] = []
+        shared_comps: List[str] = []
+        nfo_path: Optional[Path] = None
+        for cp in all_comps:
+            cp_rel = str(cp.relative_to(resolved_inbox)).replace("\\", "/")
+            if stem_counts[video.stem.lower()] > 1 or len(comp_claimants.get(cp, ())) > 1:
+                shared_comps.append(cp_rel)
+            else:
+                exclusive_comps.append(cp_rel)
+            if nfo_path is None and cp.suffix.lower() == ".nfo" and cp.stem.lower() == video.stem.lower():
+                nfo_path = cp
+        out[rel_path] = (exclusive_comps, shared_comps, nfo_path)
+    return videos, stem_counts, out
+
+
+def _build_inbox_item_record(
+    video: Path,
+    inbox_root: Path,
+    *,
+    parent_rel: str,
+    stem_counts: Counter[str],
+    exclusive_comps: List[str],
+    shared_comps: List[str],
+    nfo_path: Optional[Path],
+    prev: Optional[Dict[str, Any]],
+    archive_meta: Dict[str, Dict[str, Any]],
+    file_index: Any,
+    progress: ScanProgress,
+    force_full: bool,
+    stats: Dict[str, Any],
+) -> Dict[str, Any]:
+    rel_path = str(video.relative_to(inbox_root)).replace("\\", "/")
+    item_id = anonymous_item_id(rel_path)
+    is_loose = parent_rel == "."
+    v_st = video.stat(follow_symlinks=False)
+    if shared_comps:
+        stats["shared_companion_items"] += 1
+
+    nfo_sig = ""
+    if nfo_path is not None:
+        try:
+            nst = nfo_path.stat(follow_symlinks=False)
+            nfo_sig = f"{nst.st_dev}:{nst.st_ino}:{nst.st_size}:{nst.st_mtime_ns}"
+        except OSError:
+            nfo_sig = ""
+
+    if (
+        not force_full
+        and prev is not None
+        and str(prev.get("dev")) == str(v_st.st_dev)
+        and str(prev.get("ino")) == str(v_st.st_ino)
+        and int(prev.get("size") or 0) == int(v_st.st_size)
+        and int(prev.get("mtime_ns") or 0) == int(v_st.st_mtime_ns)
+        and list(prev.get("companions") or []) == exclusive_comps
+        and list(prev.get("shared_companions") or []) == shared_comps
+        and str((prev.get("nfo") or {}).get("_sig") or "") == nfo_sig
+    ):
+        reused = dict(prev)
+        reused["item_id"] = item_id
+        stats["reused_items"] += 1
+        if nfo_path is not None:
+            stats["nfo_cache_hits"] += 1
+        if reused.get("is_conflict"):
+            stats["conflict_items"] += 1
+        if is_loose:
+            stats["loose_videos"] += 1
+        return reused
+
+    stats["changed_items"] += 1
+    nfo_data: Dict[str, Any] = {"title": "", "actors": [], "tags": [], "num": "", "error": "", "_sig": nfo_sig}
+    if nfo_path is not None:
+        parsed_nfo, hit = read_nfo_clues(nfo_path, file_index=file_index, progress=progress)
+        nfo_data.update(parsed_nfo)
+        nfo_data["_sig"] = nfo_sig
+        if hit:
+            stats["nfo_cache_hits"] += 1
+        else:
+            stats["nfo_parsed"] += 1
+
+    raw_meta = archive_meta.get(str(video))
+    meta: Optional[Dict[str, Any]] = None
+    if raw_meta:
+        m_dev = str(raw_meta.get("dst_dev") or "")
+        m_ino = str(raw_meta.get("dst_ino") or "")
+        m_size = raw_meta.get("dst_size")
+        m_mtime = raw_meta.get("dst_mtime_ns")
+        has_identity = bool(m_dev or m_ino or m_size or m_mtime)
+        if has_identity:
+            if (
+                m_dev == str(v_st.st_dev)
+                and m_ino == str(v_st.st_ino)
+                and int(m_size or 0) == int(v_st.st_size)
+                and int(m_mtime or 0) == int(v_st.st_mtime_ns)
+            ):
+                meta = raw_meta
+        else:
+            meta = raw_meta
+    source_hint = {
+        "source_tag": str(meta.get("source_tag") or "") if meta else "",
+        "channel_folder": str(meta.get("channel_folder") or "") if meta else "",
+        "source_name": str(meta.get("source_name") or "") if meta else "",
+        "extra_hint": str(meta.get("extra_hint") or "") if meta else "",
+        "manual_override": bool(meta.get("manual_override")) if meta else False,
+    }
+    rel_parts = tuple(video.relative_to(inbox_root).parts)
+    accounts, platform_hint, account_notes = extract_account_clues(video.stem, rel_parts, meta)
+    extra_dirs = rel_parts[:-1]
+    if meta:
+        extra_dirs += tuple(
+            d for d in (
+                source_hint["source_tag"],
+                source_hint["channel_folder"],
+                source_hint["source_name"],
+            ) if d
+        )
+    vt = video_type(
+        video.stem,
+        extra_dirs,
+        archived_category=INBOX,
+        extra_hint=source_hint["extra_hint"],
+    )
+    collection_key = ""
+    if not is_generic_filename(video.stem):
+        collection_key = normalize_collection_name(video.stem)
+
+    conflict_reasons: List[str] = []
+    vt_reason = str(vt.reason or "")
+    if vt.review and (
+        "多个番号" in vt_reason
+        or "冲突" in vt_reason
+        or "待核对" in vt_reason
+        or (vt_reason and "缺少明确的类型线索" not in vt_reason)
+    ):
+        conflict_reasons.append(vt_reason or "存在多番号或分类冲突")
+    if len(accounts) > 1:
+        conflict_reasons.append("检测到多个候选 @账号")
+    if stem_counts[video.stem.lower()] > 1:
+        conflict_reasons.append("同目录存在同名不同格式视频")
+    if shared_comps:
+        conflict_reasons.append("存在归属不明/共用的旁车文件")
+    if nfo_data.get("error"):
+        conflict_reasons.append(str(nfo_data["error"]))
+    if vt.code and vt.category == SCRAPABLE and is_generic_filename(video.stem):
+        conflict_reasons.append("文件名疑似流水号，疑似误识别番号")
+
+    is_conflict = bool(conflict_reasons)
+    if is_conflict:
+        stats["conflict_items"] += 1
+    if is_loose:
+        stats["loose_videos"] += 1
+
+    return {
+        "item_id": item_id,
+        "rel_path": rel_path,
+        "parent_rel": parent_rel,
+        "filename": video.name,
+        "dev": str(v_st.st_dev),
+        "ino": str(v_st.st_ino),
+        "size": int(v_st.st_size),
+        "mtime_ns": int(v_st.st_mtime_ns),
+        "companions": exclusive_comps,
+        "shared_companions": shared_comps,
+        "accounts": accounts,
+        "platform_hint": platform_hint,
+        "account_notes": account_notes,
+        "collection_key": collection_key,
+        "actors": list(nfo_data.get("actors") or []),
+        "nfo": nfo_data,
+        "nfo_error": str(nfo_data.get("error") or ""),
+        "classifier_category": vt.category,
+        "classifier_reason": vt.reason,
+        "detected_code": vt.code,
+        "source_hint": source_hint,
+        "conflict_reason": "；".join(conflict_reasons),
+        "is_conflict": is_conflict,
+        "is_loose": is_loose,
+        "is_generic": is_generic_filename(video.stem),
+    }
+
+
+def _load_archive_meta_map(task_store: Any) -> Dict[str, Dict[str, Any]]:
+    archive_meta: Dict[str, Dict[str, Any]] = {}
+    if task_store is not None and hasattr(task_store, "list_archive_metadata"):
+        try:
+            raw_meta = task_store.list_archive_metadata() or {}
+            for k, v in raw_meta.items():
+                try:
+                    archive_meta[str(Path(k).resolve())] = v
+                except OSError:
+                    archive_meta[str(k)] = v
+        except Exception:
+            archive_meta = {}
+    return archive_meta
+
+
+def rescan_inbox_dirs(
+    library_root: Path,
+    parent_rels: Set[str],
+    *,
+    file_index: Any = None,
+    task_store: Any = None,
+) -> int:
+    """仅增量刷新回滚涉及的 ``04_待整理_Inbox`` 子目录，避免同步全量遍历大库。"""
+    if task_store is None or not hasattr(task_store, "upsert_inbox_parent_items"):
+        return 0
+    lib_root = library_root.resolve()
+    inbox_root = (lib_root / INBOX).resolve()
+    if not inbox_root.is_dir() or inbox_root.is_symlink():
+        return 0
+    prev_items_by_rel: Dict[str, Dict[str, Any]] = {}
+    if hasattr(task_store, "load_inbox_snapshot"):
+        try:
+            _, _, _, prev_list = task_store.load_inbox_snapshot()
+            for row in prev_list:
+                prev_items_by_rel[str(row["rel_path"])] = row
+        except Exception:
+            prev_items_by_rel = {}
+    archive_meta = _load_archive_meta_map(task_store)
+    progress = ScanProgress()
+    dummy_stats: Dict[str, Any] = {
+        "reused_items": 0,
+        "changed_items": 0,
+        "nfo_parsed": 0,
+        "nfo_cache_hits": 0,
+        "conflict_items": 0,
+        "shared_companion_items": 0,
+        "loose_videos": 0,
+    }
+    updated_dirs = 0
+    for raw_rel in sorted(parent_rels):
+        norm_rel = _sanitize_rel_dir(raw_rel)
+        parent_key = norm_rel if norm_rel else "."
+        if parent_key == ".":
+            parent_dir = inbox_root
+        else:
+            cand = inbox_root / parent_key
+            if not cand.is_dir() or cand.is_symlink():
+                task_store.upsert_inbox_parent_items(parent_key, [])
+                updated_dirs += 1
+                continue
+            parent_dir = cand
+        try:
+            videos, stem_counts, comp_by_rel = _scan_dir_files(parent_dir, inbox_root)
+        except (OSError, ValueError):
+            continue
+        new_items: List[Dict[str, Any]] = []
+        for video in videos:
+            rel_path = str(video.relative_to(inbox_root)).replace("\\", "/")
+            exclusive_comps, shared_comps, nfo_path = comp_by_rel[rel_path]
+            new_items.append(
+                _build_inbox_item_record(
+                    video,
+                    inbox_root,
+                    parent_rel=parent_key,
+                    stem_counts=stem_counts,
+                    exclusive_comps=exclusive_comps,
+                    shared_comps=shared_comps,
+                    nfo_path=nfo_path,
+                    prev=prev_items_by_rel.get(rel_path),
+                    archive_meta=archive_meta,
+                    file_index=file_index,
+                    progress=progress,
+                    force_full=False,
+                    stats=dummy_stats,
+                )
+            )
+        task_store.upsert_inbox_parent_items(parent_key, new_items)
+        updated_dirs += 1
+    return updated_dirs
+
+
+def _prune_stale_inbox_draft(
+    task_store: Any,
+    stale_ids: Set[str],
+    cur_items: List[Dict[str, Any]],
+) -> int:
+    """从当前草稿与历史撤销栈中移除已删除/已替换（同路径不同身份）的旧条目决定。"""
+    if (
+        not stale_ids
+        or task_store is None
+        or not hasattr(task_store, "get_inbox_draft")
+        or not hasattr(task_store, "save_inbox_draft")
+    ):
+        return 0
+    draft = task_store.get_inbox_draft()
+    if not isinstance(draft, dict):
+        return 0
+
+    def _clean_snap(snap: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+        out = dict(snap)
+        removed = 0
+        sel_raw = [str(x) for x in (snap.get("selected_items") or []) if x]
+        sel_clean = [x for x in sel_raw if x not in stale_ids]
+        removed += len(sel_raw) - len(sel_clean)
+        excl_raw = [str(x) for x in (snap.get("excluded_items") or []) if x]
+        excl_clean = [x for x in excl_raw if x not in stale_ids]
+        removed += len(excl_raw) - len(excl_clean)
+        def_raw = [str(x) for x in (snap.get("deferred_items") or []) if x]
+        def_clean = [x for x in def_raw if x not in stale_ids]
+        removed += len(def_raw) - len(def_clean)
+        ov_raw = dict(snap.get("item_overrides") or {})
+        ov_clean = {str(k): v for k, v in ov_raw.items() if str(k) not in stale_ids}
+        removed += len(ov_raw) - len(ov_clean)
+        sel_set = set(sel_clean)
+        excl_set = set(excl_clean)
+        def_set = set(def_clean)
+        groups_raw = [str(g) for g in (snap.get("selected_groups") or []) if g]
+        groups_clean: List[str] = []
+        for gk in dict.fromkeys(groups_raw):
+            full_ids = resolve_group_item_ids(cur_items, gk) - excl_set - def_set
+            if full_ids and full_ids.issubset(sel_set):
+                groups_clean.append(gk)
+        if len(groups_clean) != len(groups_raw):
+            removed += max(0, len(groups_raw) - len(groups_clean))
+        out["selected_items"] = sel_clean
+        out["excluded_items"] = excl_clean
+        out["deferred_items"] = def_clean
+        out["item_overrides"] = ov_clean
+        out["selected_groups"] = groups_clean
+        return out, removed
+
+    cleaned_draft, top_removed = _clean_snap(draft)
+    history_raw = list(draft.get("history") or [])
+    cleaned_history: List[Dict[str, Any]] = []
+    hist_removed = 0
+    for entry in history_raw:
+        if not isinstance(entry, dict):
+            continue
+        c_entry, r_cnt = _clean_snap(entry)
+        hist_removed += r_cnt
+        cleaned_history.append(c_entry)
+    if top_removed == 0 and hist_removed == 0:
+        return 0
+    cleaned_draft["history"] = cleaned_history
+    task_store.save_inbox_draft(cleaned_draft)
+    if hasattr(task_store, "mark_stale"):
+        task_store.mark_stale(["inbox"])
+    return top_removed
+
+
 def scan_inbox(
     library_root: Path,
     *,
@@ -263,249 +649,102 @@ def scan_inbox(
         "reused_items": 0,
         "changed_items": 0,
         "removed_items": 0,
+        "invalidated_draft_items": 0,
         "nfo_parsed": 0,
         "nfo_cache_hits": 0,
         "video_hash_bytes": 0,
         "conflict_items": 0,
         "shared_companion_items": 0,
+        "needs_rescan": False,
         "elapsed_ms": 0,
     }
-    if not inbox_root.is_dir() or inbox_root.is_symlink():
-        version = int(time.time() * 1000)
-        if task_store is not None and hasattr(task_store, "save_inbox_snapshot"):
-            task_store.save_inbox_snapshot(version, [], stats)
-        return {"version": version, "stats": stats, "items": []}
-
-    prev_items_by_rel: Dict[str, Dict[str, Any]] = {}
-    if not force_full and task_store is not None and hasattr(task_store, "load_inbox_snapshot"):
+    prior_snapshot_by_rel: Dict[str, Dict[str, Any]] = {}
+    if task_store is not None and hasattr(task_store, "load_inbox_snapshot"):
         try:
             _, _, _, prev_list = task_store.load_inbox_snapshot()
             for row in prev_list:
-                prev_items_by_rel[str(row["rel_path"])] = row
+                prior_snapshot_by_rel[str(row["rel_path"])] = row
         except Exception:
-            prev_items_by_rel = {}
+            prior_snapshot_by_rel = {}
 
-    archive_meta: Dict[str, Dict[str, Any]] = {}
-    if task_store is not None and hasattr(task_store, "list_archive_metadata"):
-        try:
-            raw_meta = task_store.list_archive_metadata() or {}
-            for k, v in raw_meta.items():
-                try:
-                    archive_meta[str(Path(k).resolve())] = v
-                except OSError:
-                    archive_meta[str(k)] = v
-        except Exception:
-            archive_meta = {}
+    if not inbox_root.is_dir() or inbox_root.is_symlink():
+        stale_ids = {str(r["item_id"]) for r in prior_snapshot_by_rel.values() if r.get("item_id")}
+        stats["removed_items"] = len(prior_snapshot_by_rel)
+        version = int(time.time() * 1000)
+        if task_store is not None and hasattr(task_store, "save_inbox_snapshot"):
+            task_store.save_inbox_snapshot(version, [], stats)
+        stats["invalidated_draft_items"] = _prune_stale_inbox_draft(task_store, stale_ids, [])
+        return {"version": version, "stats": stats, "items": []}
 
+    prev_items_by_rel: Dict[str, Dict[str, Any]] = {} if force_full else prior_snapshot_by_rel
+
+    archive_meta = _load_archive_meta_map(task_store)
     items: List[Dict[str, Any]] = []
     seen_rels: Set[str] = set()
 
-    for dirpath, dirnames, filenames in os.walk(inbox_root, followlinks=False):
+    for dirpath, dirnames, _filenames in os.walk(inbox_root, followlinks=False):
         progress.check_cancelled()
         dirnames[:] = sorted(
             d for d in dirnames
             if not d.startswith(".") and d.lower() not in _IGNORE_DIR_NAMES
         )
         parent = Path(dirpath)
-        if parent.is_symlink():
-            dirnames[:] = []
-            continue
         try:
-            if parent.resolve(strict=True) != parent:
-                dirnames[:] = []
-                continue
-        except OSError:
+            videos, stem_counts, comp_by_rel = _scan_dir_files(parent, inbox_root)
+        except (OSError, ValueError):
             dirnames[:] = []
             continue
         stats["scanned_dirs"] += 1
         progress.directories += 1
-
-        files: List[Path] = []
-        for name in sorted(filenames):
-            if name.startswith("."):
-                continue
-            cand = parent / name
-            try:
-                st = cand.stat(follow_symlinks=False)
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                if cand.resolve(strict=True) != cand:
-                    continue
-            except OSError:
-                continue
-            files.append(cand)
-
-        videos = [f for f in files if f.suffix.lower() in VIDEO_EXTS]
         if not videos:
             continue
-        non_videos = [f for f in files if f.suffix.lower() not in VIDEO_EXTS]
-        stem_counts = Counter(v.stem.lower() for v in videos)
-        comp_map = index_companions(videos, non_videos)
-
-        # 检测被多个主视频共同认领的旁车文件（同名多格式等情况）
-        comp_claimants: Dict[Path, List[str]] = defaultdict(list)
-        for v in videos:
-            for cp in comp_map.get(v.stem.lower(), []):
-                comp_claimants[cp].append(v.name)
 
         rel_parent_path = parent.relative_to(inbox_root)
         parent_rel = "." if not rel_parent_path.parts else str(rel_parent_path).replace("\\", "/")
-        is_loose = parent_rel == "."
 
         for video in videos:
             progress.check_cancelled()
             progress.files += 1
             rel_path = str(video.relative_to(inbox_root)).replace("\\", "/")
             seen_rels.add(rel_path)
-            item_id = anonymous_item_id(rel_path)
-            v_st = video.stat(follow_symlinks=False)
-
-            all_comps = comp_map.get(video.stem.lower(), [])
-            exclusive_comps: List[str] = []
-            shared_comps: List[str] = []
-            for cp in all_comps:
-                cp_rel = str(cp.relative_to(inbox_root)).replace("\\", "/")
-                if stem_counts[video.stem.lower()] > 1 or len(comp_claimants.get(cp, ())) > 1:
-                    shared_comps.append(cp_rel)
-                else:
-                    exclusive_comps.append(cp_rel)
-            if shared_comps:
-                stats["shared_companion_items"] += 1
-
-            # 检查同名 NFO 文件状态（用于判断能否直接复用缓存）
-            nfo_path: Optional[Path] = None
-            for cp in all_comps:
-                if cp.suffix.lower() == ".nfo" and cp.stem.lower() == video.stem.lower():
-                    nfo_path = cp
-                    break
-            nfo_sig = ""
-            if nfo_path is not None:
-                try:
-                    nst = nfo_path.stat(follow_symlinks=False)
-                    nfo_sig = f"{nst.st_dev}:{nst.st_ino}:{nst.st_size}:{nst.st_mtime_ns}"
-                except OSError:
-                    nfo_sig = ""
-
-            prev = prev_items_by_rel.get(rel_path)
-            if (
-                not force_full
-                and prev is not None
-                and str(prev.get("dev")) == str(v_st.st_dev)
-                and str(prev.get("ino")) == str(v_st.st_ino)
-                and int(prev.get("size") or 0) == int(v_st.st_size)
-                and int(prev.get("mtime_ns") or 0) == int(v_st.st_mtime_ns)
-                and list(prev.get("companions") or []) == exclusive_comps
-                and list(prev.get("shared_companions") or []) == shared_comps
-                and str((prev.get("nfo") or {}).get("_sig") or "") == nfo_sig
-            ):
-                reused = dict(prev)
-                reused["item_id"] = item_id
-                items.append(reused)
-                stats["reused_items"] += 1
-                if nfo_path is not None:
-                    stats["nfo_cache_hits"] += 1
-                if reused.get("is_conflict"):
-                    stats["conflict_items"] += 1
-                if is_loose:
-                    stats["loose_videos"] += 1
-                continue
-
-            stats["changed_items"] += 1
-            nfo_data: Dict[str, Any] = {"title": "", "actors": [], "tags": [], "num": "", "error": "", "_sig": nfo_sig}
-            if nfo_path is not None:
-                parsed_nfo, hit = read_nfo_clues(nfo_path, file_index=file_index, progress=progress)
-                nfo_data.update(parsed_nfo)
-                nfo_data["_sig"] = nfo_sig
-                if hit:
-                    stats["nfo_cache_hits"] += 1
-                else:
-                    stats["nfo_parsed"] += 1
-
-            meta = archive_meta.get(str(video))
-            source_hint = {
-                "source_tag": str(meta.get("source_tag") or "") if meta else "",
-                "channel_folder": str(meta.get("channel_folder") or "") if meta else "",
-                "source_name": str(meta.get("source_name") or "") if meta else "",
-                "extra_hint": str(meta.get("extra_hint") or "") if meta else "",
-                "manual_override": bool(meta.get("manual_override")) if meta else False,
-            }
-            rel_parts = tuple(video.relative_to(inbox_root).parts)
-            accounts, platform_hint, account_notes = extract_account_clues(video.stem, rel_parts, meta)
-            extra_dirs = rel_parts[:-1]
-            if meta:
-                extra_dirs += tuple(
-                    d for d in (
-                        source_hint["source_tag"],
-                        source_hint["channel_folder"],
-                        source_hint["source_name"],
-                    ) if d
+            exclusive_comps, shared_comps, nfo_path = comp_by_rel[rel_path]
+            items.append(
+                _build_inbox_item_record(
+                    video,
+                    inbox_root,
+                    parent_rel=parent_rel,
+                    stem_counts=stem_counts,
+                    exclusive_comps=exclusive_comps,
+                    shared_comps=shared_comps,
+                    nfo_path=nfo_path,
+                    prev=prev_items_by_rel.get(rel_path),
+                    archive_meta=archive_meta,
+                    file_index=file_index,
+                    progress=progress,
+                    force_full=force_full,
+                    stats=stats,
                 )
-            vt = video_type(
-                video.stem,
-                extra_dirs,
-                archived_category=INBOX,
-                extra_hint=source_hint["extra_hint"],
             )
-            collection_key = ""
-            if not is_generic_filename(video.stem):
-                collection_key = normalize_collection_name(video.stem)
 
-            conflict_reasons: List[str] = []
-            vt_reason = str(vt.reason or "")
-            if vt.review and (
-                "多个番号" in vt_reason
-                or "冲突" in vt_reason
-                or "待核对" in vt_reason
-                or (vt_reason and "缺少明确的类型线索" not in vt_reason)
-            ):
-                conflict_reasons.append(vt_reason or "存在多番号或分类冲突")
-            if len(accounts) > 1:
-                conflict_reasons.append("检测到多个候选 @账号")
-            if stem_counts[video.stem.lower()] > 1:
-                conflict_reasons.append("同目录存在同名不同格式视频")
-            if shared_comps:
-                conflict_reasons.append("存在归属不明/共用的旁车文件")
-            if nfo_data.get("error"):
-                conflict_reasons.append(str(nfo_data["error"]))
-            if vt.code and vt.category == SCRAPABLE and is_generic_filename(video.stem):
-                conflict_reasons.append("文件名疑似流水号，疑似误识别番号")
-
-            is_conflict = bool(conflict_reasons)
-            if is_conflict:
-                stats["conflict_items"] += 1
-            if is_loose:
-                stats["loose_videos"] += 1
-
-            items.append({
-                "item_id": item_id,
-                "rel_path": rel_path,
-                "parent_rel": parent_rel,
-                "filename": video.name,
-                "dev": str(v_st.st_dev),
-                "ino": str(v_st.st_ino),
-                "size": int(v_st.st_size),
-                "mtime_ns": int(v_st.st_mtime_ns),
-                "companions": exclusive_comps,
-                "shared_companions": shared_comps,
-                "accounts": accounts,
-                "platform_hint": platform_hint,
-                "account_notes": account_notes,
-                "collection_key": collection_key,
-                "actors": list(nfo_data.get("actors") or []),
-                "nfo": nfo_data,
-                "nfo_error": str(nfo_data.get("error") or ""),
-                "classifier_category": vt.category,
-                "classifier_reason": vt.reason,
-                "detected_code": vt.code,
-                "source_hint": source_hint,
-                "conflict_reason": "；".join(conflict_reasons),
-                "is_conflict": is_conflict,
-                "is_loose": is_loose,
-                "is_generic": is_generic_filename(video.stem),
-            })
+    cur_by_rel = {str(it["rel_path"]): it for it in items}
+    stale_ids: Set[str] = set()
+    for rel_path, prev_it in prior_snapshot_by_rel.items():
+        iid = str(prev_it.get("item_id") or "")
+        if not iid:
+            continue
+        cur_it = cur_by_rel.get(rel_path)
+        if (
+            cur_it is None
+            or str(cur_it.get("dev")) != str(prev_it.get("dev"))
+            or str(cur_it.get("ino")) != str(prev_it.get("ino"))
+            or int(cur_it.get("size") or 0) != int(prev_it.get("size") or 0)
+            or int(cur_it.get("mtime_ns") or 0) != int(prev_it.get("mtime_ns") or 0)
+        ):
+            stale_ids.add(iid)
 
     stats["total_videos"] = len(items)
-    stats["removed_items"] = max(0, len(set(prev_items_by_rel.keys()) - seen_rels))
+    stats["removed_items"] = max(0, len(set(prior_snapshot_by_rel.keys()) - seen_rels))
+    stats["invalidated_draft_items"] = _prune_stale_inbox_draft(task_store, stale_ids, items)
     stats["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
 
     version = int(time.time() * 1000)
@@ -614,12 +853,42 @@ def view_for_group_key(group_key: str) -> str:
     return "dir"
 
 
-def resolve_group_item_ids(items: List[Dict[str, Any]], group_key: str) -> Set[str]:
+def resolve_group_item_ids(
+    items: List[Dict[str, Any]],
+    group_key: str,
+    *,
+    dir_filter: str = "",
+    status_filter: str = "",
+    excluded_items: Optional[Set[str]] = None,
+    deferred_items: Optional[Set[str]] = None,
+    selected_items: Optional[Set[str]] = None,
+) -> Set[str]:
     target_view = view_for_group_key(group_key)
+    norm_dir = "" if (not dir_filter or dir_filter == "all") else str(dir_filter).strip()
+    norm_status = str(status_filter or "").strip()
+    excl = excluded_items or set()
+    defr = deferred_items or set()
+    seld = selected_items or set()
     out: Set[str] = set()
     for it in items:
-        if _group_key_for_item(it, target_view)[0] == group_key:
-            out.add(str(it["item_id"]))
+        if _group_key_for_item(it, target_view)[0] != group_key:
+            continue
+        top = _top_dir_of(str(it.get("parent_rel") or "."))
+        if norm_dir and top != norm_dir:
+            continue
+        iid = str(it["item_id"])
+        is_def = iid in defr
+        is_conf = bool(it.get("is_conflict"))
+        is_sel = iid in seld and iid not in excl and not is_def
+        if norm_status == "conflict" and not is_conf:
+            continue
+        if norm_status == "deferred" and not is_def:
+            continue
+        if norm_status == "pending" and is_def:
+            continue
+        if norm_status == "selected" and not is_sel:
+            continue
+        out.add(iid)
     return out
 
 
@@ -669,6 +938,8 @@ def build_inbox_groups_payload(
 
     # 按视图先构建全量组以统计顶部四项数量（按主视频去重计数）
     buckets: Dict[str, Dict[str, Any]] = {}
+    total_group_counts: Counter[str] = Counter()
+    total_group_top_dirs: Dict[str, Set[str]] = defaultdict(set)
     selected_video_ids: Set[str] = set()
     conflict_video_ids: Set[str] = set()
     deferred_video_ids: Set[str] = set()
@@ -687,10 +958,12 @@ def build_inbox_groups_payload(
             conflict_video_ids.add(iid)
 
         g_key, g_label, g_reason = _group_key_for_item(it, safe_view)
+        top = _top_dir_of(str(it.get("parent_rel") or "."))
+        total_group_counts[g_key] += 1
+        total_group_top_dirs[g_key].add(top)
         if is_sel:
             selected_video_ids.add(iid)
 
-        top = _top_dir_of(str(it.get("parent_rel") or "."))
         if dir_filter and dir_filter != "all" and top != dir_filter:
             continue
         if status_filter == "conflict" and not is_conf:
@@ -749,17 +1022,31 @@ def build_inbox_groups_payload(
         if b["conflict_count"] > 0:
             notes.append(f"{b['conflict_count']} 部存在分类/账号/旁车冲突")
         top_cat = b["suggested_categories"].most_common(1)[0][0] if b["suggested_categories"] else INBOX
+        visible_count = len(g_items)
+        selectable_count = sum(
+            1
+            for it in g_items
+            if str(it["item_id"]) not in excluded_items and str(it["item_id"]) not in deferred_items
+        )
+        sel_count = b["selected_count"]
+        total_in_group = int(total_group_counts.get(g_key, visible_count))
+        cross_dir_cnt = len(total_group_top_dirs.get(g_key, set()))
+        is_group_checked = selectable_count > 0 and sel_count == selectable_count
         groups_out.append({
             "group_key": g_key,
             "label": b["label"],
             "reason": b["reason"],
-            "video_count": len(g_items),
+            "video_count": visible_count,
+            "selectable_count": selectable_count,
+            "total_video_count": total_in_group,
+            "cross_dir_count": cross_dir_cnt,
             "companion_count": b["companion_count"],
             "conflict_count": b["conflict_count"],
             "deferred_count": b["deferred_count"],
             "excluded_count": b["excluded_count"],
-            "selected_count": b["selected_count"],
-            "selected": g_key in selected_groups,
+            "selected_count": sel_count,
+            "partial_selected": sel_count > 0 and sel_count < selectable_count,
+            "selected": is_group_checked,
             "dirs": sorted(b["dirs"])[:8],
             "nicknames": sorted(b["nicknames"])[:6],
             "top_tags": [t for t, _ in b["tags"].most_common(5)],
@@ -791,6 +1078,7 @@ def build_inbox_groups_payload(
         "groups": groups_out,
         "draft": draft_data,
         "unknown_platform_dir": UNKNOWN_PLATFORM_DIR,
+        "needs_rescan": bool((stats or {}).get("needs_rescan")),
     }
 
 
@@ -856,6 +1144,7 @@ def build_inbox_move_plans(
     copy_videos = 0
     copy_files = 0
     copy_bytes = 0
+    dir_comp_cache: Dict[Path, Tuple[Optional[Dict[str, Tuple[List[str], List[str], Optional[Path]]]], str]] = {}
 
     for it in items:
         iid = str(it["item_id"])
@@ -868,7 +1157,7 @@ def build_inbox_move_plans(
         else:
             if iid in excluded_items or iid in deferred_items:
                 continue
-            if iid not in selected_item_ids and not has_override:
+            if iid not in selected_item_ids:
                 continue
         seen_ids.add(iid)
 
@@ -936,6 +1225,38 @@ def build_inbox_move_plans(
         ):
             base_row["status"] = "REVIEW"
             base_row["reason"] = "文件自上次扫描后已变化，请重新「检查变化」后再预览"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        # 按父目录一次性复核实时旁车归属，防止晚到字幕遗留或新转共用旁车被误抢占
+        parent_dir = video_path.parent
+        cached_dir = dir_comp_cache.get(parent_dir)
+        if cached_dir is None:
+            try:
+                _, _, live_map = _scan_dir_files(parent_dir, inbox_root)
+                cached_dir = (live_map, "")
+            except (OSError, ValueError) as exc:
+                cached_dir = (None, f"复核目录旁车失败：{exc}")
+            dir_comp_cache[parent_dir] = cached_dir
+        live_map, live_dir_err = cached_dir
+        if live_dir_err or live_map is None:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = live_dir_err or "复核目录旁车失败，请刷新后重试"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+        live_entry = live_map.get(str(it.get("rel_path") or ""))
+        if live_entry is None:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = "文件在复核时已不在原目录，请刷新待整理清单后重试"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+        live_excl, live_shared, _ = live_entry
+        if set(live_excl) != set(comps_rel) or set(live_shared) != set(shared_comps_rel):
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = "配套文件自上次扫描后已变化（新增或转为共用），已暂缓该组，请刷新后重新预览"
             skipped_videos += 1
             preview_rows.append(base_row)
             continue
@@ -1086,6 +1407,7 @@ def build_inbox_move_plans(
             "ino": str(v_st.st_ino),
             "size": int(v_st.st_size),
             "mtime_ns": int(v_st.st_mtime_ns),
+            "shared_companions": list(shared_comps_rel),
             "companions": [
                 {
                     "rel_path": str(cp.relative_to(inbox_root)).replace("\\", "/"),
@@ -1103,15 +1425,36 @@ def build_inbox_move_plans(
             "source_hint": src_hint_clean,
         })
 
-    # 将 conflict_policy、allow_conflicts 和锁定项数量纳入 preview_id
+    # 优先展示冲突/保留、改名、跨卷复制与跳过项，便于在大批次首页优先核对风险项
+    def _preview_sort_key(row: Dict[str, Any]) -> Tuple[int, str]:
+        st = str(row.get("status") or "")
+        if st == "REVIEW" or row.get("is_conflict"):
+            rank = 0
+        elif row.get("renamed"):
+            rank = 1
+        elif row.get("move_mode") == "copy":
+            rank = 2
+        elif st == "SKIPPED":
+            rank = 3
+        else:
+            rank = 4
+        return (rank, str(row.get("src_rel") or ""))
+
+    preview_rows.sort(key=_preview_sort_key)
+
+    # plan_digest 用于跨视图一致性校验；preview_id 每次预览独立签发，避免回滚后无法再次执行
     digest.update(f"policy={safe_policy};allow_conflicts={int(bool(allow_conflicts))};n={len(locked_entries)}".encode("utf-8"))
-    preview_id = f"inbox-{digest.hexdigest()}"
+    plan_digest = f"inbox-plan-{digest.hexdigest()}"
+    preview_id = f"inbox-{uuid4().hex}"
     summary: Dict[str, Any] = {
         "preview_id": preview_id,
+        "plan_digest": plan_digest,
         "view": safe_view,
         "conflict_policy": safe_policy,
         "allow_conflicts": bool(allow_conflicts),
         "video_count": len(preview_rows),
+        "total_items": len(preview_rows),
+        "page_size": 100,
         "planned_video_count": planned_videos,
         "skipped_video_count": skipped_videos,
         "companion_count": companion_total,
@@ -1133,8 +1476,24 @@ def build_inbox_move_plans(
         ),
         "items": preview_rows[:300],
         "truncated": len(preview_rows) > 300,
+        "_all_preview_rows": preview_rows,
     }
     return plans, summary, locked_entries
+
+
+def _sanitize_rel_dir(parent_rel: str) -> str:
+    raw = str(parent_rel or ".").replace("\\", "/").strip("/")
+    if not raw or raw == ".":
+        return ""
+    segs: List[str] = []
+    for part in raw.split("/"):
+        p = part.strip()
+        if not p or p in (".", ".."):
+            continue
+        safe = _sanitize_segment(p)
+        if safe and safe not in (".", ".."):
+            segs.append(safe)
+    return "/".join(segs)
 
 
 def suggest_target_rel_path(item: Dict[str, Any], choice: Dict[str, Any]) -> Tuple[str, str]:
@@ -1153,7 +1512,7 @@ def suggest_target_rel_path(item: Dict[str, Any], choice: Dict[str, Any]) -> Tup
     custom_name = _sanitize_segment(str(choice.get("folder_name") or "").strip())
     subcategory = str(choice.get("subcategory") or "").strip()
     parent_rel = str(item.get("parent_rel") or ".")
-    top_dir = _sanitize_segment(_top_dir_of(parent_rel)) if parent_rel != "." else ""
+    rel_coll = _sanitize_rel_dir(parent_rel)
 
     if category == SCRAPABLE:
         code = _sanitize_segment(str(item.get("detected_code") or custom_name or "").strip())
@@ -1161,8 +1520,8 @@ def suggest_target_rel_path(item: Dict[str, Any], choice: Dict[str, Any]) -> Tup
             folder = f"{SCRAPABLE}/{custom_name}" if custom_name else SCRAPABLE
         elif code:
             folder = f"{SCRAPABLE}/{code}"
-        elif top_dir:
-            folder = f"{SCRAPABLE}/{top_dir}"
+        elif rel_coll:
+            folder = f"{SCRAPABLE}/{rel_coll}"
         else:
             folder = SCRAPABLE
         return f"{folder}/{filename}", "可刮削影视（仅建议路径，保留原文件名）"
@@ -1180,7 +1539,7 @@ def suggest_target_rel_path(item: Dict[str, Any], choice: Dict[str, Any]) -> Tup
             if custom_name:
                 folder = f"{folder}/{custom_name}"
             return f"{folder}/{filename}", "直接归入社媒所选目录"
-        coll = custom_name or top_dir
+        coll = custom_name or rel_coll
         folder = f"{SOCIAL}/{base_source}/{coll}" if coll else f"{SOCIAL}/{base_source}"
         return f"{folder}/{filename}", "保留合集归入社媒目录"
 
@@ -1190,7 +1549,7 @@ def suggest_target_rel_path(item: Dict[str, Any], choice: Dict[str, Any]) -> Tup
     if sub:
         parts.append(sub)
     if mode != "direct":
-        coll = custom_name or top_dir
+        coll = custom_name or rel_coll
         if coll:
             parts.append(coll)
     elif custom_name:

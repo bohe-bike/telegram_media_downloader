@@ -323,6 +323,15 @@ class TaskStore:
                 """
             )
             conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inbox_preview_rows (
+                    preview_id TEXT PRIMARY KEY,
+                    rows_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_archive_metadata_orig ON archive_metadata(original_path)"
             )
 
@@ -1788,6 +1797,7 @@ class TaskStore:
     def get_inbox_draft(self) -> Dict[str, Any]:
         default: Dict[str, Any] = {
             "version": 0,
+            "revision": 0,
             "selected_groups": [],
             "selected_items": [],
             "excluded_items": [],
@@ -1812,6 +1822,7 @@ class TaskStore:
             if isinstance(parsed, dict):
                 default.update(parsed)
                 default["version"] = int(row["version"] or 0)
+                default["revision"] = int(default.get("revision") or 0)
                 default["updated_at"] = float(row["updated_at"] or 0.0)
         except ValueError:
             pass
@@ -1823,6 +1834,16 @@ class TaskStore:
         clean = dict(draft)
         clean["updated_at"] = now
         with self._lock, closing(self._connect()) as conn, conn:
+            prev_row = conn.execute("SELECT draft_json FROM inbox_draft WHERE id = 1").fetchone()
+            prev_rev = 0
+            if prev_row and prev_row["draft_json"]:
+                try:
+                    prev_parsed = json.loads(prev_row["draft_json"])
+                    if isinstance(prev_parsed, dict):
+                        prev_rev = int(prev_parsed.get("revision") or 0)
+                except ValueError:
+                    prev_rev = 0
+            clean["revision"] = max(prev_rev, int(clean.get("revision") or 0)) + 1
             conn.execute(
                 """
                 INSERT INTO inbox_draft(id, version, draft_json, updated_at)
@@ -1835,6 +1856,182 @@ class TaskStore:
                 (version, json.dumps(clean, ensure_ascii=False), now),
             )
         return clean
+
+    def upsert_inbox_parent_items(self, parent_rel: str, new_items: List[Dict[str, Any]]) -> None:
+        now = time.time()
+        norm_parent = str(parent_rel or ".").replace("\\", "/").strip("/") or "."
+        with self._lock, closing(self._connect()) as conn, conn:
+            meta_row = conn.execute("SELECT value_json FROM inbox_meta WHERE key = 'snapshot'").fetchone()
+            snap_version = int(now * 1000)
+            meta: Dict[str, Any] = {"version": snap_version, "stats": {}, "updated_at": now}
+            if meta_row and meta_row["value_json"]:
+                try:
+                    parsed = json.loads(meta_row["value_json"])
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                        snap_version = max(snap_version, int(meta.get("version") or 0) + 1)
+                except ValueError:
+                    pass
+            conn.execute("DELETE FROM inbox_items WHERE parent_rel = ?", (norm_parent,))
+            if new_items:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO inbox_items(
+                        item_id, version, rel_path, parent_rel, filename,
+                        dev, ino, size, mtime_ns, payload_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            str(it["item_id"]),
+                            int(snap_version),
+                            str(it["rel_path"]),
+                            str(it.get("parent_rel") or norm_parent),
+                            str(it.get("filename") or ""),
+                            str(it.get("dev") or ""),
+                            str(it.get("ino") or ""),
+                            int(it.get("size") or 0),
+                            int(it.get("mtime_ns") or 0),
+                            json.dumps(it, ensure_ascii=False),
+                            now,
+                        )
+                        for it in new_items
+                    ],
+                )
+            total_now = conn.execute("SELECT COUNT(*) FROM inbox_items").fetchone()[0]
+            loose_now = conn.execute("SELECT COUNT(*) FROM inbox_items WHERE parent_rel = '.'").fetchone()[0]
+            conflict_rows = conn.execute("SELECT payload_json FROM inbox_items").fetchall()
+            conflict_now = 0
+            for cr in conflict_rows:
+                try:
+                    if json.loads(cr["payload_json"]).get("is_conflict"):
+                        conflict_now += 1
+                except (ValueError, AttributeError):
+                    pass
+            stats = dict(meta.get("stats") or {})
+            stats["total_videos"] = int(total_now)
+            stats["loose_videos"] = int(loose_now)
+            stats["conflict_items"] = int(conflict_now)
+            stats["needs_rescan"] = False
+            meta["version"] = int(snap_version)
+            meta["stats"] = stats
+            meta["updated_at"] = now
+            conn.execute(
+                """
+                INSERT INTO inbox_meta(key, value_json, updated_at)
+                VALUES ('snapshot', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (json.dumps(meta, ensure_ascii=False), now),
+            )
+
+    def set_inbox_needs_rescan(self, needs_rescan: bool) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            meta_row = conn.execute("SELECT value_json FROM inbox_meta WHERE key = 'snapshot'").fetchone()
+            meta: Dict[str, Any] = {"version": 0, "stats": {}, "updated_at": now}
+            if meta_row and meta_row["value_json"]:
+                try:
+                    parsed = json.loads(meta_row["value_json"])
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except ValueError:
+                    pass
+            stats = dict(meta.get("stats") or {})
+            stats["needs_rescan"] = bool(needs_rescan)
+            meta["stats"] = stats
+            meta["updated_at"] = now
+            conn.execute(
+                """
+                INSERT INTO inbox_meta(key, value_json, updated_at)
+                VALUES ('snapshot', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (json.dumps(meta, ensure_ascii=False), now),
+            )
+
+    def save_inbox_preview_rows(
+        self,
+        preview_id: str,
+        rows: List[Dict[str, Any]],
+        *,
+        keep_latest: int = 10,
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO inbox_preview_rows(preview_id, rows_json, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(preview_id) DO UPDATE SET
+                    rows_json = excluded.rows_json,
+                    created_at = excluded.created_at
+                """,
+                (str(preview_id), json.dumps(rows, ensure_ascii=False), now),
+            )
+            if keep_latest > 0:
+                old_ids = conn.execute(
+                    "SELECT preview_id FROM inbox_preview_rows ORDER BY created_at DESC LIMIT -1 OFFSET ?",
+                    (int(keep_latest),),
+                ).fetchall()
+                for r in old_ids:
+                    conn.execute("DELETE FROM inbox_preview_rows WHERE preview_id = ?", (r["preview_id"],))
+
+    def get_inbox_preview_items(
+        self,
+        preview_id: str,
+        offset: int = 0,
+        limit: int = 100,
+        *,
+        status_filter: str = "",
+    ) -> Dict[str, Any]:
+        safe_offset = max(0, int(offset))
+        safe_limit = max(1, min(int(limit), 500))
+        sf = str(status_filter or "").strip().lower()
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT rows_json, created_at FROM inbox_preview_rows WHERE preview_id = ?",
+                (str(preview_id),),
+            ).fetchone()
+        if not row:
+            return {
+                "preview_id": str(preview_id),
+                "found": False,
+                "status": sf,
+                "total": 0,
+                "offset": safe_offset,
+                "limit": safe_limit,
+                "items": [],
+            }
+        try:
+            all_rows = json.loads(row["rows_json"] or "[]")
+            if not isinstance(all_rows, list):
+                all_rows = []
+        except ValueError:
+            all_rows = []
+        if sf in ("conflict", "review"):
+            filtered = [r for r in all_rows if r.get("status") == "REVIEW" or r.get("is_conflict")]
+        elif sf == "renamed":
+            filtered = [r for r in all_rows if r.get("renamed")]
+        elif sf == "copy":
+            filtered = [r for r in all_rows if r.get("status") == "PLANNED" and r.get("move_mode") == "copy"]
+        elif sf == "skipped":
+            filtered = [r for r in all_rows if r.get("status") == "SKIPPED"]
+        elif sf == "planned":
+            filtered = [r for r in all_rows if r.get("status") == "PLANNED"]
+        else:
+            filtered = all_rows
+        return {
+            "preview_id": str(preview_id),
+            "found": True,
+            "status": sf,
+            "total": len(filtered),
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "created_at": float(row["created_at"] or 0.0),
+            "items": filtered[safe_offset : safe_offset + safe_limit],
+        }
 
     def remove_inbox_items(self, item_ids: List[str]) -> None:
         if not item_ids:

@@ -283,9 +283,10 @@ class PeachInboxTests(unittest.TestCase):
             self.assertTrue(saved["draft"]["can_undo"])
             self.assertEqual(len(saved["draft"]["selected_items"]), 18)
 
-            # 模拟重启/刷新：新建 PeachService 实例，所有视图计数与预览 ID 一致
+            # 模拟重启/刷新：新建 PeachService 实例，所有视图计数与 plan_digest 一致，每次预览签发独立 preview_id
             svc2 = _make_service(lib, data_dir)
             preview_ids = set()
+            plan_digests = set()
             for v in VALID_VIEWS:
                 gp = svc2.get_inbox_groups(view=v)
                 self.assertEqual(gp["counts"]["selected"], 17, f"view={v}")
@@ -297,7 +298,9 @@ class PeachInboxTests(unittest.TestCase):
                 self.assertFalse(pv["read_only"])
                 self.assertTrue(pv["execution_enabled"])
                 preview_ids.add(pv["preview_id"])
-            self.assertEqual(len(preview_ids), 1)
+                plan_digests.add(pv["plan_digest"])
+            self.assertEqual(len(plan_digests), 1)
+            self.assertEqual(len(preview_ids), len(VALID_VIEWS))
 
             # 单片覆盖优先于组目标选择
             pv_rows = {r["item_id"]: r for r in svc2.preview_inbox({"view": "account"})["items"]}
@@ -709,6 +712,477 @@ class PeachInboxTests(unittest.TestCase):
             u_res = svc.run_undo_log(res["undo_log_name"])
             self.assertEqual(u_res["restored"], 2)
             self.assertEqual(u_res["failed"], 0)
+
+    def test_review_filter_account_group_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            a = _touch(inbox / "DL1" / "twitter" / "@alice (1).mp4", b"a")
+            b = _touch(inbox / "DL2" / "twitter" / "@alice (2).mp4", b"b")
+            svc = _make_service(lib, data_dir)
+            scan_res = svc.scan_inbox({}, ScanProgress())
+            ver = scan_res["version"]
+
+            gp_dl1 = svc.get_inbox_groups(view="account", dir_filter="DL1")
+            self.assertEqual(len(gp_dl1["groups"]), 1)
+            g = gp_dl1["groups"][0]
+            self.assertEqual(g["video_count"], 1)
+            self.assertEqual(g["total_video_count"], 2)
+            self.assertEqual(g["cross_dir_count"], 2)
+
+            # 按当前筛选勾选，仅冻结 DL1 中的 1 部，不能带出 DL2 的隐藏文件
+            svc.save_inbox_draft({
+                "version": ver,
+                "action": "select_group",
+                "group_key": g["group_key"],
+                "selected": True,
+                "dir_filter": "DL1",
+                "status_filter": "",
+            })
+            # 视图核对：DL1 已选、DL2 未选、全部目录显示部分选中
+            self.assertTrue(svc.get_inbox_groups(view="account", dir_filter="DL1")["groups"][0]["selected"])
+            self.assertFalse(svc.get_inbox_groups(view="account", dir_filter="DL2")["groups"][0]["selected"])
+            g_all = svc.get_inbox_groups(view="account")["groups"][0]
+            self.assertFalse(g_all["selected"])
+            self.assertTrue(g_all["partial_selected"])
+            self.assertEqual(g_all["selected_count"], 1)
+
+            pv = svc.preview_inbox({"view": "account"})
+            self.assertEqual(pv["planned_video_count"], 1)
+            res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="flt-1")
+            self.assertEqual(res["moved"], 1)
+            self.assertFalse(a.exists())
+            self.assertTrue(b.exists())
+
+            # 传 selected_groups + dir_filter 同样受筛选范围约束
+            svc.scan_inbox({}, ScanProgress())
+            with self.assertRaises(ValueError):
+                svc.save_inbox_draft({"version": ver - 1, "selected_groups": [g["group_key"]]})
+
+    def test_review_draft_change_invalidates_old_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            a = _touch(inbox / "a.mp4", b"video-a")
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            gk = svc.get_inbox_groups(view="dir")["groups"][0]["group_key"]
+            svc.save_inbox_draft({
+                "selected_groups": [gk],
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "", "subcategory": "", "folder_name": ""},
+            })
+            pv = svc.preview_inbox({"view": "dir"})
+            item_id = pv["items"][0]["item_id"]
+
+            # 另一会话排除该视频 -> 原预览必须被拒绝
+            svc.save_inbox_draft({"excluded_items": [item_id]})
+            with self.assertRaises(PreviewChanged):
+                svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="stale-excl")
+            self.assertTrue(a.exists())
+
+            # 即使撤销草稿恢复原选择，草稿修订号已推进，旧预览依然必须拒绝
+            svc.save_inbox_draft({"action": "undo"})
+            with self.assertRaises(PreviewChanged):
+                svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="stale-undo")
+            self.assertTrue(a.exists())
+
+            # 重新预览即可正常执行
+            pv2 = svc.preview_inbox({"view": "dir"})
+            self.assertNotEqual(pv2["preview_id"], pv["preview_id"])
+            res = svc.execute_inbox({"preview_id": pv2["preview_id"]}, ScanProgress(), task_id="fresh-1")
+            self.assertEqual(res["moved"], 1)
+            self.assertFalse(a.exists())
+
+    def test_review_undo_allows_reexecute_and_refreshes_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            a = _touch(inbox / "folder" / "a.mp4", b"video-a")
+            sub = _touch(inbox / "folder" / "a.zh.srt", b"sub-a")
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            gk = svc.get_inbox_groups(view="dir")["groups"][0]["group_key"]
+            svc.save_inbox_draft({
+                "selected_groups": [gk],
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "", "subcategory": "", "folder_name": ""},
+            })
+            pv1 = svc.preview_inbox({"view": "dir"})
+            r1 = svc.execute_inbox({"preview_id": pv1["preview_id"]}, ScanProgress(), task_id="exec-r1")
+            self.assertEqual(r1["moved"], 2)
+            self.assertTrue(svc.execute_inbox({"preview_id": pv1["preview_id"]}, ScanProgress(), task_id="exec-r1-dup").get("already_executed"))
+            self.assertEqual(svc.get_inbox_groups(view="dir")["counts"]["total"], 0)
+
+            u1 = svc.run_undo_log(r1["undo_log_name"])
+            self.assertEqual(u1["restored"], 2)
+            self.assertTrue(u1.get("inbox_refreshed"))
+            self.assertTrue(a.exists() and sub.exists())
+            # 回滚后无需手动重扫即可看到恢复的数量
+            gp_after = svc.get_inbox_groups(view="dir")
+            self.assertEqual(gp_after["counts"]["total"], 1)
+            self.assertFalse(gp_after["needs_rescan"])
+
+            # 重新勾选相同文件与去向，签发独立 preview_id，可再次执行并产生独立回滚日志
+            svc.save_inbox_draft({
+                "selected_groups": [gp_after["groups"][0]["group_key"]],
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "", "subcategory": "", "folder_name": ""},
+            })
+            pv2 = svc.preview_inbox({"view": "dir"})
+            self.assertNotEqual(pv2["preview_id"], pv1["preview_id"])
+            self.assertEqual(pv2["plan_digest"], pv1["plan_digest"])
+            r2 = svc.execute_inbox({"preview_id": pv2["preview_id"]}, ScanProgress(), task_id="exec-r2")
+            self.assertFalse(r2.get("already_executed"))
+            self.assertEqual(r2["moved"], 2)
+            self.assertNotEqual(r2["undo_log_name"], r1["undo_log_name"])
+            self.assertFalse(a.exists() or sub.exists())
+
+    def test_review_keep_collection_preserves_nested_subcollections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            # 两个不同合集下存在同名分集 1.mp4
+            _touch(inbox / "author" / "setA" / "1.mp4", b"setA-ep1")
+            _touch(inbox / "author" / "setB" / "1.mp4", b"setB-ep1")
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            gks = [g["group_key"] for g in svc.get_inbox_groups(view="dir")["groups"]]
+            svc.save_inbox_draft({
+                "selected_groups": gks,
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "", "subcategory": "", "folder_name": ""},
+            })
+            pv = svc.preview_inbox({"view": "dir", "conflict_policy": "skip"})
+            self.assertEqual(pv["planned_video_count"], 2)
+            dst_parents = sorted({Path(it["dst_rel"]).parent.as_posix() for it in pv["items"]})
+            self.assertEqual(
+                dst_parents,
+                [
+                    f"{SOCIAL}/{UNKNOWN_PLATFORM_DIR}/author/setA",
+                    f"{SOCIAL}/{UNKNOWN_PLATFORM_DIR}/author/setB",
+                ],
+            )
+            res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="nest-1")
+            self.assertEqual(res["moved"], 2)
+            self.assertEqual((lib / SOCIAL / UNKNOWN_PLATFORM_DIR / "author" / "setA" / "1.mp4").read_bytes(), b"setA-ep1")
+            self.assertEqual((lib / SOCIAL / UNKNOWN_PLATFORM_DIR / "author" / "setB" / "1.mp4").read_bytes(), b"setB-ep1")
+
+            # 动漫/3D 同样保留子合集；显式填写 folder_name 时才按用户意愿合并
+            _, _, _, items = svc.task_store.load_inbox_snapshot()
+            sample_item = {"parent_rel": "author/setA", "filename": "1.mp4", "platform_hint": "", "accounts": []}
+            dst_anim, _ = suggest_target_rel_path(
+                sample_item,
+                {"category": ANIMATION, "mode": "keep_collection", "subcategory": "3D", "folder_name": ""},
+            )
+            self.assertEqual(dst_anim, f"{ANIMATION}/3D/author/setA/1.mp4")
+            dst_merged, _ = suggest_target_rel_path(
+                sample_item,
+                {"category": SOCIAL, "mode": "keep_collection", "source": "", "folder_name": "merged_pack"},
+            )
+            self.assertEqual(dst_merged, f"{SOCIAL}/{UNKNOWN_PLATFORM_DIR}/merged_pack/1.mp4")
+
+    def test_review_late_subtitle_and_newly_shared_companion_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            a = _touch(inbox / "a.mp4", b"video-a")
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            gk = svc.get_inbox_groups(view="dir")["groups"][0]["group_key"]
+            svc.save_inbox_draft({
+                "selected_groups": [gk],
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "", "subcategory": "", "folder_name": ""},
+            })
+            pv = svc.preview_inbox({"view": "dir"})
+            # 预览后新增字幕，执行时必须整组暂缓，不让字幕遗留
+            sub = _touch(a.with_suffix(".zh.srt"), b"late-sub")
+            res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="late-sub-1")
+            self.assertEqual(res["succeeded_groups"], 0)
+            self.assertEqual(res["skipped_groups"], 1)
+            self.assertTrue(a.exists() and sub.exists())
+
+            # 扫描后新增字幕再生成预览，预览阶段也必须标记为 REVIEW 暂缓
+            b = _touch(inbox / "sub2" / "b.mp4", b"video-b")
+            _touch(inbox / "sub2" / "b.nfo", b"<movie><title>B</title></movie>")
+            svc.scan_inbox({}, ScanProgress())
+            svc.save_inbox_draft({"selected_groups": ["dir::sub2"]})
+            _touch(inbox / "sub2" / "b.mkv", b"video-b-dup")
+            pv2 = svc.preview_inbox({"view": "dir"})
+            self.assertEqual(pv2["planned_video_count"], 0)
+            self.assertEqual(pv2["items"][0]["status"], "REVIEW")
+            self.assertTrue(b.exists())
+
+    def test_review_large_batch_preview_pagination_and_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            for n in range(2020):
+                _touch(inbox / "clips" / f"sample ({n}).mp4", b"x")
+            # 1 个目标重名（rename）+ 2 个冲突（同 stem 共用旁车）
+            _touch(inbox / "clips" / "dup_name.mp4", b"new")
+            _touch(lib / SOCIAL / UNKNOWN_PLATFORM_DIR / "clips" / "dup_name.mp4", b"old")
+            _touch(inbox / "clips" / "shared.mp4", b"s1")
+            _touch(inbox / "clips" / "shared.mkv", b"s2")
+            _touch(inbox / "clips" / "shared.nfo", b"<shared/>")
+
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            gk = svc.get_inbox_groups(view="dir")["groups"][0]["group_key"]
+            svc.save_inbox_draft({
+                "selected_groups": [gk],
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "", "subcategory": "", "folder_name": ""},
+            })
+            pv = svc.preview_inbox({"view": "dir", "conflict_policy": "rename", "allow_conflicts": False})
+            self.assertEqual(pv["total_items"], 2023)
+            self.assertEqual(pv["planned_video_count"], 2021)
+            self.assertEqual(pv["skipped_video_count"], 2)
+            # 优先级排序：REVIEW 冲突项在前，随后 rename 项
+            self.assertEqual(pv["items"][0]["status"], "REVIEW")
+            self.assertEqual(pv["items"][1]["status"], "REVIEW")
+            self.assertTrue(pv["items"][2]["renamed"])
+
+            # 分页拉取全部 2,023 条，无遗漏无重复
+            seen_ids = set()
+            offset = 0
+            while True:
+                page = svc.get_inbox_preview_items(pv["preview_id"], offset=offset, limit=250)
+                self.assertEqual(page["total"], 2023)
+                if not page["items"]:
+                    break
+                for row in page["items"]:
+                    self.assertNotIn(row["item_id"], seen_ids)
+                    seen_ids.add(row["item_id"])
+                offset += len(page["items"])
+                if offset >= page["total"]:
+                    break
+            self.assertEqual(len(seen_ids), 2023)
+
+            # 状态筛选接口核对
+            rev_page = svc.get_inbox_preview_items(pv["preview_id"], status_filter="review")
+            self.assertEqual(rev_page["total"], 2)
+            ren_page = svc.get_inbox_preview_items(pv["preview_id"], status_filter="renamed")
+            self.assertEqual(ren_page["total"], 1)
+
+    def test_review2_override_does_not_bypass_deselect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            a = _touch(inbox / "first" / "a.mp4", b"video-a")
+            b = _touch(inbox / "second" / "b.mp4", b"video-b")
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+
+            svc.save_inbox_draft({"action": "select_group", "group_key": "dir::first", "selected": True})
+            a_id = svc.get_inbox_items(group_key="dir::first")["items"][0]["item_id"]
+            svc.save_inbox_draft({"item_overrides": {a_id: {"category": ANIMATION, "mode": "keep_collection"}}})
+            svc.save_inbox_draft({"action": "select_group", "group_key": "dir::first", "selected": False})
+            svc.save_inbox_draft({"action": "select_group", "group_key": "dir::second", "selected": True})
+
+            self.assertEqual(svc.get_inbox_groups()["counts"]["selected"], 1)
+            pv = svc.preview_inbox({})
+            self.assertEqual(pv["planned_video_count"], 1)
+            res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="ov-deselect-1")
+            self.assertEqual(res["moved"], 1)
+            self.assertTrue(a.exists())
+            self.assertFalse(b.exists())
+
+            # 重新勾选 A 后，此前保存的覆盖草稿仍然生效并归入动漫目录
+            svc.save_inbox_draft({"action": "select_group", "group_key": "dir::first", "selected": True})
+            pv2 = svc.preview_inbox({})
+            self.assertEqual(pv2["planned_video_count"], 1)
+            self.assertTrue(pv2["items"][0]["dst_rel"].startswith(f"{ANIMATION}/"))
+
+    def test_review2_after_exclusion_checkbox_unchecks_remaining(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            _touch(inbox / "first" / "a.mp4", b"video-a")
+            _touch(inbox / "first" / "b.mp4", b"video-b")
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            gk = svc.get_inbox_groups()["groups"][0]["group_key"]
+            svc.save_inbox_draft({"action": "select_group", "group_key": gk, "selected": True})
+            items = svc.get_inbox_items(group_key=gk)["items"]
+            excl_id = items[0]["item_id"]
+            svc.save_inbox_draft({"excluded_items": [excl_id]})
+
+            g = svc.get_inbox_groups()["groups"][0]
+            self.assertEqual(g["selectable_count"], 1)
+            self.assertEqual(g["selected_count"], 1)
+            self.assertTrue(g["selected"])
+            self.assertFalse(g["partial_selected"])
+
+            # 点击复选框取消剩余选择 -> selected_count 必须归 0
+            svc.save_inbox_draft({"action": "select_group", "group_key": gk, "selected": not g["selected"]})
+            g_after_uncheck = svc.get_inbox_groups()["groups"][0]
+            self.assertEqual(g_after_uncheck["selected_count"], 0)
+            self.assertFalse(g_after_uncheck["selected"])
+
+            # 重新勾选不得把已排除项重新加入 selected_items
+            saved = svc.save_inbox_draft({"action": "select_group", "group_key": gk, "selected": True})
+            self.assertNotIn(excl_id, saved["draft"]["selected_items"])
+            g_rechecked = svc.get_inbox_groups()["groups"][0]
+            self.assertEqual(g_rechecked["selected_count"], 1)
+            self.assertTrue(g_rechecked["selected"])
+
+            # 暂缓一部时行为一致
+            def_id = items[1]["item_id"]
+            svc.save_inbox_draft({"excluded_items": [], "deferred_items": [def_id]})
+            g_def = svc.get_inbox_groups()["groups"][0]
+            self.assertEqual(g_def["selectable_count"], 1)
+            self.assertEqual(g_def["selected_count"], 0)
+            saved2 = svc.save_inbox_draft({"action": "select_group", "group_key": gk, "selected": True})
+            self.assertNotIn(def_id, saved2["draft"]["selected_items"])
+            g_def2 = svc.get_inbox_groups()["groups"][0]
+            self.assertEqual(g_def2["selected_count"], 1)
+            self.assertTrue(g_def2["selected"])
+
+    def test_recheck_replaced_file_clears_stale_draft_and_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            a = _touch(inbox / "DL" / "001.mp4", b"old")
+            b = _touch(inbox / "DL" / "002.mp4", b"untouched")
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            a_id = svc.get_inbox_items()["items"][0]["item_id"]
+            svc.save_inbox_draft({"action": "select_group", "group_key": "dir::DL", "selected": True})
+            svc.save_inbox_draft({"item_overrides": {a_id: {"category": ANIMATION, "mode": "keep_collection"}}})
+            svc.save_inbox_draft({"deferred_items": []})  # 推动历史栈包含带 001 覆盖与选择的快照
+
+            # 替换 001.mp4 为新视频；002.mp4 不变
+            a.rename(a.with_suffix(".old"))
+            _touch(a, b"new video")
+
+            scan = svc.scan_inbox({}, ScanProgress())
+            self.assertEqual(scan["stats"]["changed_items"], 1)
+            self.assertGreater(scan["stats"]["invalidated_draft_items"], 0)
+            counts = svc.get_inbox_groups()["counts"]
+            self.assertEqual(counts["selected"], 1)
+            self.assertEqual(counts["override"], 0)
+
+            # 撤销草稿也不得复活被替换文件的旧选择或旧覆盖
+            svc.save_inbox_draft({"action": "undo"})
+            counts_after_undo = svc.get_inbox_groups()["counts"]
+            self.assertEqual(counts_after_undo["selected"], 1)
+            self.assertEqual(counts_after_undo["override"], 0)
+
+            # 预览与执行仅移动未变的 002.mp4，替换后的 001.mp4 留在 04
+            pv = svc.preview_inbox({})
+            self.assertEqual(pv["planned_video_count"], 1)
+            res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="replace-1")
+            self.assertEqual(res["moved"], 1)
+            self.assertTrue(a.exists())
+            self.assertFalse(b.exists())
+            self.assertFalse((lib / ANIMATION / "DL" / "001.mp4").exists())
+
+            # force_recheck=True 同样会清理已替换文件的旧草稿决定
+            b_restored = _touch(inbox / "DL" / "002.mp4", b"untouched-v2")
+            svc.scan_inbox({}, ScanProgress())
+            b_id = next(it["item_id"] for it in svc.get_inbox_items()["items"] if it["filename"] == "002.mp4")
+            svc.save_inbox_draft({"action": "select_group", "group_key": "dir::DL", "selected": True})
+            svc.save_inbox_draft({"item_overrides": {b_id: {"category": ANIMATION, "mode": "keep_collection"}}})
+            b_restored.unlink()
+            _touch(b_restored, b"replaced-for-full-scan")
+            svc.scan_inbox({"force_recheck": True}, ScanProgress())
+            # 001.mp4 未变仍保留选中，被替换的 002.mp4 已清除选择与覆盖
+            after_full = svc.get_inbox_groups()
+            self.assertEqual(after_full["counts"]["selected"], 1)
+            self.assertEqual(after_full["counts"]["override"], 0)
+            self.assertNotIn(b_id, after_full["draft"]["selected_items"])
+
+    def test_audit_identity_vs_source_and_cleanup_and_reused_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            inbox = lib / INBOX
+            data_dir = base / "data"
+
+            # 1) 同路径替换后不得继承旧作者与旧分类提示，未替换同批文件保留来源
+            a = _touch(inbox / "DL" / "001.mp4", b"previous clip")
+            keep = _touch(inbox / "DL" / "keep.mp4", b"unchanged clip")
+            for p, acc in ((a, "@oldAuthor"), (keep, "@keepAuthor")):
+                st = p.stat()
+                svc = _make_service(lib, data_dir) if p is a else svc
+                svc.task_store.record_archive_metadata(
+                    current_path=str(p.resolve()),
+                    source_tag="x",
+                    source_name=acc,
+                    extra_hint="MMD",
+                    category=INBOX,
+                    dst_dev=str(st.st_dev),
+                    dst_ino=str(st.st_ino),
+                    dst_size=st.st_size,
+                    dst_mtime_ns=st.st_mtime_ns,
+                )
+            svc.scan_inbox({}, ScanProgress())
+            a.rename(a.with_suffix(".old"))
+            _touch(a, b"fresh video with no clues")
+            svc.scan_inbox({}, ScanProgress())
+            by_name = {it["filename"]: it for it in svc.get_inbox_items()["items"]}
+            self.assertEqual(by_name["001.mp4"]["accounts"], [])
+            self.assertEqual(by_name["001.mp4"]["platform_hint"], "")
+            self.assertNotEqual(by_name["001.mp4"]["classifier_category"], ANIMATION)
+            self.assertEqual(by_name["keep.mp4"]["accounts"], ["keepAuthor"])
+            self.assertEqual(by_name["keep.mp4"]["platform_hint"], "x")
+
+            # 2) 媒体去重清理及回收站恢复同步刷新待整理列表
+            dup1 = _touch(inbox / "DEDUP" / "d1.mp4", b"identical-payload")
+            dup2 = _touch(inbox / "DEDUP" / "d2.mp4", b"identical-payload")
+            svc.scan_inbox({}, ScanProgress())
+            self.assertEqual(svc.get_inbox_groups()["counts"]["total"], 4)
+            dup_pv = svc.clean_media({"mode": "duplicate"})
+            dup_res = svc.clean_media({"mode": "duplicate", "execute": True, "preview_id": dup_pv["preview_id"]})
+            self.assertEqual(dup_res["removed"], 1)
+            self.assertEqual(svc.get_inbox_groups()["counts"]["total"], 3)
+            self.assertFalse(svc.get_inbox_groups()["needs_rescan"])
+            self.assertTrue(dup1.exists() or dup2.exists())
+            trash_items = svc.get_trash_payload()["items"]
+            self.assertEqual(len(trash_items), 1)
+            svc.restore_trash(trash_items[0]["id"])
+            self.assertEqual(svc.get_inbox_groups()["counts"]["total"], 4)
+
+            # 3) 移动后复用同名文件，撤销草稿不得复活已移走文件的选择或覆盖
+            f = _touch(inbox / "REUSE" / "r1.mp4", b"old-r1")
+            svc.scan_inbox({}, ScanProgress())
+            svc.save_inbox_draft({"action": "select_group", "group_key": "dir::REUSE", "selected": True})
+            r_id = next(it["item_id"] for it in svc.get_inbox_items()["items"] if it["filename"] == "r1.mp4")
+            svc.save_inbox_draft({"item_overrides": {r_id: {"category": ANIMATION, "mode": "keep_collection"}}})
+            svc.save_inbox_draft({"target_choice": {"category": SOCIAL}})
+            pv = svc.preview_inbox({})
+            self.assertEqual(svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="reuse-1")["moved"], 1)
+            _touch(f, b"brand-new-r1-arrived")
+            svc.scan_inbox({}, ScanProgress())
+            svc.save_inbox_draft({"action": "undo"})
+            counts = svc.get_inbox_groups()["counts"]
+            self.assertEqual(counts["selected"], 0)
+            self.assertEqual(counts["override"], 0)
+            self.assertEqual(svc.preview_inbox({})["planned_video_count"], 0)
+            self.assertEqual(svc.preview_inbox({"conflict_policy": "rename"})["planned_video_count"], 0)
 
 
 if __name__ == "__main__":
