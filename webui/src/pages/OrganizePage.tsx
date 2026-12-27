@@ -90,6 +90,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   const [confirmExec, setConfirmExec] = useState<{
     title: string
     subtitle: string
+    scopeHint: string
     ids: string[]
     entries: OrganizeEntry[]
     policy: ConflictPolicy | 'drop_source'
@@ -97,6 +98,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   } | null>(null)
   const [preselectedCount, setPreselectedCount] = useState(0)
   const userTouchedSelectionRef = useRef(false)
+  const hasLoadedOnceRef = useRef(false)
 
   // 规则库状态
   const [rules, setRules] = useState<OrganizeRules | null>(null)
@@ -120,7 +122,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
         setConflictPolicy(data.options.conflict_policy)
         setFallbackTagError(data.options.fallback_move_on_tag_error)
       }
-      if (refresh || !userTouchedSelectionRef.current) {
+      if (!hasLoadedOnceRef.current && !userTouchedSelectionRef.current) {
+        hasLoadedOnceRef.current = true
         const preIds = data.entries
           .filter(
             (e) =>
@@ -135,7 +138,6 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
           .map((e) => e.id)
         setSelected(new Set(preIds))
         setPreselectedCount(preIds.length)
-        userTouchedSelectionRef.current = false
       } else {
         const validSet = new Set(data.entries.map((e) => e.id))
         setSelected((prev) => new Set(Array.from(prev).filter((id) => validSet.has(id))))
@@ -504,6 +506,23 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     return '冲突跳过（默认）'
   }
 
+  function recoveryTargetLabel(entry: OrganizeEntry, policy: ConflictPolicy | 'drop_source'): string {
+    if (policy === 'drop_source' || (policy === 'dedupe' && entry.duplicate)) {
+      return entry.rule_layout === 'peach_vault'
+        ? '移入 Peach 回收站（回退时备份至 .organize_backup），具体恢复位置以执行结果为准'
+        : '备份至 .organize_backup 并移除源文件'
+    }
+    if (policy === 'rename' && entry.duplicate) {
+      return entry.rule_layout === 'peach_vault'
+        ? '内容一致将去重移入 Peach 回收站（回退时备份至 .organize_backup）'
+        : '内容一致将去重并备份至 .organize_backup'
+    }
+    if (policy === 'rename' && entry.conflict) {
+      return `${entry.target || '目标位置'}（内容不同则重命名为「文件名 (1)」保留两份；若实测相同则去重）`
+    }
+    return entry.target || '规则跳过'
+  }
+
   function openExecutePreview() {
     if (visibleSelectedEntries.length === 0) {
       setToast('请先勾选要入库的项目')
@@ -511,7 +530,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     }
     setConfirmExec({
       title: `确认执行已选 ${visibleSelectedEntries.length} 项`,
-      subtitle: `冲突策略：${policyLabel(conflictPolicy)}。仅提交下方列出的 ${visibleSelectedEntries.length} 项。`,
+      subtitle: `冲突策略：${policyLabel(conflictPolicy)}。${conflictPolicy === 'rename' ? '若实测内容相同将自动走去重（回收站或备份），不同内容则重命名保留。' : ''}`,
+      scopeHint: `仅提交当前已勾选的 ${visibleSelectedEntries.length} 项，不会扩大到未勾选项`,
       ids: visibleSelectedEntries.map((e) => e.id),
       entries: visibleSelectedEntries,
       policy: conflictPolicy,
@@ -521,12 +541,43 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
 
   function handleDropSource(entry: OrganizeEntry) {
     setConfirmExec({
-      title: '确认移除待整理重复源文件',
-      subtitle: '保留库内已有文件，源文件将先备份到 .organize_backup，可随时回滚。',
+      title: '确认移除待整理源文件',
+      subtitle: entry.rule_layout === 'peach_vault'
+        ? '保留库内已有文件，源文件优先移入 Peach 回收站（回退时备份至 .organize_backup），实际恢复位置以执行结果为准。'
+        : '保留库内已有文件，源文件将备份到 .organize_backup，可随时回滚。',
+      scopeHint: '仅处理上方这一条文件',
       ids: [entry.id],
       entries: [entry],
       policy: 'drop_source',
-      confirmLabel: '确认备份并移除',
+      confirmLabel: '确认移除源文件',
+    })
+  }
+
+  function openSingleDedupeConfirm(entry: OrganizeEntry) {
+    setConfirmExec({
+      title: '确认清理重复源文件',
+      subtitle: entry.rule_layout === 'peach_vault'
+        ? '已检测到完全重复，库内已有文件保留不动；源文件优先移入 Peach 回收站（回退时备份至 .organize_backup），实际恢复位置以执行结果为准。'
+        : '已检测到完全重复，库内已有文件保留不动；源文件将备份至 .organize_backup 后移除。',
+      scopeHint: '仅处理上方这一条完全重复项',
+      ids: [entry.id],
+      entries: [entry],
+      policy: 'dedupe',
+      confirmLabel: '确认清理重复副本',
+    })
+  }
+
+  function openSingleRenameConfirm(entry: OrganizeEntry) {
+    setConfirmExec({
+      title: '确认重命名保留两份',
+      subtitle: entry.rule_layout === 'peach_vault'
+        ? '内容不同将重命名为「文件名 (1)」保留两份；若执行时检测到内容相同将自动去重并移入 Peach 回收站（回退时备份至 .organize_backup）。'
+        : '内容不同将重命名为「文件名 (1)」保留两份；若执行时检测到内容相同将自动去重并备份至 .organize_backup。',
+      scopeHint: '仅处理上方这一条文件',
+      ids: [entry.id],
+      entries: [entry],
+      policy: 'rename',
+      confirmLabel: '确认执行',
     })
   }
 
@@ -534,7 +585,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     if (filteredDuplicateEntries.length === 0) return
     setConfirmExec({
       title: `确认清理当前筛选重复 ${filteredDuplicateEntries.length} 项`,
-      subtitle: '仅处理当前筛选范围内的完全重复源文件（均先备份至 .organize_backup，库内文件不受影响）。',
+      subtitle: '仅处理当前筛选范围内的完全重复源文件：优先移入 Peach 回收站（回退时备份至 .organize_backup），库内文件不受影响。',
+      scopeHint: `按当前筛选范围提交 ${filteredDuplicateEntries.length} 项（可能包含未勾选的同筛选冲突项），请核对上方清单`,
       ids: filteredDuplicateEntries.map((e) => e.id),
       entries: filteredDuplicateEntries,
       policy: 'dedupe',
@@ -546,7 +598,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     if (filteredConflictEntries.length === 0) return
     setConfirmExec({
       title: `确认处理当前筛选冲突 ${filteredConflictEntries.length} 项`,
-      subtitle: '仅处理当前筛选范围：完全重复项清理源文件，内容不同项重命名为「文件名 (1)」保留两份。',
+      subtitle: '相同内容将自动去重（移入 Peach 回收站，回退时备份至 .organize_backup），不同内容重命名为「文件名 (1)」保留两份。',
+      scopeHint: `按当前筛选范围提交 ${filteredConflictEntries.length} 项（可能包含未勾选的同筛选冲突项），请核对上方清单`,
       ids: filteredConflictEntries.map((e) => e.id),
       entries: filteredConflictEntries,
       policy: 'rename',
@@ -578,22 +631,26 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
         setRules(res.rules)
         setPlan(res.plan)
         onCount(res.plan.summary.move + res.plan.summary.conflict + res.plan.summary.pending)
-        setSelected(
-          new Set(
-            res.plan.entries
-              .filter(
-                (e) =>
-                  e.action === 'move' &&
-                  e.status === 'planned' &&
-                  !e.conflict &&
-                  (Boolean(e.author) ||
+        if (!hasLoadedOnceRef.current && !userTouchedSelectionRef.current) {
+          hasLoadedOnceRef.current = true
+          const preIds = res.plan.entries
+            .filter(
+              (e) =>
+                e.action === 'move' &&
+                e.status === 'planned' &&
+                !e.conflict &&
+                (Boolean(e.author) ||
                   e.rule_layout === 'flat' ||
                   e.rule_layout === 'by_channel' ||
                   (e.rule_layout === 'peach_vault' && !e.peach_review && e.peach_category !== '04_待整理_Inbox')),
-              )
-              .map((e) => e.id),
-          ),
-        )
+            )
+            .map((e) => e.id)
+          setSelected(new Set(preIds))
+          setPreselectedCount(preIds.length)
+        } else {
+          const validSet = new Set(res.plan.entries.map((e) => e.id))
+          setSelected((prev) => new Set(Array.from(prev).filter((id) => validSet.has(id))))
+        }
         return true
       }
       return false
@@ -855,20 +912,23 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
               )}
 
               <div className="toolbar">
-                <select className="field filter-select" value={folder} onChange={(e) => setFolder(e.target.value)}>
+                <select className="field filter-select" value={folder} onChange={(e) => setFolder(e.target.value)} aria-label="按频道文件夹筛选">
                   <option value="all">全部频道文件夹 ({plan.entries.length})</option>
-                  {folders.map((f) => <option key={f} value={f}>{f}</option>)}
+                  {folders.map((f, idx) => (
+                    <option key={f} value={f}>{privacyMode ? `频道 ${idx + 1}` : f}</option>
+                  ))}
                 </select>
                 {profileOptions.length > 0 && (
                   <select
                     className="field filter-select"
                     value={profileFilter}
                     onChange={(e) => setProfileFilter(e.target.value)}
-                    title="按命中的频道整理方案筛选"
+                    title={privacyMode ? undefined : '按命中的频道整理方案筛选'}
+                    aria-label="按整理方案筛选"
                   >
                     <option value="all">全部方案</option>
-                    {profileOptions.map(([pid, pname]) => (
-                      <option key={pid} value={pid}>方案：{pname}</option>
+                    {profileOptions.map(([pid, pname], idx) => (
+                      <option key={pid} value={pid}>{privacyMode ? `方案 ${idx + 1}` : `方案：${pname}`}</option>
                     ))}
                     <option value="__default__">默认规则（未命中方案）</option>
                   </select>
@@ -877,7 +937,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   className="field filter-select"
                   value={styleFilter}
                   onChange={(e) => setStyleFilter(e.target.value)}
-                  title="按媒体类型、待确认状态或命名风格聚类筛选"
+                  title={privacyMode ? undefined : '按媒体类型、待确认状态或命名风格聚类筛选'}
+                  aria-label="按类型或状态筛选"
                 >
                   <option value="all">全部条目 ({plan.entries.length})</option>
                   <option value="conflict">仅冲突项 ({conflictEntries.length})</option>
@@ -885,8 +946,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   <option value="unconfirmed">仅待确认作者 ({summary?.pending ?? 0})</option>
                   <option value="video">仅视频 (MP4/MOV)</option>
                   <option value="audio">仅音频 (MP3/FLAC)</option>
-                  {styleGroups.map(([grp, cnt]) => (
-                    <option key={grp} value={`style:${grp}`}>{grp} ({cnt})</option>
+                  {styleGroups.map(([grp, cnt], idx) => (
+                    <option key={grp} value={`style:${grp}`}>{privacyMode ? `分组 ${idx + 1} (${cnt})` : `${grp} (${cnt})`}</option>
                   ))}
                 </select>
                 <div style={{ display: 'inline-flex', border: '1px solid var(--line)' }}>
@@ -1003,7 +1064,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                     type="button"
                     className="btn btn--ghost btn--sm"
                     style={{ height: 32 }}
-                    onClick={() => setSelected(new Set())}
+                    onClick={clearSelection}
                   >
                     取消全选
                   </button>
@@ -1011,7 +1072,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
               )}
 
               <datalist id="organize-known-authors">
-                {knownAuthors.map((name) => (
+                {!privacyMode && knownAuthors.map((name) => (
                   <option key={name} value={name} />
                 ))}
               </datalist>
@@ -1098,11 +1159,13 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                             </div>
 
                             <div className="thumb-card__foot">
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden' }} title={entry.reason}>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden' }} title={privacyMode ? undefined : entry.reason}>
                                 {entry.author ? (
                                   <>
                                     <i style={{ width: 6, height: 6, flexShrink: 0, transform: 'rotate(45deg)', background: channelColor(entry.author) }} />
-                                    <span style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.author}</span>
+                                    <span style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                      {privacyMode ? MASK_TEXT : entry.author}
+                                    </span>
                                     <span style={confStyle(entry.confidence)}>
                                       {entry.confidence.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}
                                     </span>
@@ -1126,7 +1189,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                         {PEACH_CATEGORY_LABELS[entry.peach_category || '04_待整理_Inbox']}
                                       </span>
                                     )}
-                                    {entry.peach_code && (
+                                    {entry.peach_code && !privacyMode && (
                                       <span className="mono" style={{ fontSize: 10, color: 'var(--success)' }}>{entry.peach_code}</span>
                                     )}
                                     {entry.peach_review && (
@@ -1138,10 +1201,10 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                   </span>
                                 ) : entry.rule_layout && entry.rule_layout !== 'by_author' ? (
                                   <span className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
-                                    {entry.rule_name || layoutChipLabel(entry.rule_layout)}
+                                    {privacyMode ? layoutChipLabel(entry.rule_layout) : (entry.rule_name || layoutChipLabel(entry.rule_layout))}
                                   </span>
                                 ) : (
-                                  <span className="faint mono" style={{ fontSize: 11 }}>UNCONFIRMED</span>
+                                  <span className="faint mono" style={{ fontSize: 11 }}>待确认</span>
                                 )}
                               </span>
                               <div style={{ display: 'inline-flex', gap: 4, flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
@@ -1152,9 +1215,9 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                       className="btn btn--sm"
                                       style={{ height: 24, padding: '0 8px', borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
                                       disabled={busy}
-                                      onClick={() => execute([entry.id], 'dedupe')}
+                                      onClick={() => openSingleDedupeConfirm(entry)}
                                     >
-                                      清理重复
+                                      清理重复副本
                                     </button>
                                   ) : (
                                     <>
@@ -1163,9 +1226,9 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                         className="btn btn--sm"
                                         style={{ height: 24, padding: '0 8px' }}
                                         disabled={busy}
-                                        onClick={() => execute([entry.id], 'rename')}
+                                        onClick={() => openSingleRenameConfirm(entry)}
                                       >
-                                        重命名
+                                        重命名保留
                                       </button>
                                       <button
                                         type="button"
@@ -1285,9 +1348,9 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                     opacity: 0.85,
                                     paddingLeft: 12,
                                   }}
-                                  title={entry.rule_name ? `方案：${entry.profile_name} · 规则：${entry.rule_name}` : `方案：${entry.profile_name}`}
+                                  title={privacyMode ? undefined : (entry.rule_name ? `方案：${entry.profile_name} · 规则：${entry.rule_name}` : `方案：${entry.profile_name}`)}
                                 >
-                                  {entry.profile_name}
+                                  {privacyMode ? '已匹配方案' : entry.profile_name}
                                 </span>
                               )}
                             </div>
@@ -1298,6 +1361,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                                   <input
                                     className="field mono"
+                                    type={privacyMode ? 'password' : 'text'}
                                     list="organize-known-authors"
                                     value={editAuthor}
                                     onChange={(e) => setEditAuthor(e.target.value)}
@@ -1345,18 +1409,18 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                           checked={saveChannelRule}
                                           onChange={(e) => setSaveChannelRule(e.target.checked)}
                                         />
-                                        设为「{entry.channel_folder}」默认作者
+                                        设为「{privacyMode ? MASK_TEXT : entry.channel_folder}」默认作者
                                       </label>
                                     )}
                                   </div>
                                 )}
                               </div>
                             ) : (
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }} title={entry.reason}>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }} title={privacyMode ? undefined : entry.reason}>
                                 {entry.author ? (
                                   <>
                                     <i style={{ width: 6, height: 6, display: 'inline-block', transform: 'rotate(45deg)', background: channelColor(entry.author) }} />
-                                    {entry.author}
+                                    {privacyMode ? MASK_TEXT : entry.author}
                                     <span style={confStyle(entry.confidence)}>
                                       {entry.confidence.toFixed(2).replace(/0$/, '').replace(/\.$/, '')}
                                     </span>
@@ -1380,7 +1444,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                         {PEACH_CATEGORY_LABELS[entry.peach_category || '04_待整理_Inbox']}
                                       </span>
                                     )}
-                                    {entry.peach_code && (
+                                    {entry.peach_code && !privacyMode && (
                                       <span className="mono" style={{ fontSize: 10, color: 'var(--success)' }}>{entry.peach_code}</span>
                                     )}
                                     {entry.peach_review && (
@@ -1400,10 +1464,10 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                       color: entry.rule_layout === 'skip' ? 'var(--text-faint)' : 'var(--accent)',
                                     }}
                                   >
-                                    {entry.rule_name || layoutChipLabel(entry.rule_layout)}
+                                    {privacyMode ? layoutChipLabel(entry.rule_layout) : (entry.rule_name || layoutChipLabel(entry.rule_layout))}
                                   </span>
                                 ) : (
-                                  <span className="faint mono" style={{ fontSize: 12 }}>UNCONFIRMED</span>
+                                  <span className="faint mono" style={{ fontSize: 12 }}>待确认</span>
                                 )}
                                 {entry.status === 'planned' && entry.rule_layout !== 'peach_vault' && (
                                   <button
@@ -1426,7 +1490,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                               {privacyMode ? MASK_TEXT : renderPath(entry, (plan?.target_roots?.length ?? 0) > 1)}
                             </span>
                           </td>
-                          <td title={entry.message || entry.reason}>
+                          <td title={privacyMode ? undefined : (entry.message || entry.reason)}>
                             <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
                               <OrganizeBadge
                                 status={entry.status}
@@ -1444,33 +1508,35 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                       className="btn btn--ghost btn--sm"
                                       style={{ height: 20, padding: '0 6px', fontSize: 10, borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
                                       disabled={busy}
-                                      title="与库内文件/音频流一致，备份并清理待整理源文件"
-                                      onClick={() => execute([entry.id], 'dedupe')}
+                                      title="已确认与库内文件一致，弹窗确认后清理重复源文件"
+                                      onClick={() => openSingleDedupeConfirm(entry)}
                                     >
-                                      清理重复源
+                                      清理重复副本
                                     </button>
                                   ) : (
-                                    <button
-                                      type="button"
-                                      className="btn btn--ghost btn--sm"
-                                      style={{ height: 20, padding: '0 6px', fontSize: 10, color: 'var(--warning)' }}
-                                      disabled={busy}
-                                      title="保留库内文件，备份并移除待整理源文件"
-                                      onClick={() => handleDropSource(entry)}
-                                    >
-                                      删源留库
-                                    </button>
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn btn--ghost btn--sm"
+                                        style={{ height: 20, padding: '0 6px', fontSize: 10, color: 'var(--warning)' }}
+                                        disabled={busy}
+                                        title="保留库内文件，弹窗确认后移除待整理源文件"
+                                        onClick={() => handleDropSource(entry)}
+                                      >
+                                        删源留库
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn--ghost btn--sm"
+                                        style={{ height: 20, padding: '0 6px', fontSize: 10 }}
+                                        disabled={busy}
+                                        title="内容不同时重命名为「文件名 (1)」保留两份（若实测相同将走去重）"
+                                        onClick={() => openSingleRenameConfirm(entry)}
+                                      >
+                                        重命名保留
+                                      </button>
+                                    </>
                                   )}
-                                  <button
-                                    type="button"
-                                    className="btn btn--ghost btn--sm"
-                                    style={{ height: 20, padding: '0 6px', fontSize: 10 }}
-                                    disabled={busy}
-                                    title="重命名为「文件名 (1)」保留两份"
-                                    onClick={() => execute([entry.id], 'rename')}
-                                  >
-                                    重命名保留
-                                  </button>
                                 </div>
                               )}
                             </div>
@@ -1772,6 +1838,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <input
                   className="field mono"
+                  type={privacyMode ? 'password' : 'text'}
                   list="organize-known-authors"
                   value={quickAuthor}
                   onChange={(e) => setQuickAuthor(e.target.value)}
@@ -1829,7 +1896,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
           confirmExec ? (
             <>
               <span className="muted" style={{ fontSize: 12.5 }}>
-                共提交 <b className="num">{confirmExec.ids.length}</b> 项（不会扩大到未勾选条目）
+                {confirmExec.scopeHint}
               </span>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button type="button" className="btn btn--sm" onClick={() => setConfirmExec(null)}>
@@ -1863,9 +1930,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
               <PathText label="从" value={entry.channel_folder || '下载根目录'} privacyMode={privacyMode} />
               <PathText
                 label="到"
-                value={confirmExec.policy === 'drop_source' || (confirmExec.policy === 'dedupe' && entry.duplicate)
-                  ? '备份至 .organize_backup 并移除源文件'
-                  : (entry.target || '规则跳过')}
+                value={recoveryTargetLabel(entry, confirmExec.policy)}
                 privacyMode={privacyMode}
               />
             </div>

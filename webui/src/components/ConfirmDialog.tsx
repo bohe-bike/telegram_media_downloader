@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef } from 'react'
-import type { ReactNode } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import { Icon } from './Icon'
 
 interface ConfirmDialogProps {
@@ -8,6 +8,7 @@ interface ConfirmDialogProps {
   subtitle?: string
   maxWidth?: number
   onClose: () => void
+  returnFocusRef?: RefObject<HTMLElement | null>
   headerExtra?: ReactNode
   footer?: ReactNode
   variant?: 'modal' | 'sheet'
@@ -21,6 +22,7 @@ export function ConfirmDialog({
   subtitle,
   maxWidth = 920,
   onClose,
+  returnFocusRef,
   headerExtra,
   footer,
   variant = 'modal',
@@ -30,13 +32,28 @@ export function ConfirmDialog({
   const titleId = useId()
   const panelRef = useRef<HTMLDivElement | null>(null)
   const lastFocusedRef = useRef<HTMLElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  const returnFocusRefHolder = useRef(returnFocusRef)
+
+  useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
+
+  useEffect(() => {
+    returnFocusRefHolder.current = returnFocusRef
+  }, [returnFocusRef])
 
   useEffect(() => {
     if (!open) return
-    lastFocusedRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const active = document.activeElement
+    lastFocusedRef.current =
+      returnFocusRefHolder.current?.current
+      || (active instanceof HTMLElement && active !== document.body ? active : null)
     const focusTimer = window.setTimeout(() => {
       const panel = panelRef.current
       if (!panel) return
+      // 若焦点已在弹窗内部（例如用户点击了输入框），不要抢回关闭按钮
+      if (panel.contains(document.activeElement)) return
       const focusable = panel.querySelector<HTMLElement>(
         'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
       )
@@ -47,7 +64,7 @@ export function ConfirmDialog({
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        onClose()
+        onCloseRef.current()
         return
       }
       if (e.key === 'Tab' && panelRef.current) {
@@ -77,11 +94,17 @@ export function ConfirmDialog({
       window.clearTimeout(focusTimer)
       document.removeEventListener('keydown', onKeyDown, true)
       document.body.style.overflow = prevOverflow
-      if (lastFocusedRef.current && document.contains(lastFocusedRef.current)) {
-        lastFocusedRef.current.focus()
+      const restoreTarget = returnFocusRefHolder.current?.current || lastFocusedRef.current
+      lastFocusedRef.current = null
+      if (restoreTarget) {
+        window.requestAnimationFrame(() => {
+          if (document.contains(restoreTarget)) {
+            restoreTarget.focus()
+          }
+        })
       }
     }
-  }, [onClose, open])
+  }, [open])
 
   if (!open) return null
 

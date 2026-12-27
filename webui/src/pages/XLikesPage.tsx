@@ -1136,7 +1136,7 @@ export function XLikesPage({ onAuthRequired }: Props) {
               {status?.current_file && (
                 <div
                   className="mono muted"
-                  title={status.current_file}
+                  title={privacyMode ? undefined : status.current_file}
                   style={{
                     fontSize: 12,
                     overflow: 'hidden',
@@ -1144,7 +1144,7 @@ export function XLikesPage({ onAuthRequired }: Props) {
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  当前文件：{status.current_file}
+                  当前文件：{privacyMode ? MASK_TEXT : status.current_file}
                 </div>
               )}
             </div>

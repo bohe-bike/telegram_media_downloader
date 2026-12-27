@@ -218,10 +218,10 @@ export function ResultsPage({ onAuthRequired }: Props) {
       {tab === 'session' && (
         <>
           <div className="toolbar">
-            <select className="field filter-select" value={channel} onChange={(e) => setChannel(e.target.value)}>
+            <select className="field filter-select" value={channel} onChange={(e) => setChannel(e.target.value)} aria-label="按频道筛选">
               <option value="all">全部频道 ({items.length})</option>
-              {channels.map(([chat, title]) => (
-                <option key={chat} value={chat}>{title}</option>
+              {channels.map(([chat, title], idx) => (
+                <option key={chat} value={chat}>{privacyMode ? `频道 ${idx + 1}` : title}</option>
               ))}
             </select>
           </div>
@@ -314,8 +314,8 @@ export function ResultsPage({ onAuthRequired }: Props) {
               onChange={(e) => { setHistChat(e.target.value); setHistPage(0) }}
             >
               <option value="all">全部频道</option>
-              {(dlHistory?.channels ?? []).map((c) => (
-                <option key={c.chat_id} value={c.chat_id}>{c.chat_title}</option>
+              {(dlHistory?.channels ?? []).map((c, idx) => (
+                <option key={c.chat_id} value={c.chat_id}>{privacyMode ? `频道 ${idx + 1}` : c.chat_title}</option>
               ))}
             </select>
             <input

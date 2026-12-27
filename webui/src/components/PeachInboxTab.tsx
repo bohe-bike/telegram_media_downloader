@@ -169,6 +169,7 @@ export function PeachInboxTab({
 
   const onNoticeRef = useRef(onNotice)
   const onAuthRequiredRef = useRef(onAuthRequired)
+  const previewTriggerRef = useRef<HTMLElement | null>(null)
   useEffect(() => {
     onNoticeRef.current = onNotice
   }, [onNotice])
@@ -410,6 +411,10 @@ export function PeachInboxTab({
   }, [handleErr])
 
   const handlePreview = async () => {
+    // 按钮随后会进入 disabled 状态并失焦，提前保存触发控件用于关闭弹窗/Esc 后归还焦点
+    previewTriggerRef.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+      ? document.activeElement
+      : null
     setLoadingPreview(true)
     setShowTargetSheet(false)
     try {
@@ -1222,6 +1227,7 @@ export function PeachInboxTab({
         }
         maxWidth={860}
         onClose={clearPreviewState}
+        returnFocusRef={previewTriggerRef}
         footer={
           previewResult ? (
             <>

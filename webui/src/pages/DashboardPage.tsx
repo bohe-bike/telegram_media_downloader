@@ -293,10 +293,10 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
       </section>
 
       <div className="toolbar">
-        <select className="field filter-select" value={channel} onChange={(e) => setChannel(e.target.value)}>
+        <select className="field filter-select" value={channel} onChange={(e) => setChannel(e.target.value)} aria-label="按频道筛选">
           <option value="all">全部频道 ({items.length})</option>
-          {channels.map(([chat, title]) => (
-            <option key={chat} value={chat}>{title}</option>
+          {channels.map(([chat, title], idx) => (
+            <option key={chat} value={chat}>{privacyMode ? `频道 ${idx + 1}` : title}</option>
           ))}
         </select>
         <span className="toolbar__spacer" />
