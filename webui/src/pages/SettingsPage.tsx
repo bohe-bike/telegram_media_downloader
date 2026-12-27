@@ -23,7 +23,6 @@ export interface SettingsDraftSnapshot {
 
 interface Props {
   onAuthRequired: () => void
-  onDirtyChange?: (dirty: boolean) => void
   draftRef?: MutableRefObject<SettingsDraftSnapshot | null>
 }
 
@@ -43,7 +42,7 @@ function parseSettingsTab(raw: string | null): SettingsTab {
   return 'general'
 }
 
-export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props) {
+export function SettingsPage({ onAuthRequired, draftRef }: Props) {
   const { privacyMode } = usePrivacy()
   const [searchParams, setSearchParams] = useSearchParams()
   const [tab, setTab] = useState<SettingsTab>(() => parseSettingsTab(searchParams.get('section')))
@@ -65,6 +64,8 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
   const [testingMeTube, setTestingMeTube] = useState(false)
   const [metubeTestResult, setMetubeTestResult] = useState<{ ok: boolean; message: string } | null>(null)
   const [runningAuto, setRunningAuto] = useState(false)
+  const [runStatus, setRunStatus] = useState<AppSettings['organize']['scheduler_status']>()
+  const schedulerStatus = runStatus ?? settings?.organize.scheduler_status
   const [extractingArchives, setExtractingArchives] = useState(false)
   const [toast, setToast] = useState('')
 
@@ -115,9 +116,9 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
   }, [privacyMode])
 
   useEffect(() => {
-    onDirtyChange?.(isDirty)
-    if (!draftRef) return
-    if (isDirty && settings) {
+    // 初次挂载时先恢复草稿，不能用空表单覆盖上一次的编辑。
+    if (!draftRef || !settings) return
+    if (isDirty) {
       draftRef.current = {
         settings,
         savedSnapshot,
@@ -131,7 +132,7 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
         jellyfinKeyInput,
         navidromePassInput,
       }
-    } else if (!isDirty) {
+    } else {
       draftRef.current = null
     }
   }, [
@@ -143,23 +144,12 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
     jellyfinKeyInput,
     markersText,
     navidromePassInput,
-    onDirtyChange,
     peachExtSourcesText,
     peachMountsText,
     savedSnapshot,
     settings,
     tgBotTokenInput,
   ])
-
-  useEffect(() => {
-    if (!isDirty) return
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault()
-      e.returnValue = ''
-    }
-    window.addEventListener('beforeunload', onBeforeUnload)
-    return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [isDirty])
 
   useEffect(() => {
     const cached = draftRef?.current
@@ -289,8 +279,6 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
     setToast('')
     try {
       const res = await api.extractArchivesNow()
-      if (draftRef) draftRef.current = null
-      onDirtyChange?.(false)
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -308,8 +296,6 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
     try {
       const res = await api.testMeTube(settings.metube)
       setMetubeTestResult({ ok: Boolean(res.ok), message: res.message })
-      if (draftRef) draftRef.current = null
-      onDirtyChange?.(false)
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -334,8 +320,6 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
         ...(jellyfinKeyInput.trim() ? { jellyfin_api_key: jellyfinKeyInput.trim() } : {}),
         ...(navidromePassInput.trim() ? { navidrome_password: navidromePassInput.trim() } : {}),
       })
-      if (draftRef) draftRef.current = null
-      onDirtyChange?.(false)
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -351,20 +335,8 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
     setToast('')
     try {
       const res = await api.runAutoOrganizeNow(settings.organize.auto_backup_cleanup_enable)
-      if (draftRef) draftRef.current = null
-      onDirtyChange?.(false)
       setToast(res.message)
-      setSettings((prev) =>
-        prev
-          ? {
-              ...prev,
-              organize: {
-                ...prev.organize,
-                scheduler_status: res.status,
-              },
-            }
-          : prev,
-      )
+      setRunStatus(res.status)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
       else setToast('执行高置信自动整理失败')
@@ -382,8 +354,6 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
         ...settings.notify,
         ...(tgBotTokenInput.trim() ? { telegram_bot_token: tgBotTokenInput.trim() } : {}),
       })
-      if (draftRef) draftRef.current = null
-      onDirtyChange?.(false)
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -454,6 +424,7 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
       const nextPeachMounts = Object.entries(res.settings.peach?.mounts || {})
         .map(([k, v]) => `${k}=${v}`)
         .join('\n')
+      setRunStatus(undefined)
       setSettings(res.settings)
       setMarkersText(nextMarkers)
       setExtraDirsText(nextExtraDirs)
@@ -476,8 +447,6 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
         jellyfinKeyInput: '',
         navidromePassInput: '',
       }))
-      if (draftRef) draftRef.current = null
-      onDirtyChange?.(false)
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -1091,10 +1060,10 @@ export function SettingsPage({ onAuthRequired, onDirtyChange, draftRef }: Props)
                       </div>
                     </div>
 
-                    {settings.organize.scheduler_status && settings.organize.scheduler_status.last_run_at > 0 && (
+                    {schedulerStatus && schedulerStatus.last_run_at > 0 && (
                       <div className="mono muted" style={{ fontSize: 11, marginTop: 12 }}>
-                        [LAST_RUN] {new Date(settings.organize.scheduler_status.last_run_at * 1000).toLocaleString()} ·{' '}
-                        {settings.organize.scheduler_status.last_message}
+                        [LAST_RUN] {new Date(schedulerStatus.last_run_at * 1000).toLocaleString()} ·{' '}
+                        {schedulerStatus.last_message}
                       </div>
                     )}
                   </section>

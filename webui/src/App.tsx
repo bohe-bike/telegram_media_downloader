@@ -32,24 +32,30 @@ function AppInner() {
   const [organizeCount, setOrganizeCount] = useState(0)
   const [resultsCount, setResultsCount] = useState(0)
   const [channelsCount, setChannelsCount] = useState(0)
-  const settingsDirtyRef = useRef(false)
   const settingsDraftRef = useRef<SettingsDraftSnapshot | null>(null)
 
-  const handleSettingsDirtyChange = useCallback((dirty: boolean) => {
-    settingsDirtyRef.current = dirty
+  // 浏览器后退会卸载设置页，草稿仍在当前会话内，刷新或关闭时也要提示。
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!settingsDraftRef.current) return
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
   }, [])
 
   const confirmLeaveSettings = useCallback(() => {
-    if (!settingsDirtyRef.current) return true
+    if (!settingsDraftRef.current) return true
     const ok = window.confirm('系统设置还有未保存修改，确定离开并放弃当前修改吗？')
-    if (ok) {
-      settingsDirtyRef.current = false
-      settingsDraftRef.current = null
-    }
+    if (ok) settingsDraftRef.current = null
     return ok
   }, [])
 
-  const onAuthRequired = useCallback(() => setAuth('login_required'), [])
+  const onAuthRequired = useCallback(() => {
+    settingsDraftRef.current = null
+    setAuth('login_required')
+  }, [])
 
   // 初始认证探测
   useEffect(() => {
@@ -123,14 +129,13 @@ function AppInner() {
   }, [])
 
   const handleLogout = useCallback(async () => {
-    settingsDirtyRef.current = false
-    settingsDraftRef.current = null
+    if (!confirmLeaveSettings()) return
     try {
       await api.logout()
     } finally {
-      setAuth('login_required')
+      onAuthRequired()
     }
-  }, [])
+  }, [confirmLeaveSettings, onAuthRequired])
 
   if (auth === 'checking') {
     return (
@@ -206,7 +211,6 @@ function AppInner() {
           element={
             <SettingsPage
               onAuthRequired={onAuthRequired}
-              onDirtyChange={handleSettingsDirtyChange}
               draftRef={settingsDraftRef}
             />
           }
