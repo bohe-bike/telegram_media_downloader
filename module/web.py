@@ -605,19 +605,37 @@ def refresh_organize_plan():
     return jsonify(organizer.build_plan())
 
 
+def parse_organize_entry_ids(payload, args_ids=None, form_ids=None):
+    """解析并校验 Web 执行整理计划的 entry_ids，拒绝缺失或空选择以防误触发全量执行。"""
+    if isinstance(payload, dict) and "entry_ids" in payload:
+        raw = payload.get("entry_ids")
+        if raw is None:
+            raise ValueError("请先勾选要执行的整理项")
+        if not isinstance(raw, list):
+            raise ValueError("entry_ids 参数格式无效，应为数组")
+        cleaned = [str(item).strip() for item in raw if str(item).strip()]
+    else:
+        fallback = list(args_ids or []) or list(form_ids or [])
+        cleaned = [str(item).strip() for item in fallback if str(item).strip()]
+    if not cleaned:
+        raise ValueError("请先勾选要执行的整理项")
+    return list(dict.fromkeys(cleaned))
+
+
 @_flask_app.route("/execute_organize_plan", methods=["POST"])
 @login_required
 def execute_organize_plan():
     """Execute planned organize entries (sync by default, or async with progress)."""
     payload = request.get_json(silent=True) or {}
-    entry_ids = (
-        payload.get("entry_ids")
-        or request.args.getlist("entry_id")
-        or request.form.getlist("entry_id")
-        or None
-    )
-    if entry_ids:
-        entry_ids = [str(entry_id) for entry_id in entry_ids]
+    try:
+        entry_ids = parse_organize_entry_ids(
+            payload,
+            args_ids=request.args.getlist("entry_id"),
+            form_ids=request.form.getlist("entry_id"),
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        return jsonify({"ok": False, "started": False, "error": msg, "message": msg}), 400
 
     conflict_policy = payload.get("conflict_policy")
     fallback_tag = payload.get("fallback_move_on_tag_error")

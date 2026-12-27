@@ -5033,7 +5033,7 @@ def execute_plan(
             dict(entry)
             for entry in _plan_entries
             if entry["status"] == "planned"
-            and (not entry_ids or entry["id"] in entry_ids)
+            and (entry_ids is None or entry["id"] in entry_ids)
         ]
     if not selected:
         return {
@@ -5140,7 +5140,7 @@ def start_execute_plan(
                 dict(entry)
                 for entry in _plan_entries
                 if entry["status"] == "planned"
-                and (not entry_ids or entry["id"] in entry_ids)
+                and (entry_ids is None or entry["id"] in entry_ids)
             ]
 
         if not selected:
