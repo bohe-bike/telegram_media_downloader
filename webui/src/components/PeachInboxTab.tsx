@@ -174,6 +174,7 @@ export function PeachInboxTab({
   const [showMoreMenu, setShowMoreMenu] = useState(false)
   const [showScanDetail, setShowScanDetail] = useState(false)
   const [confirmFullScanOpen, setConfirmFullScanOpen] = useState(false)
+  const [failedOtherOpsCount, setFailedOtherOpsCount] = useState(0)
 
   const onNoticeRef = useRef(onNotice)
   const onAuthRequiredRef = useRef(onAuthRequired)
@@ -190,6 +191,7 @@ export function PeachInboxTab({
   const saveSeqRef = useRef(0)
   const inFlightSavesRef = useRef(0)
   const lastSaveErrorRef = useRef<{ kind: 'target' | 'other' | 'undo'; isConflict: boolean; message: string } | null>(null)
+  const failedOtherOpsRef = useRef<Map<string, { label: string }>>(new Map())
   const loadGroupsSeqRef = useRef(0)
   const loadItemsSeqRef = useRef(0)
   const previewReqSeqRef = useRef(0)
@@ -278,6 +280,8 @@ export function PeachInboxTab({
       if (prevVersion > 0 && res.version > 0 && res.version !== prevVersion) {
         // 检测到新快照版本（例如「检查变化」后），解除旧版本冲突锁与脏标
         lastSaveErrorRef.current = null
+        failedOtherOpsRef.current.clear()
+        setFailedOtherOpsCount(0)
         targetDirtyRef.current = false
         sourceDirtyRef.current = false
         folderDirtyRef.current = false
@@ -412,7 +416,7 @@ export function PeachInboxTab({
 
   const persistDraft = useCallback((
     patch: PeachInboxDraftPayload,
-    options?: { preservePreviewRequest?: boolean },
+    options?: { preservePreviewRequest?: boolean; opLabel?: string },
   ): Promise<boolean> => {
     clearPreviewState(!options?.preservePreviewRequest)
     const saveSeq = ++saveSeqRef.current
@@ -420,6 +424,26 @@ export function PeachInboxTab({
       patch.action === 'undo'
         ? 'undo'
         : (patch.target_choice ? 'target' : 'other')
+    const opKey = patch.action === 'select_group'
+      ? `select_group:${patch.group_key || ''}`
+      : patch.excluded_items !== undefined
+        ? 'excluded_items'
+        : patch.deferred_items !== undefined
+          ? 'deferred_items'
+          : patch.item_overrides !== undefined
+            ? 'item_overrides'
+            : 'other'
+    const opLabel = options?.opLabel || (
+      patch.action === 'select_group'
+        ? '分组勾选'
+        : patch.excluded_items !== undefined
+          ? '排除设置'
+          : patch.deferred_items !== undefined
+            ? '暂缓设置'
+            : patch.item_overrides !== undefined
+              ? '单片分类覆盖'
+              : '草稿设置'
+    )
     inFlightSavesRef.current += 1
     setSavingDraft(true)
     let resolveResult!: (ok: boolean) => void
@@ -447,6 +471,8 @@ export function PeachInboxTab({
               setFolderInput(nextFolder)
               latestChoiceRef.current = { ...serverChoice }
               lastSaveErrorRef.current = null
+              failedOtherOpsRef.current.clear()
+              setFailedOtherOpsCount(0)
             }
           } else if (kind === 'target' && patch.target_choice) {
             if ((patch.target_choice.source || '') === sourceInputRef.current) {
@@ -468,8 +494,18 @@ export function PeachInboxTab({
                 lastSaveErrorRef.current = null
               }
             }
-          } else if (kind === 'other' && lastSaveErrorRef.current?.kind === 'other' && !lastSaveErrorRef.current.isConflict) {
-            lastSaveErrorRef.current = null
+          } else if (kind === 'other') {
+            // 仅清除当前成功这一项的失败记录，避免后续无关分组成功掩盖前一次勾选失败
+            if (failedOtherOpsRef.current.delete(opKey)) {
+              setFailedOtherOpsCount(failedOtherOpsRef.current.size)
+            }
+            if (
+              failedOtherOpsRef.current.size === 0
+              && lastSaveErrorRef.current?.kind === 'other'
+              && !lastSaveErrorRef.current.isConflict
+            ) {
+              lastSaveErrorRef.current = null
+            }
           }
           if (saveSeq === saveSeqRef.current) {
             setData((prev) => {
@@ -499,6 +535,10 @@ export function PeachInboxTab({
         const status = (err as { status?: number } | null)?.status
         const msg = err instanceof Error ? err.message : '保存分拣草稿失败'
         const isConflict = status === 409 || /清单已更新|版本|已过期|conflict/i.test(msg)
+        if (kind === 'other' && !isConflict) {
+          failedOtherOpsRef.current.set(opKey, { label: opLabel })
+          setFailedOtherOpsCount(failedOtherOpsRef.current.size)
+        }
         if (kind !== 'undo' || isConflict) {
           if (isConflict || !lastSaveErrorRef.current || lastSaveErrorRef.current.kind === kind || kind === 'other') {
             lastSaveErrorRef.current = { kind, isConflict, message: msg }
@@ -550,7 +590,7 @@ export function PeachInboxTab({
       dir_filter: selectAllAcrossDirs ? '' : (dirFilter === 'all' ? '' : dirFilter),
       status_filter: selectAllAcrossDirs ? '' : statusFilter,
       view,
-    })
+    }, { opLabel: grp.label || grp.group_key })
   }
 
   const setItemCategoryOverride = (item: PeachInboxItem, nextCategory: string) => {
@@ -674,8 +714,13 @@ export function PeachInboxTab({
         onNoticeRef.current('warning', `${pendingErr.message}（请点击右上角「检查变化」刷新后再预览）`)
         return
       }
-      if (pendingErr?.kind === 'other') {
-        onNoticeRef.current('warning', '上次勾选、排除或覆盖设置保存失败，请重新操作或点击「检查变化」刷新后再预览')
+      if (pendingErr?.kind === 'other' || failedOtherOpsRef.current.size > 0) {
+        const failedLabels = Array.from(failedOtherOpsRef.current.values()).map((it) => it.label)
+        const detail = !privacyMode && failedLabels.length > 0
+          ? `（${failedLabels.join('、')}）`
+          : (failedLabels.length > 0 ? `（共 ${failedLabels.length} 项）` : '')
+        void loadGroupsRef.current()
+        onNoticeRef.current('warning', `仍有未保存成功的选区或设置变更${detail}，已刷新实际勾选范围，请核对或重试后再预览`)
         return
       }
       const curSource = sourceInputRef.current
@@ -1097,6 +1142,46 @@ export function PeachInboxTab({
       {data?.needs_rescan && (
         <div className="card" style={{ padding: '10px 14px', fontSize: 13, borderColor: 'var(--warning-border)', background: 'var(--warning-soft)', color: 'var(--warning)' }}>
           回滚或清理后待整理清单需要刷新，请点击右上角「检查变化」更新数量后再生成预览。
+        </div>
+      )}
+
+      {failedOtherOpsCount > 0 && (
+        <div
+          className="card"
+          style={{
+            padding: '10px 14px',
+            fontSize: 13,
+            borderColor: 'var(--danger-border, var(--warning-border))',
+            background: 'var(--danger-soft, var(--warning-soft))',
+            color: 'var(--danger)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span>
+            有 {failedOtherOpsCount} 项勾选或设置变更保存失败
+            {!privacyMode && failedOtherOpsRef.current.size > 0
+              ? `：${Array.from(failedOtherOpsRef.current.values()).map((it) => it.label).join('、')}`
+              : ''}
+            。预览已暂停，请重新操作失败项或按服务端实际选区刷新核对。
+          </span>
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={() => {
+              failedOtherOpsRef.current.clear()
+              setFailedOtherOpsCount(0)
+              if (lastSaveErrorRef.current?.kind === 'other' && !lastSaveErrorRef.current.isConflict) {
+                lastSaveErrorRef.current = null
+              }
+              void loadGroupsRef.current()
+            }}
+          >
+            刷新并确认实际选区
+          </button>
         </div>
       )}
 
