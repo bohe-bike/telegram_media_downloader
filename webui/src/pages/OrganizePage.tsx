@@ -15,7 +15,10 @@ import type {
 import { Icon } from '../components/Icon'
 import { OrganizeBadge } from '../components/Badges'
 import { OrganizeProfilesPanel } from '../components/OrganizeProfilesPanel'
+import { ConfirmDialog } from '../components/ConfirmDialog'
+import { PathText } from '../components/PathText'
 import { channelColor, fileKind, fileTag } from '../lib/format'
+import { MASK_TEXT, usePrivacy } from '../lib/usePrivacy'
 
 interface Props {
   onAuthRequired: () => void
@@ -57,6 +60,7 @@ function formatTs(ts: number): string {
 }
 
 export function OrganizePage({ onAuthRequired, onCount }: Props) {
+  const { privacyMode } = usePrivacy()
   const [view, setView] = useState<SubView>('plan')
   const [planLayout, setPlanLayout] = useState<'list' | 'grid'>('list')
   const [plan, setPlan] = useState<OrganizePlan | null>(null)
@@ -82,6 +86,18 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   const [previewEntry, setPreviewEntry] = useState<OrganizeEntry | null>(null)
   const [quickAuthor, setQuickAuthor] = useState('')
 
+  // 确认弹窗状态（替代原生 window.confirm，严格锁定待执行的 entry_ids）
+  const [confirmExec, setConfirmExec] = useState<{
+    title: string
+    subtitle: string
+    ids: string[]
+    entries: OrganizeEntry[]
+    policy: ConflictPolicy | 'drop_source'
+    confirmLabel: string
+  } | null>(null)
+  const [preselectedCount, setPreselectedCount] = useState(0)
+  const userTouchedSelectionRef = useRef(false)
+
   // 规则库状态
   const [rules, setRules] = useState<OrganizeRules | null>(null)
   const [newRuleType, setNewRuleType] = useState<OrganizeRuleType>('author_alias')
@@ -104,22 +120,26 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
         setConflictPolicy(data.options.conflict_policy)
         setFallbackTagError(data.options.fallback_move_on_tag_error)
       }
-      setSelected(
-        new Set(
-          data.entries
-            .filter(
-              (e) =>
-                e.action === 'move' &&
-                e.status === 'planned' &&
-                !e.conflict &&
-                (Boolean(e.author) ||
-                  e.rule_layout === 'flat' ||
-                  e.rule_layout === 'by_channel' ||
-                  (e.rule_layout === 'peach_vault' && !e.peach_review && e.peach_category !== '04_待整理_Inbox')),
-            )
-            .map((e) => e.id),
-        ),
-      )
+      if (refresh || !userTouchedSelectionRef.current) {
+        const preIds = data.entries
+          .filter(
+            (e) =>
+              e.action === 'move' &&
+              e.status === 'planned' &&
+              !e.conflict &&
+              (Boolean(e.author) ||
+                e.rule_layout === 'flat' ||
+                e.rule_layout === 'by_channel' ||
+                (e.rule_layout === 'peach_vault' && !e.peach_review && e.peach_category !== '04_待整理_Inbox')),
+          )
+          .map((e) => e.id)
+        setSelected(new Set(preIds))
+        setPreselectedCount(preIds.length)
+        userTouchedSelectionRef.current = false
+      } else {
+        const validSet = new Set(data.entries.map((e) => e.id))
+        setSelected((prev) => new Set(Array.from(prev).filter((id) => validSet.has(id))))
+      }
       if (!refresh) {
         const st = await api.getOrganizeExecuteStatus().catch(() => null)
         if (st?.job?.running) {
@@ -251,9 +271,21 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     () => filtered.filter((e) => canSelectEntry(e, conflictPolicy)),
     [filtered, conflictPolicy],
   )
-  const visibleSelectedIds = useMemo(
-    () => selectable.filter((e) => selected.has(e.id)).map((e) => e.id),
+  const filteredConflictEntries = useMemo(
+    () => filtered.filter((e) => e.conflict && e.status === 'planned'),
+    [filtered],
+  )
+  const filteredDuplicateEntries = useMemo(
+    () => filteredConflictEntries.filter((e) => Boolean(e.duplicate)),
+    [filteredConflictEntries],
+  )
+  const visibleSelectedEntries = useMemo(
+    () => selectable.filter((e) => selected.has(e.id)),
     [selectable, selected],
+  )
+  const visibleSelectedIds = useMemo(
+    () => visibleSelectedEntries.map((e) => e.id),
+    [visibleSelectedEntries],
   )
   const selectedSuggestedPattern = useMemo(() => {
     const pats = new Set(
@@ -275,6 +307,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   const allSelected = selectable.length > 0 && visibleSelectedIds.length === selectable.length
 
   function toggleOne(id: string) {
+    userTouchedSelectionRef.current = true
+    setPreselectedCount(0)
     setSelected((prev) => {
       const next = new Set(prev)
       next.has(id) ? next.delete(id) : next.add(id)
@@ -282,12 +316,28 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     })
   }
   function toggleAll() {
+    userTouchedSelectionRef.current = true
+    setPreselectedCount(0)
     setSelected((prev) => {
       const next = new Set(prev)
       if (allSelected) selectable.forEach((e) => next.delete(e.id))
       else selectable.forEach((e) => next.add(e.id))
       return next
     })
+  }
+  function selectCurrentFiltered() {
+    userTouchedSelectionRef.current = true
+    setPreselectedCount(0)
+    setSelected((prev) => {
+      const next = new Set(prev)
+      selectable.forEach((e) => next.add(e.id))
+      return next
+    })
+  }
+  function clearSelection() {
+    userTouchedSelectionRef.current = true
+    setPreselectedCount(0)
+    setSelected(new Set())
   }
 
   function startEdit(entry: OrganizeEntry) {
@@ -417,13 +467,19 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     }
   }
 
-  async function execute(ids?: string[], overridePolicy?: ConflictPolicy | 'drop_source') {
+  async function execute(ids: string[], overridePolicy?: ConflictPolicy | 'drop_source') {
+    const cleanIds = Array.from(new Set(ids.filter(Boolean)))
+    if (cleanIds.length === 0) {
+      setToast('请先勾选要执行的整理项')
+      return
+    }
+    setConfirmExec(null)
     setBusy(true)
     setToast('')
     setPreviewEntry(null)
     try {
       const res = await api.startExecuteOrganizePlan({
-        entry_ids: ids,
+        entry_ids: cleanIds,
         conflict_policy: overridePolicy ?? conflictPolicy,
         fallback_move_on_tag_error: fallbackTagError,
       })
@@ -436,32 +492,66 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
       }
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
-      else setToast('执行失败，请查看日志')
+      else setToast(e instanceof Error ? e.message : '执行失败，请查看日志')
       setBusy(false)
     }
   }
 
+  function policyLabel(p: ConflictPolicy | 'drop_source'): string {
+    if (p === 'rename') return '重命名保留 / 重复去重'
+    if (p === 'dedupe') return '仅清理完全重复源文件（自动备份）'
+    if (p === 'drop_source') return '保留库内文件并备份移除源文件'
+    return '冲突跳过（默认）'
+  }
+
+  function openExecutePreview() {
+    if (visibleSelectedEntries.length === 0) {
+      setToast('请先勾选要入库的项目')
+      return
+    }
+    setConfirmExec({
+      title: `确认执行已选 ${visibleSelectedEntries.length} 项`,
+      subtitle: `冲突策略：${policyLabel(conflictPolicy)}。仅提交下方列出的 ${visibleSelectedEntries.length} 项。`,
+      ids: visibleSelectedEntries.map((e) => e.id),
+      entries: visibleSelectedEntries,
+      policy: conflictPolicy,
+      confirmLabel: `确认执行 ${visibleSelectedEntries.length} 项`,
+    })
+  }
+
   function handleDropSource(entry: OrganizeEntry) {
-    if (!window.confirm(`确定保留库内已有文件，并移除待整理源文件「${entry.filename}」吗？（源文件会自动备份到 .organize_backup，可随时回滚）`)) {
-      return
-    }
-    execute([entry.id], 'drop_source')
+    setConfirmExec({
+      title: '确认移除待整理重复源文件',
+      subtitle: '保留库内已有文件，源文件将先备份到 .organize_backup，可随时回滚。',
+      ids: [entry.id],
+      entries: [entry],
+      policy: 'drop_source',
+      confirmLabel: '确认备份并移除',
+    })
   }
 
-  function handleCleanupAllDuplicates() {
-    if (duplicateEntries.length === 0) return
-    if (!window.confirm(`确定清理全部 ${duplicateEntries.length} 个完全重复的待整理源文件吗？（所有文件均会先备份至 .organize_backup，库内文件不受影响）`)) {
-      return
-    }
-    execute(duplicateEntries.map((e) => e.id), 'dedupe')
+  function handleCleanupFilteredDuplicates() {
+    if (filteredDuplicateEntries.length === 0) return
+    setConfirmExec({
+      title: `确认清理当前筛选重复 ${filteredDuplicateEntries.length} 项`,
+      subtitle: '仅处理当前筛选范围内的完全重复源文件（均先备份至 .organize_backup，库内文件不受影响）。',
+      ids: filteredDuplicateEntries.map((e) => e.id),
+      entries: filteredDuplicateEntries,
+      policy: 'dedupe',
+      confirmLabel: `确认清理 ${filteredDuplicateEntries.length} 项`,
+    })
   }
 
-  function handleRenameAllConflicts() {
-    if (conflictEntries.length === 0) return
-    if (!window.confirm(`确定将全部 ${conflictEntries.length} 个冲突文件处理吗？（完全重复项清理源文件，不同内容自动重命名为「文件名 (1)」保留两份）`)) {
-      return
-    }
-    execute(conflictEntries.map((e) => e.id), 'rename')
+  function handleRenameFilteredConflicts() {
+    if (filteredConflictEntries.length === 0) return
+    setConfirmExec({
+      title: `确认处理当前筛选冲突 ${filteredConflictEntries.length} 项`,
+      subtitle: '仅处理当前筛选范围：完全重复项清理源文件，内容不同项重命名为「文件名 (1)」保留两份。',
+      ids: filteredConflictEntries.map((e) => e.id),
+      entries: filteredConflictEntries,
+      policy: 'rename',
+      confirmLabel: `确认处理 ${filteredConflictEntries.length} 项`,
+    })
   }
 
   async function refresh() {
@@ -690,9 +780,9 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                 <span className="hud-chip"><i className="hud-chip__dot" style={{ background: 'var(--danger)' }} />失败 <b>{summary?.failed ?? 0}</b></span>
               </div>
 
-              {conflictEntries.length > 0 && (
+              {filteredConflictEntries.length > 0 && (
                 <div
-                  className="card mono"
+                  className="card"
                   style={{
                     padding: '10px 14px',
                     marginBottom: 12,
@@ -702,50 +792,54 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                     alignItems: 'center',
                     gap: 10,
                     flexWrap: 'wrap',
-                    fontSize: 12,
+                    fontSize: 12.5,
                   }}
                 >
                   <span style={{ color: 'var(--warning)' }}>
-                    检测到 {conflictEntries.length} 个同名冲突（其中 {duplicateEntries.length} 个与库内文件/音频流完全一致，可安全清理；{conflictEntries.length - duplicateEntries.length} 个内容不同）
+                    当前筛选命中 {filteredConflictEntries.length} 个同名冲突
+                    {filteredConflictEntries.length < conflictEntries.length ? `（全计划共 ${conflictEntries.length} 个）` : ''}
+                    ，其中 {filteredDuplicateEntries.length} 个完全重复可安全清理
                   </span>
                   <span style={{ flex: 1 }} />
                   <button
                     type="button"
                     className="btn btn--ghost btn--sm"
-                    style={{ height: 26, borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
+                    style={{ height: 28, borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
                     onClick={() => setStyleFilter((v) => (v === 'conflict' ? 'all' : 'conflict'))}
                   >
                     {styleFilter === 'conflict' ? '显示全部' : `只看冲突 (${conflictEntries.length})`}
                   </button>
-                  {duplicateEntries.length > 0 && (
+                  {filteredDuplicateEntries.length > 0 && (
                     <button
                       type="button"
                       className="btn btn--sm"
-                      style={{ height: 26, borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
+                      style={{ height: 28, borderColor: 'var(--warning-border)', color: 'var(--warning)' }}
                       disabled={busy || plan?.mount_health?.ok === false}
-                      onClick={handleCleanupAllDuplicates}
+                      onClick={handleCleanupFilteredDuplicates}
                     >
-                      一键清理全部重复 ({duplicateEntries.length})
+                      清理当前筛选重复 ({filteredDuplicateEntries.length})
                     </button>
                   )}
                   <button
                     type="button"
                     className="btn btn--ghost btn--sm"
-                    style={{ height: 26 }}
+                    style={{ height: 28 }}
                     disabled={busy || plan?.mount_health?.ok === false}
-                    onClick={handleRenameAllConflicts}
+                    onClick={handleRenameFilteredConflicts}
                   >
-                    全部重命名/去重
+                    处理当前筛选冲突 ({filteredConflictEntries.length})
                   </button>
                 </div>
               )}
 
               {job?.running && (
                 <div className="card" style={{ padding: '14px 18px', marginBottom: 16 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 'var(--fs-sm)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 'var(--fs-sm)', gap: 8, flexWrap: 'wrap' }}>
                     <span>
-                      <b className="display" style={{ color: 'var(--accent)', letterSpacing: '0.06em' }}>后台整理中</b>
-                      {job.current_file ? <span className="muted mono" style={{ fontSize: 12 }}> · {job.current_file}</span> : null}
+                      <b className="display" style={{ color: 'var(--accent)' }}>后台整理中</b>
+                      {job.current_file ? (
+                        <span className="muted path-wrap" style={{ fontSize: 12 }}> · {privacyMode ? MASK_TEXT : job.current_file}</span>
+                      ) : null}
                     </span>
                     <span className="mono muted" style={{ fontSize: 12 }}>
                       {job.completed} / {job.total}（OK {job.done} · SKIP {job.skipped} · ERR {job.failed}）
@@ -837,20 +931,39 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   标签失败仍移动
                 </label>
                 <span className="toolbar__spacer" />
-                {toast && <span className="mono" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
+                {toast && <span className="muted" style={{ fontSize: 12, color: 'var(--accent)' }}>{toast}</span>}
+                {preselectedCount > 0 && selected.size > 0 && (
+                  <span className="badge badge--planned" title="系统已自动预选高置信度条目，可随时清空">
+                    系统预选 {preselectedCount} 项
+                  </span>
+                )}
                 <button
-                  className="btn btn--sm"
-                  disabled={busy || visibleSelectedIds.length === 0 || plan?.mount_health?.ok === false}
-                  onClick={() => execute(visibleSelectedIds)}
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  disabled={busy || selectable.length === 0}
+                  onClick={selectCurrentFiltered}
                 >
-                  执行选中 ({visibleSelectedIds.length})
+                  选中当前筛选的 {selectable.length} 项
                 </button>
+                {selected.size > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--sm"
+                    disabled={busy}
+                    onClick={clearSelection}
+                  >
+                    清空选择
+                  </button>
+                )}
                 <button
+                  type="button"
                   className="btn btn--primary btn--sm"
-                  disabled={busy || selectable.length === 0 || plan?.mount_health?.ok === false}
-                  onClick={() => execute(selectable.map((e) => e.id))}
+                  disabled={busy || visibleSelectedIds.length === 0 || plan?.mount_health?.ok === false}
+                  title={visibleSelectedIds.length === 0 ? '请先勾选要入库的项目' : '打开确认清单核对后再执行'}
+                  onClick={openExecutePreview}
                 >
-                  {busy ? 'EXECUTING…' : folder === 'all' && profileFilter === 'all' && styleFilter === 'all' ? '执行全部' : '执行当前筛选'}
+                  {busy ? '执行中…' : `预览已选 ${visibleSelectedIds.length} 项`}
+                  {!busy && <Icon name="arrow-right" size={14} />}
                 </button>
               </div>
 
@@ -967,11 +1080,21 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                             </div>
 
                             <div onClick={() => canSelect && toggleOne(entry.id)} style={{ cursor: canSelect ? 'pointer' : 'default' }}>
-                              <MediaThumbStrip entry={entry} ffmpegAvailable={ffmpegAvailable} />
+                              {privacyMode ? (
+                                <div className="thumb-strip" style={{ gridTemplateColumns: '1fr' }}>
+                                  <div className="thumb-slot" style={{ aspectRatio: '16 / 9' }}>
+                                    <span className="muted" style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                      <Icon name="eye-off" size={14} /> 隐私模式已隐藏
+                                    </span>
+                                  </div>
+                                </div>
+                              ) : (
+                                <MediaThumbStrip entry={entry} ffmpegAvailable={ffmpegAvailable} />
+                              )}
                             </div>
 
-                            <div className="thumb-card__title mono" title={entry.filename}>
-                              {entry.filename}
+                            <div className="thumb-card__title path-wrap" title={privacyMode ? undefined : entry.filename}>
+                              {privacyMode ? MASK_TEXT : entry.filename}
                             </div>
 
                             <div className="thumb-card__foot">
@@ -1151,7 +1274,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                               <span className="chan">
                                 <i className="chan__dot" style={{ background: channelColor(entry.channel_folder) }} />
-                                <span className="chan__name">{entry.channel_folder || '下载根目录'}</span>
+                                <span className="chan__name">{privacyMode ? MASK_TEXT : (entry.channel_folder || '下载根目录')}</span>
                               </span>
                               {entry.profile_name && (
                                 <span
@@ -1299,7 +1422,9 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                             )}
                           </td>
                           <td>
-                            <span className="path" title={entry.target || entry.reason}>{renderPath(entry, (plan?.target_roots?.length ?? 0) > 1)}</span>
+                            <span className="path path-wrap" title={privacyMode ? undefined : (entry.target || entry.reason)}>
+                              {privacyMode ? MASK_TEXT : renderPath(entry, (plan?.target_roots?.length ?? 0) > 1)}
+                            </span>
                           </td>
                           <td title={entry.message || entry.reason}>
                             <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
@@ -1639,8 +1764,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
           <div className="preview-dock__head">
             <span className="hud-kicker">媒体预览</span>
             <span className={`fname__ic ${fileKind(previewEntry.filename)}`}>{fileTag(previewEntry.filename)}</span>
-            <b style={{ fontSize: 13, maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={previewEntry.filename}>
-              {previewEntry.filename}
+            <b style={{ fontSize: 13, maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={privacyMode ? undefined : previewEntry.filename}>
+              {privacyMode ? MASK_TEXT : previewEntry.filename}
             </b>
             <span style={{ flex: 1 }} />
             {previewEntry.status === 'planned' && (
@@ -1678,7 +1803,11 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
             </button>
           </div>
           <div className="preview-dock__media">
-            {previewEntry.kind === 'audio' ? (
+            {privacyMode ? (
+              <div className="muted" style={{ padding: 24, textAlign: 'center', fontSize: 13 }}>
+                已开启全局隐私模式，关闭后可预览媒体内容
+              </div>
+            ) : previewEntry.kind === 'audio' ? (
               <audio key={previewEntry.id} controls autoPlay src={api.previewOrganizeUrl(previewEntry.id)} />
             ) : previewEntry.kind === 'image' ? (
               <img key={previewEntry.id} alt={previewEntry.filename} src={api.previewOrganizeUrl(previewEntry.id)} style={{ maxHeight: 280, maxWidth: '100%', objectFit: 'contain' }} />
@@ -1688,6 +1817,61 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
           </div>
         </div>
       )}
+
+      {/* 入库执行 / 冲突清理确认弹窗（严格展示本次提交的精确 entry_ids） */}
+      <ConfirmDialog
+        open={Boolean(confirmExec)}
+        title={confirmExec?.title || ''}
+        subtitle={confirmExec?.subtitle}
+        maxWidth={820}
+        onClose={() => setConfirmExec(null)}
+        footer={
+          confirmExec ? (
+            <>
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                共提交 <b className="num">{confirmExec.ids.length}</b> 项（不会扩大到未勾选条目）
+              </span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn btn--sm" onClick={() => setConfirmExec(null)}>
+                  返回调整
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  disabled={busy || confirmExec.ids.length === 0}
+                  onClick={() => void execute(confirmExec.ids, confirmExec.policy)}
+                >
+                  {confirmExec.confirmLabel}
+                </button>
+              </div>
+            </>
+          ) : null
+        }
+      >
+        {confirmExec && confirmExec.entries.map((entry) => (
+          <div key={entry.id} className="preview-row-card">
+            <div className="preview-row-card__head">
+              <span className="path-wrap" style={{ fontWeight: 600, flex: '1 1 200px' }}>
+                {privacyMode ? MASK_TEXT : entry.filename}
+              </span>
+              {entry.conflict && (
+                <span className="badge badge--conflict">{entry.duplicate ? '完全重复' : '同名冲突'}</span>
+              )}
+              <span className="badge badge--queued">{layoutChipLabel(entry.rule_layout || '')}</span>
+            </div>
+            <div className="preview-row-card__paths">
+              <PathText label="从" value={entry.channel_folder || '下载根目录'} privacyMode={privacyMode} />
+              <PathText
+                label="到"
+                value={confirmExec.policy === 'drop_source' || (confirmExec.policy === 'dedupe' && entry.duplicate)
+                  ? '备份至 .organize_backup 并移除源文件'
+                  : (entry.target || '规则跳过')}
+                privacyMode={privacyMode}
+              />
+            </div>
+          </div>
+        ))}
+      </ConfirmDialog>
     </div>
   )
 }
