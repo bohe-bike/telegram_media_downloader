@@ -581,11 +581,32 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     })
   }
 
+  function batchBackupSubtitle(entries: OrganizeEntry[], kind: 'dedupe' | 'rename'): string {
+    const hasPeach = entries.some((e) => e.rule_layout === 'peach_vault')
+    const hasOrdinary = entries.some((e) => e.rule_layout !== 'peach_vault')
+    if (kind === 'dedupe') {
+      if (hasPeach && hasOrdinary) {
+        return '仅处理当前筛选范围内的完全重复源文件：Peach 规则优先移入 Peach 回收站，普通规则备份至 .organize_backup，具体以每条结果为准，库内文件不受影响。'
+      }
+      if (hasPeach) {
+        return '仅处理当前筛选范围内的完全重复源文件：优先移入 Peach 回收站（回退时备份至 .organize_backup），库内文件不受影响。'
+      }
+      return '仅处理当前筛选范围内的完全重复源文件：将备份至 .organize_backup 后移除，可随时回滚，库内文件不受影响。'
+    }
+    if (hasPeach && hasOrdinary) {
+      return '相同内容将自动去重（Peach 规则优先移入 Peach 回收站，普通规则备份至 .organize_backup，具体以每条结果为准），不同内容重命名为「文件名 (1)」保留两份。'
+    }
+    if (hasPeach) {
+      return '相同内容将自动去重（优先移入 Peach 回收站，回退时备份至 .organize_backup），不同内容重命名为「文件名 (1)」保留两份。'
+    }
+    return '相同内容将自动去重（备份至 .organize_backup，可随时回滚），不同内容重命名为「文件名 (1)」保留两份。'
+  }
+
   function handleCleanupFilteredDuplicates() {
     if (filteredDuplicateEntries.length === 0) return
     setConfirmExec({
       title: `确认清理当前筛选重复 ${filteredDuplicateEntries.length} 项`,
-      subtitle: '仅处理当前筛选范围内的完全重复源文件：优先移入 Peach 回收站（回退时备份至 .organize_backup），库内文件不受影响。',
+      subtitle: batchBackupSubtitle(filteredDuplicateEntries, 'dedupe'),
       scopeHint: `按当前筛选范围提交 ${filteredDuplicateEntries.length} 项（可能包含未勾选的同筛选冲突项），请核对上方清单`,
       ids: filteredDuplicateEntries.map((e) => e.id),
       entries: filteredDuplicateEntries,
@@ -598,7 +619,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
     if (filteredConflictEntries.length === 0) return
     setConfirmExec({
       title: `确认处理当前筛选冲突 ${filteredConflictEntries.length} 项`,
-      subtitle: '相同内容将自动去重（移入 Peach 回收站，回退时备份至 .organize_backup），不同内容重命名为「文件名 (1)」保留两份。',
+      subtitle: batchBackupSubtitle(filteredConflictEntries, 'rename'),
       scopeHint: `按当前筛选范围提交 ${filteredConflictEntries.length} 项（可能包含未勾选的同筛选冲突项），请核对上方清单`,
       ids: filteredConflictEntries.map((e) => e.id),
       entries: filteredConflictEntries,
@@ -1124,9 +1145,9 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                     whiteSpace: 'nowrap',
                                     maxWidth: 165,
                                   }}
-                                  title={entry.style_group}
+                                  title={privacyMode ? undefined : entry.style_group}
                                 >
-                                  {entry.style_group}
+                                  {privacyMode ? MASK_TEXT : entry.style_group}
                                 </span>
                               )}
                               <span style={{ flex: 1 }} />
@@ -1399,7 +1420,7 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                                           checked={saveAlias}
                                           onChange={(e) => setSaveAlias(e.target.checked)}
                                         />
-                                        记住别名（{entry.author} → {trimmedEdit}）
+                                        {privacyMode ? '记住别名映射' : `记住别名（${entry.author} → ${trimmedEdit}）`}
                                       </label>
                                     )}
                                     {entry.channel_folder && trimmedEdit && (

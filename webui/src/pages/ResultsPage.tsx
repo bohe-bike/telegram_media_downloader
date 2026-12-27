@@ -416,12 +416,20 @@ export function ResultsPage({ onAuthRequired }: Props) {
                     <td>
                       <span className="fname">
                         <span className={`fname__ic ${fileKind(item.filename)}`}>{fileTag(item.filename)}</span>
-                        <span className="fname__txt" title={item.source}>{item.filename}</span>
+                        <span className="fname__txt" title={privacyMode ? undefined : item.source}>
+                          {privacyMode ? MASK_TEXT : item.filename}
+                        </span>
                       </span>
                     </td>
-                    <td style={{ color: 'var(--accent)' }}>{item.author || '未整理'}</td>
-                    <td className="mono muted" style={{ maxWidth: 320, fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.target}>
-                      {item.target}
+                    <td style={{ color: 'var(--accent)' }}>
+                      {privacyMode ? (item.author ? MASK_TEXT : '未整理') : (item.author || '未整理')}
+                    </td>
+                    <td
+                      className="mono muted"
+                      style={{ maxWidth: 320, fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      title={privacyMode ? undefined : item.target}
+                    >
+                      {privacyMode ? MASK_TEXT : item.target}
                     </td>
                     <td className="num muted">{item.file_size_fmt}</td>
                     <td className="mono faint" style={{ fontSize: 11 }}>{formatTs(item.created_at)}</td>
@@ -471,11 +479,13 @@ export function ResultsPage({ onAuthRequired }: Props) {
                     <td>
                       <span className="fname">
                         <span className={`fname__ic ${fileKind(fp.filename)}`}>{fileTag(fp.filename)}</span>
-                        <span className="fname__txt" title={fp.save_path || fp.filename}>{fp.filename}</span>
+                        <span className="fname__txt" title={privacyMode ? undefined : (fp.save_path || fp.filename)}>
+                          {privacyMode ? MASK_TEXT : fp.filename}
+                        </span>
                       </span>
                     </td>
                     <td>{privacyMode ? MASK_TEXT : (fp.chat_title || fp.chat_id || '—')}</td>
-                    <td className="mono" style={{ fontSize: 11, color: 'var(--accent)' }} title={fp.sha256 ? `SHA-256: ${fp.sha256}` : undefined}>
+                    <td className="mono" style={{ fontSize: 11, color: 'var(--accent)' }} title={privacyMode ? undefined : (fp.sha256 ? `SHA-256: ${fp.sha256}` : undefined)}>
                       {fp.file_unique_id}
                     </td>
                     <td className="num muted">{fp.file_size_fmt}</td>

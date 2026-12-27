@@ -52,6 +52,14 @@ const ALL_MODE_OPTIONS: Array<{ key: PeachInboxTargetMode; label: string }> = [
 
 const ANIME_SUBCATEGORIES = ['', 'MMD', '3D', '2D', '游戏动画']
 
+const EMPTY_TARGET_CHOICE: PeachInboxTargetChoice = {
+  category: '02_素人_社媒',
+  mode: 'split_by_account',
+  source: '',
+  subcategory: '',
+  folder_name: '',
+}
+
 const PREVIEW_STATUS_TABS: Array<{ key: string; label: string }> = [
   { key: '', label: '全部' },
   { key: 'review', label: '冲突/保留' },
@@ -170,6 +178,16 @@ export function PeachInboxTab({
   const onNoticeRef = useRef(onNotice)
   const onAuthRequiredRef = useRef(onAuthRequired)
   const previewTriggerRef = useRef<HTMLElement | null>(null)
+  const mobileTargetBtnRef = useRef<HTMLButtonElement | null>(null)
+  const sourceDirtyRef = useRef(false)
+  const folderDirtyRef = useRef(false)
+  const sourceInputRef = useRef('')
+  const folderInputRef = useRef('')
+  const latestChoiceRef = useRef<PeachInboxTargetChoice>(EMPTY_TARGET_CHOICE)
+  const snapshotVersionRef = useRef(0)
+  const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(true))
+  const inFlightSavesRef = useRef(0)
+  const loadGroupsSeqRef = useRef(0)
   useEffect(() => {
     onNoticeRef.current = onNotice
   }, [onNotice])
@@ -202,6 +220,7 @@ export function PeachInboxTab({
 
   // 仅读取本地 SQLite 分组快照，绝不在挂载或切视图时自动触发磁盘扫描
   const loadGroups = useCallback(async () => {
+    const seq = ++loadGroupsSeqRef.current
     setLoading(true)
     try {
       const res = await api.getPeachInboxGroups({
@@ -210,11 +229,21 @@ export function PeachInboxTab({
         status: statusFilter,
         sample_seed: sampleSeed,
       })
-      setData(res)
+      if (seq !== loadGroupsSeqRef.current) return
+      snapshotVersionRef.current = res.version || 0
+      setData((prev) => {
+        if (inFlightSavesRef.current > 0 && prev?.draft) {
+          return { ...res, draft: prev.draft }
+        }
+        return res
+      })
     } catch (err) {
+      if (seq !== loadGroupsSeqRef.current) return
       handleErr(err, '读取待整理分组失败')
     } finally {
-      setLoading(false)
+      if (seq === loadGroupsSeqRef.current) {
+        setLoading(false)
+      }
     }
   }, [dirFilter, handleErr, sampleSeed, statusFilter, view])
 
@@ -262,41 +291,84 @@ export function PeachInboxTab({
       excluded_items: [],
       deferred_items: [],
       item_overrides: {},
-      target_choice: {
-        category: '02_素人_社媒',
-        mode: 'split_by_account',
-        source: '',
-        subcategory: '',
-        folder_name: '',
-      },
+      target_choice: EMPTY_TARGET_CHOICE,
       can_undo: false,
     }
   }, [data?.draft])
 
   useEffect(() => {
-    setSourceInput(draft.target_choice.source || '')
-    setFolderInput(draft.target_choice.folder_name || '')
-  }, [draft.target_choice.folder_name, draft.target_choice.source])
-
-  const persistDraft = useCallback(async (patch: PeachInboxDraftPayload): Promise<boolean> => {
-    clearPreviewState()
-    setSavingDraft(true)
-    try {
-      const res = await api.savePeachInboxDraft({
-        version: data?.version || draft.version || 0,
-        ...patch,
-      })
-      if (res.draft) {
-        await loadGroups()
-        if (expandedGroup) void loadGroupItems(expandedGroup, groupItemsOffset)
-      }
-      return true
-    } catch (err) {
-      handleErr(err, '保存分拣草稿失败')
-      return false
-    } finally {
-      setSavingDraft(false)
+    if (inFlightSavesRef.current > 0) return
+    const tc = draft.target_choice
+    latestChoiceRef.current = {
+      ...tc,
+      source: sourceDirtyRef.current ? sourceInputRef.current : (tc.source || ''),
+      folder_name: folderDirtyRef.current ? folderInputRef.current : (tc.folder_name || ''),
     }
+    if (!sourceDirtyRef.current) {
+      const nextSource = tc.source || ''
+      sourceInputRef.current = nextSource
+      setSourceInput(nextSource)
+    }
+    if (!folderDirtyRef.current) {
+      const nextFolder = tc.folder_name || ''
+      folderInputRef.current = nextFolder
+      setFolderInput(nextFolder)
+    }
+  }, [draft.target_choice])
+
+  const persistDraft = useCallback((patch: PeachInboxDraftPayload): Promise<boolean> => {
+    clearPreviewState()
+    inFlightSavesRef.current += 1
+    setSavingDraft(true)
+    const run = async (): Promise<boolean> => {
+      try {
+        const res = await api.savePeachInboxDraft({
+          version: snapshotVersionRef.current || data?.version || draft.version || 0,
+          ...patch,
+        })
+        if (res.draft) {
+          const serverChoice = res.draft.target_choice || EMPTY_TARGET_CHOICE
+          if (patch.action === 'undo') {
+            sourceDirtyRef.current = false
+            folderDirtyRef.current = false
+            const nextSource = serverChoice.source || ''
+            const nextFolder = serverChoice.folder_name || ''
+            sourceInputRef.current = nextSource
+            folderInputRef.current = nextFolder
+            setSourceInput(nextSource)
+            setFolderInput(nextFolder)
+            latestChoiceRef.current = { ...serverChoice }
+          } else if (patch.target_choice) {
+            if ((patch.target_choice.source || '') === sourceInputRef.current) {
+              sourceDirtyRef.current = false
+            }
+            if ((patch.target_choice.folder_name || '') === folderInputRef.current) {
+              folderDirtyRef.current = false
+            }
+            latestChoiceRef.current = {
+              ...serverChoice,
+              source: sourceDirtyRef.current ? sourceInputRef.current : (serverChoice.source || ''),
+              folder_name: folderDirtyRef.current ? folderInputRef.current : (serverChoice.folder_name || ''),
+            }
+          }
+          setData((prev) => (prev ? { ...prev, draft: res.draft } : prev))
+          if (inFlightSavesRef.current === 1) {
+            void loadGroups()
+            if (expandedGroup) void loadGroupItems(expandedGroup, groupItemsOffset)
+          }
+        }
+        return true
+      } catch (err) {
+        handleErr(err, '保存分拣草稿失败')
+        return false
+      } finally {
+        inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1)
+        setSavingDraft(inFlightSavesRef.current > 0)
+      }
+    }
+    const nextPromise = saveChainRef.current.then(run, run)
+    saveChainRef.current = nextPromise
+    return nextPromise
   }, [clearPreviewState, data?.version, draft.version, expandedGroup, groupItemsOffset, handleErr, loadGroupItems, loadGroups])
 
   const toggleGroupSelected = (grp: PeachInboxGroup, selectAllAcrossDirs = false, forceSelected?: boolean) => {
@@ -411,17 +483,34 @@ export function PeachInboxTab({
   }, [handleErr])
 
   const handlePreview = async () => {
-    // 按钮随后会进入 disabled 状态并失焦，提前保存触发控件用于关闭弹窗/Esc 后归还焦点
-    previewTriggerRef.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+    // 手机端底部抽屉随后会关闭卸载，提前将焦点归还目标回退到常驻的「选择去向」按钮
+    const activeEl = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
       ? document.activeElement
       : null
+    previewTriggerRef.current = showTargetSheet && mobileTargetBtnRef.current
+      ? mobileTargetBtnRef.current
+      : activeEl
     setLoadingPreview(true)
     setShowTargetSheet(false)
     try {
-      if (sourceInput !== draft.target_choice.source || folderInput !== draft.target_choice.folder_name) {
-        const ok = await persistDraft({
-          target_choice: { ...draft.target_choice, source: sourceInput, folder_name: folderInput },
-        })
+      const pendingOk = await saveChainRef.current
+      if (!pendingOk) return
+      const curSource = sourceInputRef.current
+      const curFolder = folderInputRef.current
+      const latest = latestChoiceRef.current
+      if (
+        sourceDirtyRef.current
+        || folderDirtyRef.current
+        || curSource !== (latest.source || '')
+        || curFolder !== (latest.folder_name || '')
+      ) {
+        const merged: PeachInboxTargetChoice = {
+          ...latest,
+          source: curSource,
+          folder_name: curFolder,
+        }
+        latestChoiceRef.current = merged
+        const ok = await persistDraft({ target_choice: merged })
         if (!ok) return
       }
       const res = await api.previewPeachInbox(view, conflictPolicy, allowConflicts)
@@ -471,17 +560,23 @@ export function PeachInboxTab({
   }
 
   const updateChoice = (patch: Partial<PeachInboxTargetChoice>) => {
-    const nextCategory = patch.category ?? draft.target_choice.category
-    let nextMode = patch.mode ?? draft.target_choice.mode
+    const base: PeachInboxTargetChoice = {
+      ...latestChoiceRef.current,
+      source: sourceInputRef.current,
+      folder_name: folderInputRef.current,
+    }
+    const nextCategory = patch.category ?? base.category
+    let nextMode = patch.mode ?? base.mode
     if (nextCategory !== '02_素人_社媒' && nextMode === 'split_by_account') {
       nextMode = 'keep_collection'
     }
     const next: PeachInboxTargetChoice = {
-      ...draft.target_choice,
+      ...base,
       ...patch,
       category: nextCategory,
       mode: nextMode,
     }
+    latestChoiceRef.current = next
     void persistDraft({ target_choice: next })
   }
 
@@ -558,7 +653,7 @@ export function PeachInboxTab({
       <div style={{ padding: 10, borderRadius: 10, background: 'var(--surface-2)', fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
         <span className="muted">目标示例（实际路径以预览为准）</span>
         <PathText
-          value={exampleTargetPath(draft.target_choice, data?.unknown_platform_dir || '其他来源')}
+          value={exampleTargetPath({ ...draft.target_choice, source: sourceInput, folder_name: folderInput }, data?.unknown_platform_dir || '其他来源')}
           privacyMode={privacyMode}
         />
       </div>
@@ -596,13 +691,22 @@ export function PeachInboxTab({
                   type={privacyMode && !revealDraftInputs ? 'password' : 'text'}
                   placeholder="例如 x / tg / 其他来源"
                   value={sourceInput}
-                  onChange={(e) => setSourceInput(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    sourceDirtyRef.current = true
+                    sourceInputRef.current = val
+                    setSourceInput(val)
+                  }}
                   onBlur={() => {
-                    if (sourceInput !== draft.target_choice.source) updateChoice({ source: sourceInput })
+                    if (sourceInputRef.current !== (latestChoiceRef.current.source || '')) {
+                      updateChoice({ source: sourceInputRef.current })
+                    } else {
+                      sourceDirtyRef.current = false
+                    }
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && sourceInput !== draft.target_choice.source) {
-                      updateChoice({ source: sourceInput })
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && sourceInputRef.current !== (latestChoiceRef.current.source || '')) {
+                      updateChoice({ source: sourceInputRef.current })
                     }
                   }}
                 />
@@ -616,13 +720,22 @@ export function PeachInboxTab({
                 type={privacyMode && !revealDraftInputs ? 'password' : 'text'}
                 placeholder="填写则合并到该目录名"
                 value={folderInput}
-                onChange={(e) => setFolderInput(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value
+                  folderDirtyRef.current = true
+                  folderInputRef.current = val
+                  setFolderInput(val)
+                }}
                 onBlur={() => {
-                  if (folderInput !== draft.target_choice.folder_name) updateChoice({ folder_name: folderInput })
+                  if (folderInputRef.current !== (latestChoiceRef.current.folder_name || '')) {
+                    updateChoice({ folder_name: folderInputRef.current })
+                  } else {
+                    folderDirtyRef.current = false
+                  }
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && folderInput !== draft.target_choice.folder_name) {
-                    updateChoice({ folder_name: folderInput })
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && folderInputRef.current !== (latestChoiceRef.current.folder_name || '')) {
+                    updateChoice({ folder_name: folderInputRef.current })
                   }
                 }}
               />
@@ -667,11 +780,12 @@ export function PeachInboxTab({
         type="button"
         className="btn btn--primary"
         style={{ width: '100%', justifyContent: 'center' }}
-        disabled={savingDraft || busy || loadingPreview || counts.selected === 0}
+        disabled={busy || loadingPreview || counts.selected === 0}
+        aria-busy={savingDraft || loadingPreview}
         onClick={() => void handlePreview()}
       >
-        {savingDraft ? '保存中…' : (loadingPreview ? '生成中…' : `预览移动 ${counts.selected} 部`)}
-        {!savingDraft && !loadingPreview && <Icon name="arrow-right" size={15} />}
+        {loadingPreview ? '生成中…' : `预览移动 ${counts.selected} 部`}
+        {!loadingPreview && <Icon name="arrow-right" size={15} />}
       </button>
 
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -1131,6 +1245,7 @@ export function PeachInboxTab({
           <div className="muted" style={{ fontSize: 12 }}>{categoryShortLabel(draft.target_choice.category)}</div>
         </div>
         <button
+          ref={mobileTargetBtnRef}
           type="button"
           className="btn btn--primary"
           onClick={() => setShowTargetSheet(true)}
@@ -1318,7 +1433,11 @@ export function PeachInboxTab({
                   </div>
                   <div className="preview-row-card__paths">
                     <PathText label="从" value={parentDirFromRel(row.src_rel)} privacyMode={!showDetail} />
-                    <PathText label="到" value={parentDirFromRel(row.dst_rel)} privacyMode={!showDetail} />
+                    <PathText
+                      label="到"
+                      value={row.renamed || fileNameFromRel(row.src_rel) !== fileNameFromRel(row.dst_rel) ? row.dst_rel : parentDirFromRel(row.dst_rel)}
+                      privacyMode={!showDetail}
+                    />
                   </div>
                   <div className="muted" style={{ fontSize: 12.5 }}>
                     {showDetail ? row.reason : safePreviewReason(row)}

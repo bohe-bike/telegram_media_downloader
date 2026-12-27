@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
 import type { AutoSyncStatus, ChannelSubscription } from '../api/types'
 import { Icon } from '../components/Icon'
+import { MASK_TEXT, usePrivacy } from '../lib/usePrivacy'
 
 interface Props {
   onAuthRequired: () => void
@@ -29,6 +30,7 @@ const EMPTY_EDITOR: EditorState = {
 }
 
 export function ChannelsPage({ onAuthRequired, onCount }: Props) {
+  const { privacyMode } = usePrivacy()
   const [channels, setChannels] = useState<ChannelSubscription[]>([])
   const [canSync, setCanSync] = useState(false)
   const [canSyncAll, setCanSyncAll] = useState(false)
@@ -124,7 +126,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
   }
 
   async function handleDelete(ch: ChannelSubscription) {
-    if (!window.confirm(`确认移除频道订阅 ${ch.chat_id_str} 吗？`)) return
+    if (!window.confirm(`确认移除频道订阅 ${privacyMode ? MASK_TEXT : ch.chat_id_str} 吗？`)) return
     setBusyKey(`del:${ch.chat_id_str}`)
     setToast('')
     try {
@@ -253,11 +255,11 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
                 <tr key={ch.chat_id_str}>
                   <td>
                     <div className="mono" style={{ fontWeight: 600, color: 'var(--text)' }}>
-                      {ch.chat_id_str}
+                      {privacyMode ? MASK_TEXT : ch.chat_id_str}
                     </div>
                     {ch.upload_telegram_chat_id && (
                       <div className="mono muted" style={{ fontSize: 11, marginTop: 2 }}>
-                        FORWARD → {ch.upload_telegram_chat_id}
+                        FORWARD → {privacyMode ? MASK_TEXT : ch.upload_telegram_chat_id}
                       </div>
                     )}
                   </td>
@@ -265,7 +267,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
                   <td>
                     {ch.download_filter ? (
                       <code className="mono" style={{ fontSize: 12, color: 'var(--accent)', wordBreak: 'break-all' }}>
-                        {ch.download_filter}
+                        {privacyMode ? MASK_TEXT : ch.download_filter}
                       </code>
                     ) : (
                       <span className="mono muted" style={{ fontSize: 12 }}>ALL // 无过滤（全量）</span>
@@ -329,7 +331,9 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
               <div>
                 <span className="hud-kicker">频道订阅 · {editor.originalChatId ? 'EDIT' : 'NEW'}</span>
                 <h3 className="display" style={{ margin: '4px 0 0', fontSize: 17 }}>
-                  {editor.originalChatId ? `编辑频道 ${editor.originalChatId}` : '添加频道订阅'}
+                  {editor.originalChatId
+                    ? (privacyMode ? `编辑频道 ${MASK_TEXT}` : `编辑频道 ${editor.originalChatId}`)
+                    : '添加频道订阅'}
                 </h3>
               </div>
               <button type="button" className="btn btn--sm btn--ghost" onClick={() => setEditor(EMPTY_EDITOR)}>
