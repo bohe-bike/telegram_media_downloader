@@ -192,6 +192,10 @@ export function PeachInboxTab({
   const lastSaveErrorRef = useRef<{ kind: 'target' | 'other' | 'undo'; isConflict: boolean; message: string } | null>(null)
   const loadGroupsSeqRef = useRef(0)
   const loadItemsSeqRef = useRef(0)
+  const previewReqSeqRef = useRef(0)
+  const previewPageSeqRef = useRef(0)
+  const activePreviewIdRef = useRef('')
+  activePreviewIdRef.current = previewResult?.preview_id || ''
   const activeQueryRef = useRef({
     view,
     dir: dirFilter === 'all' ? '' : dirFilter,
@@ -215,7 +219,13 @@ export function PeachInboxTab({
     onAuthRequiredRef.current = onAuthRequired
   }, [onAuthRequired])
 
-  const clearPreviewState = useCallback(() => {
+  const clearPreviewState = useCallback((invalidateInFlight = true) => {
+    if (invalidateInFlight) {
+      previewReqSeqRef.current += 1
+      previewPageSeqRef.current += 1
+      setLoadingPreview(false)
+    }
+    activePreviewIdRef.current = ''
     setPreviewResult(null)
     setPreviewRows([])
     setPreviewRowsTotal(0)
@@ -400,8 +410,11 @@ export function PeachInboxTab({
     }
   }, [draft.target_choice])
 
-  const persistDraft = useCallback((patch: PeachInboxDraftPayload): Promise<boolean> => {
-    clearPreviewState()
+  const persistDraft = useCallback((
+    patch: PeachInboxDraftPayload,
+    options?: { preservePreviewRequest?: boolean },
+  ): Promise<boolean> => {
+    clearPreviewState(!options?.preservePreviewRequest)
     const saveSeq = ++saveSeqRef.current
     const kind: 'target' | 'other' | 'undo' =
       patch.action === 'undo'
@@ -496,6 +509,9 @@ export function PeachInboxTab({
         } else {
           handleErr(err, '保存分拣草稿失败')
         }
+        if (kind === 'other' && inFlightSavesRef.current === 1) {
+          void loadGroupsRef.current()
+        }
         resolveResult(false)
       } finally {
         inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1)
@@ -514,6 +530,19 @@ export function PeachInboxTab({
     if (selectAllAcrossDirs) {
       onNoticeRef.current('info', `已请求跨目录全选该组共 ${grp.total_video_count ?? grp.video_count} 部视频`)
     }
+    // 立即按明确意图更新勾选态，避免失焦保存期间连续点击基于旧状态取反
+    setData((prev) => {
+      if (!prev) return prev
+      const nextGroups = prev.groups.map((g) => {
+        if (g.group_key !== grp.group_key) return g
+        return {
+          ...g,
+          selected: nextSelected,
+          ...(nextSelected ? {} : { partial_selected: false, selected_count: 0 }),
+        }
+      })
+      return { ...prev, groups: nextGroups }
+    })
     void persistDraft({
       action: 'select_group',
       group_key: grp.group_key,
@@ -599,6 +628,7 @@ export function PeachInboxTab({
     status = '',
   ) => {
     if (!previewId) return
+    const pageSeq = ++previewPageSeqRef.current
     setLoadingPreviewRows(true)
     try {
       const page = await api.getPeachInboxPreviewItems({
@@ -607,18 +637,26 @@ export function PeachInboxTab({
         limit: PREVIEW_PAGE_SIZE,
         status,
       })
+      if (pageSeq !== previewPageSeqRef.current || activePreviewIdRef.current !== previewId) return
       setPreviewRows(page.items)
       setPreviewRowsTotal(page.total)
       setPreviewRowsOffset(page.offset)
       setPreviewStatusFilter(status)
     } catch (err) {
+      if (pageSeq !== previewPageSeqRef.current || activePreviewIdRef.current !== previewId) return
       handleErr(err, '读取预览分页明细失败')
     } finally {
-      setLoadingPreviewRows(false)
+      if (pageSeq === previewPageSeqRef.current) {
+        setLoadingPreviewRows(false)
+      }
     }
   }, [handleErr])
 
   const handlePreview = async () => {
+    const previewSeq = ++previewReqSeqRef.current
+    const reqView = view
+    const reqConflictPolicy = conflictPolicy
+    const reqAllowConflicts = allowConflicts
     // 手机端底部抽屉随后会关闭卸载，提前将焦点归还目标回退到常驻的「选择去向」按钮
     const activeEl = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
       ? document.activeElement
@@ -630,6 +668,7 @@ export function PeachInboxTab({
     setShowTargetSheet(false)
     try {
       await saveChainRef.current
+      if (previewSeq !== previewReqSeqRef.current) return
       const pendingErr = lastSaveErrorRef.current
       if (pendingErr?.isConflict) {
         onNoticeRef.current('warning', `${pendingErr.message}（请点击右上角「检查变化」刷新后再预览）`)
@@ -657,20 +696,31 @@ export function PeachInboxTab({
         }
         targetDirtyRef.current = true
         latestChoiceRef.current = merged
-        const ok = await persistDraft({ target_choice: merged })
-        if (!ok) return
+        const ok = await persistDraft({ target_choice: merged }, { preservePreviewRequest: true })
+        if (!ok || previewSeq !== previewReqSeqRef.current) return
       }
-      const res = await api.previewPeachInbox(view, conflictPolicy, allowConflicts)
-      setPreviewResult(res)
-      setPreviewRows(res.items.slice(0, PREVIEW_PAGE_SIZE))
-      setPreviewRowsTotal(res.total_items ?? res.video_count)
+      const res = await api.previewPeachInbox(reqView, reqConflictPolicy, reqAllowConflicts)
+      // 预览生成期间若去向、选区、筛选或重名策略发生变化，直接丢弃过期回包
+      if (previewSeq !== previewReqSeqRef.current) return
+      const normalized: PeachInboxPreviewResponse = {
+        ...res,
+        conflict_policy: res.conflict_policy ?? reqConflictPolicy,
+        allow_conflicts: res.allow_conflicts ?? reqAllowConflicts,
+      }
+      activePreviewIdRef.current = normalized.preview_id
+      setPreviewResult(normalized)
+      setPreviewRows(normalized.items.slice(0, PREVIEW_PAGE_SIZE))
+      setPreviewRowsTotal(normalized.total_items ?? normalized.video_count)
       setPreviewRowsOffset(0)
       setPreviewStatusFilter('')
-      void loadPreviewPage(res.preview_id, 0, '')
+      void loadPreviewPage(normalized.preview_id, 0, '')
     } catch (err) {
+      if (previewSeq !== previewReqSeqRef.current) return
       handleErr(err, '生成移动预览失败')
     } finally {
-      setLoadingPreview(false)
+      if (previewSeq === previewReqSeqRef.current) {
+        setLoadingPreview(false)
+      }
     }
   }
 
@@ -1158,8 +1208,7 @@ export function PeachInboxTab({
                     type="checkbox"
                     className="rowcheck"
                     checked={grp.selected}
-                    disabled={savingDraft}
-                    onChange={() => toggleGroupSelected(grp, false)}
+                    onChange={(e) => toggleGroupSelected(grp, false, e.target.checked)}
                     aria-label={privacyMode ? '勾选分组' : `勾选分组 ${grp.label}`}
                   />
                   <span style={{ fontWeight: 600, fontSize: 15, overflowWrap: 'anywhere' }}>
@@ -1179,7 +1228,6 @@ export function PeachInboxTab({
                       <button
                         type="button"
                         className="btn btn--ghost btn--sm"
-                        disabled={savingDraft}
                         onClick={() => toggleGroupSelected(grp, false, false)}
                       >
                         取消本组
@@ -1190,8 +1238,7 @@ export function PeachInboxTab({
                     <button
                       type="button"
                       className="btn btn--ghost btn--sm"
-                      disabled={savingDraft}
-                      onClick={() => toggleGroupSelected(grp, true)}
+                      onClick={() => toggleGroupSelected(grp, true, true)}
                       title="该组跨越多个目录，点击将选中全部目录中的该组成员"
                     >
                       跨目录共 {grp.total_video_count} 部（全选）
@@ -1489,16 +1536,16 @@ export function PeachInboxTab({
             : undefined
         }
         maxWidth={860}
-        onClose={clearPreviewState}
+        onClose={() => clearPreviewState()}
         returnFocusRef={previewTriggerRef}
         footer={
           previewResult ? (
             <>
               <span className="muted" style={{ fontSize: 12.5 }}>
-                {conflictPolicy === 'rename' ? '同名整组改名保留' : '同名默认跳过'} · 执行后可在「操作记录」整批回滚
+                {previewResult.conflict_policy === 'rename' ? '同名整组改名保留' : '同名默认跳过'} · 执行后可在「操作记录」整批回滚
               </span>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <button type="button" className="btn btn--sm" onClick={clearPreviewState}>
+                <button type="button" className="btn btn--sm" onClick={() => clearPreviewState()}>
                   返回调整
                 </button>
                 <button
