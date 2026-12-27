@@ -18,10 +18,18 @@ export function LogsPage({ onAuthRequired }: Props) {
   const [paused, setPaused] = useState(false)
   const [autoScroll, setAutoScroll] = useState(true)
   const [connected, setConnected] = useState(false)
+  const [copyFeedback, setCopyFeedback] = useState('')
   const consoleRef = useRef<HTMLDivElement | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
   const pausedRef = useRef(false)
   const latestSeqRef = useRef(0)
   pausedRef.current = paused
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+    }
+  }, [])
 
   useEffect(() => {
     let alive = true
@@ -111,11 +119,46 @@ export function LogsPage({ onAuthRequired }: Props) {
     }
   }
 
+  async function handleCopyLogs() {
+    if (filtered.length === 0) return
+    const text = filtered
+      .map((item) => {
+        const body = privacyMode ? `${MASK_TEXT}（已脱敏）` : item.message
+        return `${item.time} [${item.level}] ${item.module || '系统'}: ${body}`
+      })
+      .join('\n')
+    let copied = false
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text)
+        copied = true
+      } catch {
+        copied = false
+      }
+    }
+    if (!copied) {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      try {
+        copied = document.execCommand('copy')
+      } catch {
+        copied = false
+      }
+      document.body.removeChild(ta)
+    }
+    setCopyFeedback(copied ? (privacyMode ? `已复制 ${filtered.length} 行（已脱敏）` : `已复制 ${filtered.length} 行`) : '复制失败')
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = window.setTimeout(() => setCopyFeedback(''), 2000)
+  }
+
   return (
     <>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">运行日志</span>
           <h1>实时日志</h1>
           <p>实时滚动日志流（最近 1000 条）</p>
         </div>
@@ -124,6 +167,12 @@ export function LogsPage({ onAuthRequired }: Props) {
           <i className="dot" />
           {paused ? '已暂停' : connected ? '实时连接中' : '重连中…'}
         </span>
+        {copyFeedback && (
+          <span className="mono" style={{ fontSize: 12, color: 'var(--primary-on)' }}>{copyFeedback}</span>
+        )}
+        <button className="btn btn--sm" disabled={filtered.length === 0} onClick={() => void handleCopyLogs()}>
+          <Icon name="copy" size={13} /> {privacyMode ? '脱敏复制' : '复制日志'}
+        </button>
         <button className="btn btn--sm" onClick={() => setPaused((p) => !p)}>
           <Icon name={paused ? 'play' : 'pause'} size={13} /> {paused ? '恢复滚动' : '暂停接收'}
         </button>
@@ -163,7 +212,7 @@ export function LogsPage({ onAuthRequired }: Props) {
           自动滚动到底部
         </label>
         <span className="toolbar__spacer" />
-        <span className="mono muted" style={{ fontSize: 11 }}>{filtered.length} LINES</span>
+        <span className="mono muted" style={{ fontSize: 11 }}>{filtered.length} 行</span>
       </div>
 
       <div className="log-console" ref={consoleRef}>
@@ -175,7 +224,7 @@ export function LogsPage({ onAuthRequired }: Props) {
               <span className="faint">{item.time}</span>
               <span className={`log-lvl log-lvl--${item.level}`}>{item.level}</span>
               <span className="muted log-mod" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.module}>
-                {item.module || 'system'}
+                {item.module || '系统'}
               </span>
               <span>{privacyMode ? `${MASK_TEXT}（已开启隐私模式，关闭后显示日志原文）` : item.message}</span>
             </div>

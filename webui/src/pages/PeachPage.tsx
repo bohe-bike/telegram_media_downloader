@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { api, AuthRequiredError } from '../api/client'
 import type {
   PeachMaintenancePayload,
@@ -2238,7 +2238,7 @@ export function PeachPage({ onAuthRequired }: Props) {
               <div>
                 <div style={{ fontWeight: 600, fontSize: 14, display: 'flex', alignItems: 'center', gap: 6 }}>
                   <Icon name="copy" size={14} />
-                  重复视频和图片（duplicate）
+                  重复视频和图片
                 </div>
                 <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
                   扫描媒体库和全部可整理来源，按完整 SHA-256 比对，优先保留媒体库中的一份，自动考虑硬链接真实空间。
@@ -2269,7 +2269,7 @@ export function PeachPage({ onAuthRequired }: Props) {
               <div>
                 <div style={{ fontWeight: 600, fontSize: 14, display: 'flex', alignItems: 'center', gap: 6 }}>
                   <Icon name="heart" size={14} />
-                  Peach 不合口味（dislike）
+                  Peach 不合口味
                 </div>
                 <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{syncSummary}</div>
               </div>
@@ -3341,6 +3341,9 @@ export function PeachPage({ onAuthRequired }: Props) {
           <span className="path-wrap" style={{ fontSize: 12.5 }}>
             {privacyMode ? MASK_PATH : status?.target || '未配置'}
           </span>
+          <Link to="/settings?section=integrations" className="btn btn--ghost btn--sm" style={{ marginLeft: 'auto', textDecoration: 'none' }}>
+            连接设置 <Icon name="arrow-right" size={13} />
+          </Link>
         </div>
       )}
 

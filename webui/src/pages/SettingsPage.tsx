@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { api, AuthRequiredError } from '../api/client'
 import type { AppSettings, ConflictPolicy, VerifyTargetMode } from '../api/types'
 import { Icon } from '../components/Icon'
@@ -17,9 +18,18 @@ const SETTINGS_TABS: Array<{ key: SettingsTab; label: string; icon: 'download' |
   { key: 'notify', label: '通知与刷新', icon: 'send' },
 ]
 
+function parseSettingsTab(raw: string | null): SettingsTab {
+  if (raw === 'general' || raw === 'organize' || raw === 'integrations' || raw === 'notify') {
+    return raw
+  }
+  return 'general'
+}
+
 export function SettingsPage({ onAuthRequired }: Props) {
-  const [tab, setTab] = useState<SettingsTab>('general')
+  const [searchParams, setSearchParams] = useSearchParams()
+  const [tab, setTab] = useState<SettingsTab>(() => parseSettingsTab(searchParams.get('section')))
   const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [savedSnapshot, setSavedSnapshot] = useState('')
   const [markersText, setMarkersText] = useState('')
   const [extraDirsText, setExtraDirsText] = useState('')
   const [archivePasswordsText, setArchivePasswordsText] = useState('')
@@ -39,18 +49,85 @@ export function SettingsPage({ onAuthRequired }: Props) {
   const [toast, setToast] = useState('')
 
   useEffect(() => {
+    const next = parseSettingsTab(searchParams.get('section'))
+    setTab(next)
+  }, [searchParams])
+
+  const selectTab = (next: SettingsTab) => {
+    setTab(next)
+    const params = new URLSearchParams(searchParams)
+    if (next === 'general') params.delete('section')
+    else params.set('section', next)
+    setSearchParams(params, { replace: true })
+  }
+
+  const currentSnapshot = useMemo(() => {
+    if (!settings) return ''
+    return JSON.stringify({
+      settings,
+      markersText,
+      extraDirsText,
+      archivePasswordsText,
+      peachExtSourcesText,
+      peachMountsText,
+      tgBotTokenInput,
+      embyKeyInput,
+      jellyfinKeyInput,
+      navidromePassInput,
+    })
+  }, [
+    archivePasswordsText,
+    embyKeyInput,
+    extraDirsText,
+    jellyfinKeyInput,
+    markersText,
+    navidromePassInput,
+    peachExtSourcesText,
+    peachMountsText,
+    settings,
+    tgBotTokenInput,
+  ])
+
+  const isDirty = Boolean(savedSnapshot && currentSnapshot && savedSnapshot !== currentSnapshot)
+
+  useEffect(() => {
+    if (!isDirty) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [isDirty])
+
+  useEffect(() => {
     api.getSettings()
       .then((data) => {
+        const nextMarkers = (data.organize.source_markers || []).join('\n')
+        const nextExtraDirs = (data.organize.extra_scan_dirs || []).join('\n')
+        const nextPasswords = (data.archive?.passwords || []).join('\n')
+        const nextPeachExt = (data.peach?.external_sources || []).join('\n')
+        const nextPeachMounts = Object.entries(data.peach?.mounts || {})
+          .map(([k, v]) => `${k}=${v}`)
+          .join('\n')
         setSettings(data)
-        setMarkersText((data.organize.source_markers || []).join('\n'))
-        setExtraDirsText((data.organize.extra_scan_dirs || []).join('\n'))
-        setArchivePasswordsText((data.archive?.passwords || []).join('\n'))
-        setPeachExtSourcesText((data.peach?.external_sources || []).join('\n'))
-        setPeachMountsText(
-          Object.entries(data.peach?.mounts || {})
-            .map(([k, v]) => `${k}=${v}`)
-            .join('\n'),
-        )
+        setMarkersText(nextMarkers)
+        setExtraDirsText(nextExtraDirs)
+        setArchivePasswordsText(nextPasswords)
+        setPeachExtSourcesText(nextPeachExt)
+        setPeachMountsText(nextPeachMounts)
+        setSavedSnapshot(JSON.stringify({
+          settings: data,
+          markersText: nextMarkers,
+          extraDirsText: nextExtraDirs,
+          archivePasswordsText: nextPasswords,
+          peachExtSourcesText: nextPeachExt,
+          peachMountsText: nextPeachMounts,
+          tgBotTokenInput: '',
+          embyKeyInput: '',
+          jellyfinKeyInput: '',
+          navidromePassInput: '',
+        }))
       })
       .catch((e) => {
         if (e instanceof AuthRequiredError) onAuthRequired()
@@ -284,20 +361,35 @@ export function SettingsPage({ onAuthRequired }: Props) {
           : {}),
         ...(settings.x_likes ? { x_likes: settings.x_likes } : {}),
       })
+      const nextMarkers = (res.settings.organize.source_markers || []).join('\n')
+      const nextExtraDirs = (res.settings.organize.extra_scan_dirs || []).join('\n')
+      const nextPasswords = (res.settings.archive?.passwords || []).join('\n')
+      const nextPeachExt = (res.settings.peach?.external_sources || []).join('\n')
+      const nextPeachMounts = Object.entries(res.settings.peach?.mounts || {})
+        .map(([k, v]) => `${k}=${v}`)
+        .join('\n')
       setSettings(res.settings)
-      setMarkersText((res.settings.organize.source_markers || []).join('\n'))
-      setExtraDirsText((res.settings.organize.extra_scan_dirs || []).join('\n'))
-      setArchivePasswordsText((res.settings.archive?.passwords || []).join('\n'))
-      setPeachExtSourcesText((res.settings.peach?.external_sources || []).join('\n'))
-      setPeachMountsText(
-        Object.entries(res.settings.peach?.mounts || {})
-          .map(([k, v]) => `${k}=${v}`)
-          .join('\n'),
-      )
+      setMarkersText(nextMarkers)
+      setExtraDirsText(nextExtraDirs)
+      setArchivePasswordsText(nextPasswords)
+      setPeachExtSourcesText(nextPeachExt)
+      setPeachMountsText(nextPeachMounts)
       setTgBotTokenInput('')
       setEmbyKeyInput('')
       setJellyfinKeyInput('')
       setNavidromePassInput('')
+      setSavedSnapshot(JSON.stringify({
+        settings: res.settings,
+        markersText: nextMarkers,
+        extraDirsText: nextExtraDirs,
+        archivePasswordsText: nextPasswords,
+        peachExtSourcesText: nextPeachExt,
+        peachMountsText: nextPeachMounts,
+        tgBotTokenInput: '',
+        embyKeyInput: '',
+        jellyfinKeyInput: '',
+        navidromePassInput: '',
+      }))
       setToast(res.message)
     } catch (e) {
       if (e instanceof AuthRequiredError) onAuthRequired()
@@ -311,11 +403,15 @@ export function SettingsPage({ onAuthRequired }: Props) {
     <>
       <div className="topbar">
         <div className="topbar__title">
-          <span className="hud-kicker">节点配置</span>
           <h1>系统设置</h1>
-          <p>整理规则、下载参数、通知与外部工具联动（切换页签不影响已修改内容，统一点击右侧保存）</p>
+          <p>切换页签保留已修改内容，统一点击右侧保存生效</p>
         </div>
         <div className="topbar__spacer" />
+        {isDirty && (
+          <span className="badge badge--retrying" role="status">
+            <i className="dot" /> 有未保存修改
+          </span>
+        )}
         <button className="btn btn--primary" type="submit" form="settings-form" disabled={saving || !settings}>
           <Icon name="check-circle" size={15} /> {saving ? '保存中…' : '保存并生效'}
         </button>
@@ -348,7 +444,7 @@ export function SettingsPage({ onAuthRequired }: Props) {
               aria-selected={active}
               aria-controls={`settings-panel-${item.key}`}
               className={active ? 'subnav__btn is-active' : 'subnav__btn'}
-              onClick={() => setTab(item.key)}
+              onClick={() => selectTab(item.key)}
             >
               <Icon name={item.icon} size={15} />
               {item.label}
