@@ -181,13 +181,33 @@ export function PeachInboxTab({
   const mobileTargetBtnRef = useRef<HTMLButtonElement | null>(null)
   const sourceDirtyRef = useRef(false)
   const folderDirtyRef = useRef(false)
+  const targetDirtyRef = useRef(false)
   const sourceInputRef = useRef('')
   const folderInputRef = useRef('')
   const latestChoiceRef = useRef<PeachInboxTargetChoice>(EMPTY_TARGET_CHOICE)
   const snapshotVersionRef = useRef(0)
-  const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(true))
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve())
+  const saveSeqRef = useRef(0)
   const inFlightSavesRef = useRef(0)
+  const lastSaveErrorRef = useRef<{ kind: 'target' | 'other' | 'undo'; isConflict: boolean; message: string } | null>(null)
   const loadGroupsSeqRef = useRef(0)
+  const loadItemsSeqRef = useRef(0)
+  const activeQueryRef = useRef({
+    view,
+    dir: dirFilter === 'all' ? '' : dirFilter,
+    status: statusFilter,
+    sampleSeed,
+  })
+  activeQueryRef.current = {
+    view,
+    dir: dirFilter === 'all' ? '' : dirFilter,
+    status: statusFilter,
+    sampleSeed,
+  }
+  const expandedGroupRef = useRef(expandedGroup)
+  expandedGroupRef.current = expandedGroup
+  const groupItemsOffsetRef = useRef(groupItemsOffset)
+  groupItemsOffsetRef.current = groupItemsOffset
   useEffect(() => {
     onNoticeRef.current = onNotice
   }, [onNotice])
@@ -221,24 +241,65 @@ export function PeachInboxTab({
   // 仅读取本地 SQLite 分组快照，绝不在挂载或切视图时自动触发磁盘扫描
   const loadGroups = useCallback(async () => {
     const seq = ++loadGroupsSeqRef.current
+    const reqQuery = {
+      view,
+      dir: dirFilter === 'all' ? '' : dirFilter,
+      status: statusFilter,
+      sampleSeed,
+    }
     setLoading(true)
     try {
       const res = await api.getPeachInboxGroups({
-        view,
-        dir: dirFilter === 'all' ? '' : dirFilter,
-        status: statusFilter,
-        sample_seed: sampleSeed,
+        view: reqQuery.view,
+        dir: reqQuery.dir,
+        status: reqQuery.status,
+        sample_seed: reqQuery.sampleSeed,
       })
-      if (seq !== loadGroupsSeqRef.current) return
+      const cur = activeQueryRef.current
+      if (
+        seq !== loadGroupsSeqRef.current
+        || cur.view !== reqQuery.view
+        || cur.dir !== reqQuery.dir
+        || cur.status !== reqQuery.status
+        || cur.sampleSeed !== reqQuery.sampleSeed
+      ) return
+      const prevVersion = snapshotVersionRef.current
       snapshotVersionRef.current = res.version || 0
+      if (prevVersion > 0 && res.version > 0 && res.version !== prevVersion) {
+        // 检测到新快照版本（例如「检查变化」后），解除旧版本冲突锁与脏标
+        lastSaveErrorRef.current = null
+        targetDirtyRef.current = false
+        sourceDirtyRef.current = false
+        folderDirtyRef.current = false
+      }
       setData((prev) => {
         if (inFlightSavesRef.current > 0 && prev?.draft) {
           return { ...res, draft: prev.draft }
         }
+        if (targetDirtyRef.current && prev?.draft) {
+          return {
+            ...res,
+            draft: {
+              ...res.draft,
+              target_choice: {
+                ...latestChoiceRef.current,
+                source: sourceInputRef.current,
+                folder_name: folderInputRef.current,
+              },
+            },
+          }
+        }
         return res
       })
     } catch (err) {
-      if (seq !== loadGroupsSeqRef.current) return
+      const cur = activeQueryRef.current
+      if (
+        seq !== loadGroupsSeqRef.current
+        || cur.view !== reqQuery.view
+        || cur.dir !== reqQuery.dir
+        || cur.status !== reqQuery.status
+        || cur.sampleSeed !== reqQuery.sampleSeed
+      ) return
       handleErr(err, '读取待整理分组失败')
     } finally {
       if (seq === loadGroupsSeqRef.current) {
@@ -246,6 +307,9 @@ export function PeachInboxTab({
       }
     }
   }, [dirFilter, handleErr, sampleSeed, statusFilter, view])
+
+  const loadGroupsRef = useRef(loadGroups)
+  loadGroupsRef.current = loadGroups
 
   useEffect(() => {
     void loadGroups()
@@ -257,25 +321,45 @@ export function PeachInboxTab({
 
   const loadGroupItems = useCallback(async (groupKey: string, offset = 0) => {
     if (!groupKey) return
+    const seq = ++loadItemsSeqRef.current
+    const reqQuery = {
+      view,
+      dir: dirFilter === 'all' ? '' : dirFilter,
+      status: statusFilter,
+    }
     setLoadingItems(true)
     try {
       const res = await api.getPeachInboxItems({
-        view,
-        dir: dirFilter === 'all' ? '' : dirFilter,
+        view: reqQuery.view,
+        dir: reqQuery.dir,
         group_key: groupKey,
-        status: statusFilter,
+        status: reqQuery.status,
         offset,
         limit: ITEM_PAGE_SIZE,
       })
+      const cur = activeQueryRef.current
+      if (
+        seq !== loadItemsSeqRef.current
+        || expandedGroupRef.current !== groupKey
+        || cur.view !== reqQuery.view
+        || cur.dir !== reqQuery.dir
+        || cur.status !== reqQuery.status
+      ) return
       setGroupItems(res.items)
       setGroupItemsTotal(res.total)
       setGroupItemsOffset(res.offset)
     } catch (err) {
+      if (seq !== loadItemsSeqRef.current) return
       handleErr(err, '读取组内文件失败')
     } finally {
-      setLoadingItems(false)
+      if (seq === loadItemsSeqRef.current) {
+        setLoadingItems(false)
+      }
     }
   }, [dirFilter, handleErr, statusFilter, view])
+
+  const loadGroupItemsRef = useRef(loadGroupItems)
+  loadGroupItemsRef.current = loadGroupItems
 
   useEffect(() => {
     if (expandedGroup) {
@@ -297,7 +381,7 @@ export function PeachInboxTab({
   }, [data?.draft])
 
   useEffect(() => {
-    if (inFlightSavesRef.current > 0) return
+    if (inFlightSavesRef.current > 0 || targetDirtyRef.current) return
     const tc = draft.target_choice
     latestChoiceRef.current = {
       ...tc,
@@ -318,9 +402,18 @@ export function PeachInboxTab({
 
   const persistDraft = useCallback((patch: PeachInboxDraftPayload): Promise<boolean> => {
     clearPreviewState()
+    const saveSeq = ++saveSeqRef.current
+    const kind: 'target' | 'other' | 'undo' =
+      patch.action === 'undo'
+        ? 'undo'
+        : (patch.target_choice ? 'target' : 'other')
     inFlightSavesRef.current += 1
     setSavingDraft(true)
-    const run = async (): Promise<boolean> => {
+    let resolveResult!: (ok: boolean) => void
+    const resultPromise = new Promise<boolean>((resolve) => {
+      resolveResult = resolve
+    })
+    const run = async (): Promise<void> => {
       try {
         const res = await api.savePeachInboxDraft({
           version: snapshotVersionRef.current || data?.version || draft.version || 0,
@@ -328,48 +421,91 @@ export function PeachInboxTab({
         })
         if (res.draft) {
           const serverChoice = res.draft.target_choice || EMPTY_TARGET_CHOICE
-          if (patch.action === 'undo') {
-            sourceDirtyRef.current = false
-            folderDirtyRef.current = false
-            const nextSource = serverChoice.source || ''
-            const nextFolder = serverChoice.folder_name || ''
-            sourceInputRef.current = nextSource
-            folderInputRef.current = nextFolder
-            setSourceInput(nextSource)
-            setFolderInput(nextFolder)
-            latestChoiceRef.current = { ...serverChoice }
-          } else if (patch.target_choice) {
+          if (kind === 'undo') {
+            if (saveSeq === saveSeqRef.current) {
+              targetDirtyRef.current = false
+              sourceDirtyRef.current = false
+              folderDirtyRef.current = false
+              const nextSource = serverChoice.source || ''
+              const nextFolder = serverChoice.folder_name || ''
+              sourceInputRef.current = nextSource
+              folderInputRef.current = nextFolder
+              setSourceInput(nextSource)
+              setFolderInput(nextFolder)
+              latestChoiceRef.current = { ...serverChoice }
+              lastSaveErrorRef.current = null
+            }
+          } else if (kind === 'target' && patch.target_choice) {
             if ((patch.target_choice.source || '') === sourceInputRef.current) {
               sourceDirtyRef.current = false
             }
             if ((patch.target_choice.folder_name || '') === folderInputRef.current) {
               folderDirtyRef.current = false
             }
-            latestChoiceRef.current = {
-              ...serverChoice,
-              source: sourceDirtyRef.current ? sourceInputRef.current : (serverChoice.source || ''),
-              folder_name: folderDirtyRef.current ? folderInputRef.current : (serverChoice.folder_name || ''),
+            if (saveSeq === saveSeqRef.current) {
+              if (!sourceDirtyRef.current && !folderDirtyRef.current) {
+                targetDirtyRef.current = false
+              }
+              latestChoiceRef.current = {
+                ...serverChoice,
+                source: sourceDirtyRef.current ? sourceInputRef.current : (serverChoice.source || ''),
+                folder_name: folderDirtyRef.current ? folderInputRef.current : (serverChoice.folder_name || ''),
+              }
+              if (lastSaveErrorRef.current?.kind === 'target' && !lastSaveErrorRef.current.isConflict) {
+                lastSaveErrorRef.current = null
+              }
+            }
+          } else if (kind === 'other' && lastSaveErrorRef.current?.kind === 'other' && !lastSaveErrorRef.current.isConflict) {
+            lastSaveErrorRef.current = null
+          }
+          if (saveSeq === saveSeqRef.current) {
+            setData((prev) => {
+              if (!prev) return prev
+              const nextDraft = targetDirtyRef.current
+                ? {
+                    ...res.draft,
+                    target_choice: {
+                      ...latestChoiceRef.current,
+                      source: sourceInputRef.current,
+                      folder_name: folderInputRef.current,
+                    },
+                  }
+                : res.draft
+              return { ...prev, draft: nextDraft }
+            })
+          }
+          if (inFlightSavesRef.current === 1) {
+            void loadGroupsRef.current()
+            if (expandedGroupRef.current) {
+              void loadGroupItemsRef.current(expandedGroupRef.current, groupItemsOffsetRef.current)
             }
           }
-          setData((prev) => (prev ? { ...prev, draft: res.draft } : prev))
-          if (inFlightSavesRef.current === 1) {
-            void loadGroups()
-            if (expandedGroup) void loadGroupItems(expandedGroup, groupItemsOffset)
+        }
+        resolveResult(true)
+      } catch (err) {
+        const status = (err as { status?: number } | null)?.status
+        const msg = err instanceof Error ? err.message : '保存分拣草稿失败'
+        const isConflict = status === 409 || /清单已更新|版本|已过期|conflict/i.test(msg)
+        if (kind !== 'undo' || isConflict) {
+          if (isConflict || !lastSaveErrorRef.current || lastSaveErrorRef.current.kind === kind || kind === 'other') {
+            lastSaveErrorRef.current = { kind, isConflict, message: msg }
           }
         }
-        return true
-      } catch (err) {
-        handleErr(err, '保存分拣草稿失败')
-        return false
+        if (isConflict) {
+          onNoticeRef.current('warning', `${msg}（请点击右上角「检查变化」刷新后再预览）`)
+        } else {
+          handleErr(err, '保存分拣草稿失败')
+        }
+        resolveResult(false)
       } finally {
         inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1)
         setSavingDraft(inFlightSavesRef.current > 0)
       }
     }
-    const nextPromise = saveChainRef.current.then(run, run)
-    saveChainRef.current = nextPromise
-    return nextPromise
-  }, [clearPreviewState, data?.version, draft.version, expandedGroup, groupItemsOffset, handleErr, loadGroupItems, loadGroups])
+    // 串行队列仅负责排队等待，不再缓存历史失败结果，允许后续预览直接重试最新目标
+    saveChainRef.current = saveChainRef.current.then(run, run)
+    return resultPromise
+  }, [clearPreviewState, data?.version, draft.version, handleErr])
 
   const toggleGroupSelected = (grp: PeachInboxGroup, selectAllAcrossDirs = false, forceSelected?: boolean) => {
     const nextSelected = forceSelected !== undefined
@@ -493,14 +629,24 @@ export function PeachInboxTab({
     setLoadingPreview(true)
     setShowTargetSheet(false)
     try {
-      const pendingOk = await saveChainRef.current
-      if (!pendingOk) return
+      await saveChainRef.current
+      const pendingErr = lastSaveErrorRef.current
+      if (pendingErr?.isConflict) {
+        onNoticeRef.current('warning', `${pendingErr.message}（请点击右上角「检查变化」刷新后再预览）`)
+        return
+      }
+      if (pendingErr?.kind === 'other') {
+        onNoticeRef.current('warning', '上次勾选、排除或覆盖设置保存失败，请重新操作或点击「检查变化」刷新后再预览')
+        return
+      }
       const curSource = sourceInputRef.current
       const curFolder = folderInputRef.current
       const latest = latestChoiceRef.current
       if (
-        sourceDirtyRef.current
+        targetDirtyRef.current
+        || sourceDirtyRef.current
         || folderDirtyRef.current
+        || pendingErr?.kind === 'target'
         || curSource !== (latest.source || '')
         || curFolder !== (latest.folder_name || '')
       ) {
@@ -509,6 +655,7 @@ export function PeachInboxTab({
           source: curSource,
           folder_name: curFolder,
         }
+        targetDirtyRef.current = true
         latestChoiceRef.current = merged
         const ok = await persistDraft({ target_choice: merged })
         if (!ok) return
@@ -576,7 +723,9 @@ export function PeachInboxTab({
       category: nextCategory,
       mode: nextMode,
     }
+    targetDirtyRef.current = true
     latestChoiceRef.current = next
+    setData((prev) => (prev ? { ...prev, draft: { ...prev.draft, target_choice: next } } : prev))
     void persistDraft({ target_choice: next })
   }
 
@@ -609,7 +758,6 @@ export function PeachInboxTab({
               role="radio"
               aria-checked={isActive}
               className={isActive ? 'inbox-cat-card is-active' : 'inbox-cat-card'}
-              disabled={savingDraft}
               onClick={() => updateChoice({ category: c.key })}
             >
               <Icon name={c.icon} size={16} />
@@ -625,7 +773,6 @@ export function PeachInboxTab({
         <select
           className="field"
           value={supportedModes.some((m) => m.key === draft.target_choice.mode) ? draft.target_choice.mode : supportedModes[0].key}
-          disabled={savingDraft}
           onChange={(e) => updateChoice({ mode: e.target.value as PeachInboxTargetMode })}
         >
           {supportedModes.map((m) => (
@@ -640,7 +787,6 @@ export function PeachInboxTab({
           <select
             className="field"
             value={draft.target_choice.subcategory}
-            disabled={savingDraft}
             onChange={(e) => updateChoice({ subcategory: e.target.value })}
           >
             {ANIME_SUBCATEGORIES.map((sc) => (
@@ -694,6 +840,7 @@ export function PeachInboxTab({
                   onChange={(e) => {
                     const val = e.target.value
                     sourceDirtyRef.current = true
+                    targetDirtyRef.current = true
                     sourceInputRef.current = val
                     setSourceInput(val)
                   }}
@@ -723,6 +870,7 @@ export function PeachInboxTab({
                 onChange={(e) => {
                   const val = e.target.value
                   folderDirtyRef.current = true
+                  targetDirtyRef.current = true
                   folderInputRef.current = val
                   setFolderInput(val)
                 }}

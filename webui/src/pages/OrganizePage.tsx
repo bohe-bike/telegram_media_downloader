@@ -78,6 +78,11 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
   const [bulkAuthor, setBulkAuthor] = useState('')
   const [bulkSavePattern, setBulkSavePattern] = useState(false)
   const [bulkPatternText, setBulkPatternText] = useState('')
+  const [revealBulkFields, setRevealBulkFields] = useState(false)
+
+  useEffect(() => {
+    if (privacyMode) setRevealBulkFields(false)
+  }, [privacyMode])
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('skip')
   const [fallbackTagError, setFallbackTagError] = useState(false)
   const [job, setJob] = useState<OrganizeExecuteJob | null>(null)
@@ -1054,12 +1059,25 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   <span className="hud-kicker">批量指定 · 已选 {visibleSelectedIds.length} 项</span>
                   <input
                     className="field mono"
-                    list="organize-known-authors"
+                    type={privacyMode && !revealBulkFields ? 'password' : 'text'}
+                    autoComplete="off"
+                    list={privacyMode ? undefined : 'organize-known-authors'}
                     style={{ width: 200, height: 32, fontSize: 12 }}
                     placeholder="输入或选择目标作者（留空重置）"
                     value={bulkAuthor}
                     onChange={(e) => setBulkAuthor(e.target.value)}
                   />
+                  {privacyMode && (
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--sm"
+                      style={{ height: 32 }}
+                      onClick={() => setRevealBulkFields((v) => !v)}
+                    >
+                      <Icon name={revealBulkFields ? 'eye-off' : 'eye'} size={13} />
+                      {revealBulkFields ? '隐藏' : '显示'}
+                    </button>
+                  )}
                   <label className="check-line" style={{ fontSize: 12 }}>
                     <input
                       type="checkbox"
@@ -1072,6 +1090,8 @@ export function OrganizePage({ onAuthRequired, onCount }: Props) {
                   {bulkSavePattern && (
                     <input
                       className="field mono"
+                      type={privacyMode && !revealBulkFields ? 'password' : 'text'}
+                      autoComplete="off"
                       style={{ width: 240, height: 32, fontSize: 12 }}
                       placeholder="例如 ^ASMR剧情.*【Hires"
                       value={bulkPatternText}

@@ -641,7 +641,11 @@ export const api = {
     const contentType = res.headers.get('content-type') || ''
     if (contentType.includes('text/html')) throw new AuthRequiredError()
     const data = await res.json()
-    if (!res.ok) throw new Error(data?.error || '保存草稿失败')
+    if (!res.ok) {
+      const err = new Error(data?.error || '保存草稿失败') as Error & { status?: number }
+      err.status = res.status
+      throw err
+    }
     return data
   },
   async previewPeachInbox(

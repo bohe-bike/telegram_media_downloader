@@ -39,6 +39,11 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
   const [busyKey, setBusyKey] = useState('')
   const [toast, setToast] = useState('')
   const [editor, setEditor] = useState<EditorState>(EMPTY_EDITOR)
+  const [revealEditorFields, setRevealEditorFields] = useState(false)
+
+  useEffect(() => {
+    if (privacyMode) setRevealEditorFields(false)
+  }, [privacyMode])
 
   const load = useCallback(async () => {
     try {
@@ -61,11 +66,13 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
   }, [load])
 
   function openCreate() {
+    setRevealEditorFields(false)
     setEditor({ ...EMPTY_EDITOR, open: true })
     setToast('')
   }
 
   function openEdit(ch: ChannelSubscription) {
+    setRevealEditorFields(false)
     setEditor({
       open: true,
       originalChatId: ch.chat_id_str,
@@ -327,7 +334,7 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
       {editor.open && (
         <div className="hud-modal-backdrop" onClick={() => setEditor(EMPTY_EDITOR)}>
           <form className="hud-modal card" onClick={(e) => e.stopPropagation()} onSubmit={handleSave}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, gap: 8 }}>
               <div>
                 <span className="hud-kicker">频道订阅 · {editor.originalChatId ? 'EDIT' : 'NEW'}</span>
                 <h3 className="display" style={{ margin: '4px 0 0', fontSize: 17 }}>
@@ -336,15 +343,29 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
                     : '添加频道订阅'}
                 </h3>
               </div>
-              <button type="button" className="btn btn--sm btn--ghost" onClick={() => setEditor(EMPTY_EDITOR)}>
-                <Icon name="x" size={15} />
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                {privacyMode && (
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--ghost"
+                    onClick={() => setRevealEditorFields((v) => !v)}
+                  >
+                    <Icon name={revealEditorFields ? 'eye-off' : 'eye'} size={14} />
+                    {revealEditorFields ? '隐藏内容' : '显示内容'}
+                  </button>
+                )}
+                <button type="button" className="btn btn--sm btn--ghost" onClick={() => setEditor(EMPTY_EDITOR)}>
+                  <Icon name="x" size={15} />
+                </button>
+              </div>
             </div>
 
             <div className="form-row">
               <label>频道 ID、@用户名 或 t.me 链接</label>
               <input
                 className="field mono"
+                type={privacyMode && !revealEditorFields ? 'password' : 'text'}
+                autoComplete="off"
                 value={editor.chatId}
                 onChange={(e) => setEditor((p) => ({ ...p, chatId: e.target.value }))}
                 placeholder="例如 -1001234567890、@my_asmr_channel 或 me"
@@ -367,6 +388,8 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
                 <label>转发目标频道（可选）</label>
                 <input
                   className="field mono"
+                  type={privacyMode && !revealEditorFields ? 'password' : 'text'}
+                  autoComplete="off"
                   value={editor.uploadChatId}
                   onChange={(e) => setEditor((p) => ({ ...p, uploadChatId: e.target.value }))}
                   placeholder="留空不转发"
@@ -378,6 +401,8 @@ export function ChannelsPage({ onAuthRequired, onCount }: Props) {
               <label>下载过滤表达式（可选）</label>
               <input
                 className="field mono"
+                type={privacyMode && !revealEditorFields ? 'password' : 'text'}
+                autoComplete="off"
                 value={editor.downloadFilter}
                 onChange={(e) => setEditor((p) => ({ ...p, downloadFilter: e.target.value }))}
                 placeholder="例如 media_type == audio or file_size > 10MB"
