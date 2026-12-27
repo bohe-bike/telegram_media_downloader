@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
 import type { LogEntry } from '../api/types'
 import { Icon } from '../components/Icon'
+import { MASK_TEXT, usePrivacy } from '../lib/usePrivacy'
 
 interface Props {
   onAuthRequired: () => void
@@ -10,6 +11,7 @@ interface Props {
 const LEVELS = ['ALL', 'INFO', 'SUCCESS', 'WARNING', 'ERROR'] as const
 
 export function LogsPage({ onAuthRequired }: Props) {
+  const { privacyMode } = usePrivacy()
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [level, setLevel] = useState<string>('ALL')
   const [query, setQuery] = useState('')
@@ -175,7 +177,7 @@ export function LogsPage({ onAuthRequired }: Props) {
               <span className="muted log-mod" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.module}>
                 {item.module || 'system'}
               </span>
-              <span>{item.message}</span>
+              <span>{privacyMode ? `${MASK_TEXT}（已开启隐私模式，关闭后显示日志原文）` : item.message}</span>
             </div>
           ))
         )}

@@ -6,7 +6,7 @@ type IconName =
   | 'moon' | 'sun' | 'pause' | 'refresh' | 'chevron-down' | 'eye' | 'eye-off'
   | 'clock' | 'retry' | 'arrow-right' | 'inbox' | 'log-out' | 'edit'
   | 'play' | 'terminal' | 'trash' | 'rotate-ccw' | 'x' | 'plus' | 'radio' | 'server' | 'grid' | 'list'
-  | 'tag' | 'shield' | 'heart' | 'download' | 'sliders' | 'folder' | 'disk' | 'scan' | 'copy' | 'history' | 'external'
+  | 'tag' | 'shield' | 'heart' | 'download' | 'sliders' | 'folder' | 'disk' | 'scan' | 'copy' | 'history' | 'external' | 'menu'
 
 const paths: Record<IconName, ReactElement> = {
   send: <><path d="m22 2-7 20-4-9-9-4Z" /><path d="M22 2 11 13" /></>,
@@ -48,6 +48,7 @@ const paths: Record<IconName, ReactElement> = {
   copy: <><rect x="9" y="9" width="13" height="13" rx="2" ry="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></>,
   history: <><path d="M3 3v5h5" /><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8" /><polyline points="12 7 12 12 15 15" /></>,
   external: <><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" /></>,
+  menu: <><line x1="3" y1="6" x2="21" y2="6" /><line x1="3" y1="12" x2="21" y2="12" /><line x1="3" y1="18" x2="21" y2="18" /></>,
 }
 
 export function Icon({ name, size = 18, style }: { name: IconName; size?: number; style?: CSSProperties }) {

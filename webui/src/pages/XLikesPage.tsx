@@ -10,6 +10,7 @@ import type {
   XLikesTweetsResponse,
 } from '../api/types'
 import { Icon } from '../components/Icon'
+import { MASK_TEXT, usePrivacy } from '../lib/usePrivacy'
 
 interface Props {
   onAuthRequired: () => void
@@ -261,6 +262,7 @@ function computeVisibleLogs(logs: string[], marker: LogClearMarker | null): stri
 }
 
 export function XLikesPage({ onAuthRequired }: Props) {
+  const { privacyMode } = usePrivacy()
   const [tab, setTab] = useState<PageTab>('sync')
   const [status, setStatus] = useState<XLikesSyncStatus | null>(null)
   const [statusLoading, setStatusLoading] = useState(true)
@@ -1226,7 +1228,7 @@ export function XLikesPage({ onAuthRequired }: Props) {
                       color: getLogLineColor(line),
                     }}
                   >
-                    {line}
+                    {privacyMode ? MASK_TEXT : line}
                   </div>
                 ))
               )}
@@ -1617,9 +1619,9 @@ export function XLikesPage({ onAuthRequired }: Props) {
                       </td>
                       <td>
                         <div className="mono" style={{ fontWeight: 600, fontSize: 12.5, color: 'var(--text)' }}>
-                          {item.author ? `@${item.author}` : '—'}
+                          {privacyMode ? MASK_TEXT : (item.author ? `@${item.author}` : '—')}
                         </div>
-                        {item.nick && (
+                        {item.nick && !privacyMode && (
                           <div
                             className="muted"
                             title={item.nick}
@@ -1637,7 +1639,7 @@ export function XLikesPage({ onAuthRequired }: Props) {
                       </td>
                       <td>
                         <div
-                          title={item.content || undefined}
+                          title={privacyMode ? undefined : (item.content || undefined)}
                           style={{
                             maxWidth: 440,
                             fontSize: 13,
@@ -1650,7 +1652,7 @@ export function XLikesPage({ onAuthRequired }: Props) {
                             wordBreak: 'break-word',
                           }}
                         >
-                          {item.content || '（无正文）'}
+                          {privacyMode ? '隐私模式已隐藏正文' : (item.content || '（无正文）')}
                         </div>
                       </td>
                       <td className="mono muted" style={{ fontSize: 12 }}>

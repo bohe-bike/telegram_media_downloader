@@ -4,6 +4,7 @@ import type { AnalyticsResponse, DiskStatus, DownloadItem, DownloadSummary } fro
 import { Icon } from '../components/Icon'
 import { DownloadBadge } from '../components/Badges'
 import { baseName, channelColor, fileKind, fileTag, toNumber } from '../lib/format'
+import { MASK_TEXT, usePrivacy } from '../lib/usePrivacy'
 
 interface Props {
   speed: string
@@ -18,6 +19,7 @@ interface Props {
 const EMPTY: DownloadSummary = { total: 0, queued: 0, retrying: 0, downloading: 0, success: 0, failed: 0, skipped: 0 }
 
 export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onStateChange, downloadState, onAuthRequired }: Props) {
+  const { privacyMode } = usePrivacy()
   const [summary, setSummary] = useState<DownloadSummary>(EMPTY)
   const [items, setItems] = useState<DownloadItem[]>([])
   const [channel, setChannel] = useState('all')
@@ -330,13 +332,15 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
                   <td>
                     <span className="fname">
                       <span className={`fname__ic ${fileKind(item.filename)}`}>{fileTag(item.filename)}</span>
-                      <span className="fname__txt" title={baseName(item.save_path) || item.filename}>{item.filename}</span>
+                      <span className="fname__txt" title={privacyMode ? undefined : (baseName(item.save_path) || item.filename)}>
+                        {privacyMode ? MASK_TEXT : item.filename}
+                      </span>
                     </span>
                   </td>
                   <td>
                     <span className="chan">
                       <i className="chan__dot" style={{ background: channelColor(item.chat) }} />
-                      <span className="chan__name">{item.chat_title || item.chat}</span>
+                      <span className="chan__name">{privacyMode ? MASK_TEXT : (item.chat_title || item.chat)}</span>
                     </span>
                   </td>
                   <td>
@@ -429,9 +433,9 @@ export function DashboardPage({ speed, uploadSpeed, diskStatus, onSummary, onSta
                     return analytics.top_channels.map((ch) => (
                       <div key={ch.chat_id}>
                         <div className="rank-item__top">
-                          <span className="rank-item__name" title={ch.chat_title}>
+                          <span className="rank-item__name" title={privacyMode ? undefined : ch.chat_title}>
                             <i className="chan__dot" style={{ display: 'inline-block', marginRight: 7, background: channelColor(ch.chat_id) }} />
-                            {ch.chat_title}
+                            {privacyMode ? MASK_TEXT : ch.chat_title}
                           </span>
                           <span className="mono muted" style={{ fontSize: 11, flexShrink: 0 }}>
                             {ch.count} · {ch.size_fmt}

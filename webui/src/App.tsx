@@ -13,6 +13,7 @@ import { LoginPage } from './pages/LoginPage'
 import { api, AuthRequiredError, probeAuth } from './api/client'
 import type { DiskStatus, DownloadSummary, TgAuthSummary } from './api/types'
 import { useTheme } from './lib/useTheme'
+import { PrivacyProvider } from './lib/usePrivacy'
 
 type AuthState = 'checking' | 'authenticated' | 'login_required' | 'open'
 
@@ -189,8 +190,10 @@ function AppInner() {
 
 export default function App() {
   return (
-    <BrowserRouter basename="/app">
-      <AppInner />
-    </BrowserRouter>
+    <PrivacyProvider>
+      <BrowserRouter basename="/app">
+        <AppInner />
+      </BrowserRouter>
+    </PrivacyProvider>
   )
 }

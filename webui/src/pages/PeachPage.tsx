@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { api, AuthRequiredError } from '../api/client'
 import type {
   PeachMaintenancePayload,
@@ -14,6 +15,24 @@ import type {
 } from '../api/types'
 import { Icon } from '../components/Icon'
 import { PeachInboxTab } from '../components/PeachInboxTab'
+import { usePrivacy } from '../lib/usePrivacy'
+
+const VALID_PEACH_TABS: readonly PeachTab[] = [
+  'workbench',
+  'inbox',
+  'organize',
+  'cleanup',
+  'tags',
+  'maintenance',
+  'undo',
+]
+
+function parsePeachTab(raw: string | null): PeachTab {
+  if (raw && (VALID_PEACH_TABS as readonly string[]).includes(raw)) {
+    return raw as PeachTab
+  }
+  return 'workbench'
+}
 
 interface Props {
   onAuthRequired: () => void
@@ -55,7 +74,6 @@ interface DupGroupItem {
   files: DupGroupFile[]
 }
 
-const PRIVACY_KEY = 'peach_privacy_mode'
 const MASK_PATH = '••••/••••'
 const ORGANIZE_PAGE_SIZE = 100
 const CLEANUP_PAGE_SIZE = 50
@@ -85,14 +103,6 @@ const CACHE_STATUS_MESSAGES: Record<string, string> = {
   failed: '上次检查失败，请在 Peach 中重试',
   unavailable: '读取报告失败，请检查 Peach 地址和口令配置',
   unconfigured: '闲置缓存数量可在 Peach 的检查报告中查看',
-}
-
-function readInitialPrivacy(): boolean {
-  try {
-    return window.localStorage.getItem(PRIVACY_KEY) === 'true'
-  } catch {
-    return false
-  }
 }
 
 function kindToTab(kind?: string): PeachTab {
@@ -247,8 +257,18 @@ function parseDupGroups(rawItems: Array<Record<string, any>>): DupGroupItem[] {
 }
 
 export function PeachPage({ onAuthRequired }: Props) {
-  const [tab, setTab] = useState<PeachTab>('workbench')
-  const [privacyMode, setPrivacyMode] = useState<boolean>(readInitialPrivacy)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const tab = parsePeachTab(searchParams.get('tab'))
+  const setTab = useCallback((next: PeachTab) => {
+    setSearchParams((prev) => {
+      const copy = new URLSearchParams(prev)
+      if (next === 'workbench') copy.delete('tab')
+      else copy.set('tab', next)
+      return copy
+    }, { replace: false })
+  }, [setSearchParams])
+  const { privacyMode } = usePrivacy()
+  const [showStorageDetail, setShowStorageDetail] = useState(false)
   const [notice, setNotice] = useState<NoticeState | null>(null)
   const [refreshing, setRefreshing] = useState(false)
 
@@ -350,18 +370,6 @@ export function PeachPage({ onAuthRequired }: Props) {
     setNotice({
       kind: 'danger',
       message: privacyRef.current ? '操作失败（已开启隐私模式，关闭后可查看错误详情）' : raw,
-    })
-  }, [])
-
-  const togglePrivacy = useCallback(() => {
-    setPrivacyMode((prev) => {
-      const next = !prev
-      try {
-        window.localStorage.setItem(PRIVACY_KEY, String(next))
-      } catch {
-        // ignore storage restrictions
-      }
-      return next
     })
   }, [])
 
@@ -3288,39 +3296,53 @@ export function PeachPage({ onAuthRequired }: Props) {
     </div>
   )
 
+  const tabHeadingMap: Record<PeachTab, { title: string; desc: string }> = {
+    workbench: { title: '媒体库概览', desc: '查看运行中任务、待处理项与最近批次' },
+    inbox: { title: '待整理', desc: '仅处理 04_待整理_Inbox' },
+    organize: { title: '归档复核', desc: '核对已归档分类或导入外部源目录' },
+    cleanup: { title: '媒体清理', desc: '重复文件、不合口味与回收站管理' },
+    tags: { title: '标签清洗', desc: '清洗 NFO 标签与维护规则' },
+    maintenance: { title: '馆藏核对', desc: '只读检查 Peach 索引与文件路径一致性' },
+    undo: { title: '操作记录', desc: '查看历史移动批次并整批回滚' },
+  }
+  const heading = tabHeadingMap[tab]
+
   return (
     <div>
-      {/* 顶部 Header & 控制栏 */}
-      <header className="topbar">
-        <div className="topbar__title">
-          <span className="hud-kicker">PEACH TIDY CONSOLE</span>
-          <h1>Peach 媒体库</h1>
-          <p>直通分流复核 · 全库查重 · 点踩回收站 · NFO 标签清洗 · 馆藏维护</p>
-        </div>
-        <div className="topbar__spacer" />
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <span className="hud-chip" title={privacyMode ? undefined : status?.target || undefined}>
-            <Icon name="disk" size={14} />
-            目标库
-            <b style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {privacyMode ? MASK_PATH : status?.target || '—'}
-            </b>
+      {/* 精简页头：待整理页让出首屏空间给样图与分组 */}
+      {tab !== 'inbox' && (
+        <header className="topbar" style={{ marginBottom: 14 }}>
+          <div className="topbar__title">
+            <h1 style={{ margin: 0 }}>{heading.title}</h1>
+            <p style={{ margin: '4px 0 0' }}>{heading.desc}</p>
+          </div>
+          <div className="topbar__spacer" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              aria-expanded={showStorageDetail}
+              onClick={() => setShowStorageDetail((v) => !v)}
+            >
+              <Icon name="disk" size={14} />
+              存储状态
+            </button>
+            <button type="button" className="btn btn--sm" disabled={refreshing} onClick={() => void handleRefreshAll()}>
+              <Icon name="refresh" size={15} />
+              {refreshing ? '刷新中…' : '刷新'}
+            </button>
+          </div>
+        </header>
+      )}
+
+      {tab !== 'inbox' && showStorageDetail && (
+        <div className="card" style={{ padding: '10px 14px', marginBottom: 14, fontSize: 13, display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
+          <span className="muted">目标库路径：</span>
+          <span className="path-wrap" style={{ fontSize: 12.5 }}>
+            {privacyMode ? MASK_PATH : status?.target || '未配置'}
           </span>
-          <button
-            type="button"
-            className={privacyMode ? 'btn btn--primary btn--sm' : 'btn btn--sm'}
-            aria-pressed={privacyMode}
-            onClick={togglePrivacy}
-          >
-            <Icon name={privacyMode ? 'eye-off' : 'eye'} size={15} />
-            {privacyMode ? '隐私已开' : '隐私模式'}
-          </button>
-          <button type="button" className="btn btn--sm" disabled={refreshing} onClick={() => void handleRefreshAll()}>
-            <Icon name="refresh" size={15} />
-            {refreshing ? '刷新中…' : '刷新'}
-          </button>
         </div>
-      </header>
+      )}
 
       {/* 提示消息 */}
       {notice && (() => {
@@ -3343,7 +3365,7 @@ export function PeachPage({ onAuthRequired }: Props) {
             }}
           >
             <span>{notice.message}</span>
-            <button type="button" className="btn btn--ghost btn--sm" style={{ color: c.text, height: 24, padding: '0 6px' }} onClick={() => setNotice(null)}>
+            <button type="button" className="btn btn--ghost btn--sm" style={{ color: c.text, height: 24, padding: '0 6px' }} onClick={() => setNotice(null)} aria-label="关闭提示">
               <Icon name="x" size={14} />
             </button>
           </div>
@@ -3352,38 +3374,6 @@ export function PeachPage({ onAuthRequired }: Props) {
 
       {/* 全局运行中任务进度条 */}
       {renderActiveTaskBar()}
-
-      {/* 子 Tab */}
-      <nav className="subnav" aria-label="Peach 媒体库功能导航" style={{ flexWrap: 'wrap' }}>
-        <button type="button" className={tab === 'workbench' ? 'subnav__btn is-active' : 'subnav__btn'} onClick={() => setTab('workbench')}>
-          <Icon name="activity" size={15} />
-          工作台
-        </button>
-        <button type="button" className={tab === 'inbox' ? 'subnav__btn is-active' : 'subnav__btn'} onClick={() => setTab('inbox')}>
-          <Icon name="inbox" size={15} />
-          待整理
-        </button>
-        <button type="button" className={tab === 'organize' ? 'subnav__btn is-active' : 'subnav__btn'} onClick={() => setTab('organize')}>
-          <Icon name="folder" size={15} />
-          归档复核与外部源
-        </button>
-        <button type="button" className={tab === 'cleanup' ? 'subnav__btn is-active' : 'subnav__btn'} onClick={() => setTab('cleanup')}>
-          <Icon name="trash" size={15} />
-          媒体清理与回收站
-        </button>
-        <button type="button" className={tab === 'tags' ? 'subnav__btn is-active' : 'subnav__btn'} onClick={() => setTab('tags')}>
-          <Icon name="tag" size={15} />
-          标签清洗与规则
-        </button>
-        <button type="button" className={tab === 'maintenance' ? 'subnav__btn is-active' : 'subnav__btn'} onClick={() => setTab('maintenance')}>
-          <Icon name="disk" size={15} />
-          馆藏维护
-        </button>
-        <button type="button" className={tab === 'undo' ? 'subnav__btn is-active' : 'subnav__btn'} onClick={() => setTab('undo')}>
-          <Icon name="history" size={15} />
-          回滚记录
-        </button>
-      </nav>
 
       {tab === 'workbench' && renderWorkbenchTab()}
       {tab === 'inbox' && (

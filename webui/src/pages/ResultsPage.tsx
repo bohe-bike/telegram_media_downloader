@@ -9,6 +9,7 @@ import type {
 import { Icon } from '../components/Icon'
 import { DownloadBadge } from '../components/Badges'
 import { channelColor, fileKind, fileTag } from '../lib/format'
+import { MASK_TEXT, usePrivacy } from '../lib/usePrivacy'
 
 interface Props {
   onAuthRequired: () => void
@@ -35,6 +36,7 @@ function ArchiveStatusBadge({ status }: { status: string }) {
 }
 
 export function ResultsPage({ onAuthRequired }: Props) {
+  const { privacyMode } = usePrivacy()
   const [tab, setTab] = useState<ResultsTab>('session')
   const [items, setItems] = useState<DownloadItem[]>([])
   const [channel, setChannel] = useState('all')
@@ -250,13 +252,15 @@ export function ResultsPage({ onAuthRequired }: Props) {
                       <td>
                         <span className="fname">
                           <span className={`fname__ic ${fileKind(item.filename)}`}>{fileTag(item.filename)}</span>
-                          <span className="fname__txt" title={item.save_path || item.filename}>{item.filename}</span>
+                          <span className="fname__txt" title={privacyMode ? undefined : (item.save_path || item.filename)}>
+                            {privacyMode ? MASK_TEXT : item.filename}
+                          </span>
                         </span>
                       </td>
                       <td>
                         <span className="chan">
                           <i className="chan__dot" style={{ background: channelColor(item.chat) }} />
-                          <span className="chan__name">{item.chat_title || item.chat}</span>
+                          <span className="chan__name">{privacyMode ? MASK_TEXT : (item.chat_title || item.chat)}</span>
                         </span>
                       </td>
                       <td className="num muted">{item.total_size}</td>
@@ -354,13 +358,15 @@ export function ResultsPage({ onAuthRequired }: Props) {
                     <td>
                       <span className="fname">
                         <span className={`fname__ic ${fileKind(item.filename)}`}>{fileTag(item.filename)}</span>
-                        <span className="fname__txt" title={item.save_path || item.filename}>{item.filename}</span>
+                        <span className="fname__txt" title={privacyMode ? undefined : (item.save_path || item.filename)}>
+                          {privacyMode ? MASK_TEXT : item.filename}
+                        </span>
                       </span>
                     </td>
                     <td>
                       <span className="chan">
                         <i className="chan__dot" style={{ background: channelColor(item.chat_id) }} />
-                        <span className="chan__name">{item.chat_title}</span>
+                        <span className="chan__name">{privacyMode ? MASK_TEXT : item.chat_title}</span>
                       </span>
                     </td>
                     <td className="num muted">{item.file_size_fmt}</td>
@@ -468,7 +474,7 @@ export function ResultsPage({ onAuthRequired }: Props) {
                         <span className="fname__txt" title={fp.save_path || fp.filename}>{fp.filename}</span>
                       </span>
                     </td>
-                    <td>{fp.chat_title || fp.chat_id || '—'}</td>
+                    <td>{privacyMode ? MASK_TEXT : (fp.chat_title || fp.chat_id || '—')}</td>
                     <td className="mono" style={{ fontSize: 11, color: 'var(--accent)' }} title={fp.sha256 ? `SHA-256: ${fp.sha256}` : undefined}>
                       {fp.file_unique_id}
                     </td>
