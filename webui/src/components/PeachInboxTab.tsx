@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, AuthRequiredError } from '../api/client'
 import type {
   PeachInboxConflictPolicy,
   PeachInboxDraft,
+  PeachInboxDraftPayload,
   PeachInboxGroup,
   PeachInboxGroupsResponse,
   PeachInboxItem,
+  PeachInboxPreviewItem,
   PeachInboxPreviewResponse,
   PeachInboxTargetChoice,
   PeachInboxTargetMode,
@@ -24,6 +26,25 @@ interface Props {
 
 const MASK_TEXT = '••••/••••'
 const ITEM_PAGE_SIZE = 50
+const PREVIEW_PAGE_SIZE = 100
+
+const PREVIEW_STATUS_TABS: Array<{ key: string; label: string }> = [
+  { key: '', label: '全部' },
+  { key: 'review', label: '冲突/保留' },
+  { key: 'renamed', label: '改名' },
+  { key: 'copy', label: '跨卷复制' },
+  { key: 'skipped', label: '跳过' },
+  { key: 'planned', label: '待移动' },
+]
+
+function safePreviewReason(row: PeachInboxPreviewItem): string {
+  const st = row.status || 'PLANNED'
+  if (st === 'REVIEW') return '存在冲突或配套文件变化，已原位保留（隐私模式已隐藏详情）'
+  if (st === 'SKIPPED') return '已按规则跳过（隐私模式已隐藏详情）'
+  if (row.renamed) return '目标同名，已按规则整组改名保留'
+  if (row.move_mode === 'copy') return '预计跨卷复制（隐私模式已隐藏详情）'
+  return '已生成同卷快速移动计划（隐私模式已隐藏详情）'
+}
 
 const VIEW_TABS: Array<{ key: PeachInboxView; label: string }> = [
   { key: 'dir', label: '原目录' },
@@ -99,8 +120,14 @@ export function PeachInboxTab({
   const [groupItemsOffset, setGroupItemsOffset] = useState(0)
   const [loadingItems, setLoadingItems] = useState(false)
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({})
+  const [revealDraftInputs, setRevealDraftInputs] = useState(false)
   const [videoPreviewId, setVideoPreviewId] = useState<string>('')
   const [previewResult, setPreviewResult] = useState<PeachInboxPreviewResponse | null>(null)
+  const [previewRows, setPreviewRows] = useState<PeachInboxPreviewItem[]>([])
+  const [previewRowsTotal, setPreviewRowsTotal] = useState(0)
+  const [previewRowsOffset, setPreviewRowsOffset] = useState(0)
+  const [previewStatusFilter, setPreviewStatusFilter] = useState('')
+  const [loadingPreviewRows, setLoadingPreviewRows] = useState(false)
   const [loadingPreview, setLoadingPreview] = useState(false)
   const [executing, setExecuting] = useState(false)
   const [conflictPolicy, setConflictPolicy] = useState<PeachInboxConflictPolicy>('skip')
@@ -108,13 +135,37 @@ export function PeachInboxTab({
   const [sourceInput, setSourceInput] = useState('')
   const [folderInput, setFolderInput] = useState('')
 
+  const onNoticeRef = useRef(onNotice)
+  const onAuthRequiredRef = useRef(onAuthRequired)
+  useEffect(() => {
+    onNoticeRef.current = onNotice
+  }, [onNotice])
+  useEffect(() => {
+    onAuthRequiredRef.current = onAuthRequired
+  }, [onAuthRequired])
+
+  const clearPreviewState = useCallback(() => {
+    setPreviewResult(null)
+    setPreviewRows([])
+    setPreviewRowsTotal(0)
+    setPreviewRowsOffset(0)
+    setPreviewStatusFilter('')
+  }, [])
+
+  useEffect(() => {
+    if (privacyMode) {
+      setRevealDraftInputs(false)
+      setRevealedIds({})
+    }
+  }, [privacyMode])
+
   const handleErr = useCallback((err: unknown, fallback: string) => {
     if (err instanceof AuthRequiredError) {
-      onAuthRequired()
+      onAuthRequiredRef.current()
       return
     }
-    onNotice('danger', err instanceof Error ? err.message : fallback)
-  }, [onAuthRequired, onNotice])
+    onNoticeRef.current('danger', err instanceof Error ? err.message : fallback)
+  }, [])
 
   // 仅读取本地 SQLite 分组快照，绝不在挂载或切视图时自动触发磁盘扫描
   const loadGroups = useCallback(async () => {
@@ -137,6 +188,10 @@ export function PeachInboxTab({
   useEffect(() => {
     void loadGroups()
   }, [loadGroups, refreshTick])
+
+  useEffect(() => {
+    clearPreviewState()
+  }, [clearPreviewState, dirFilter, refreshTick, statusFilter, view])
 
   const loadGroupItems = useCallback(async (groupKey: string, offset = 0) => {
     if (!groupKey) return
@@ -190,7 +245,8 @@ export function PeachInboxTab({
     setFolderInput(draft.target_choice.folder_name || '')
   }, [draft.target_choice.folder_name, draft.target_choice.source])
 
-  const persistDraft = useCallback(async (patch: Partial<PeachInboxDraft> & { action?: 'undo' }) => {
+  const persistDraft = useCallback(async (patch: PeachInboxDraftPayload): Promise<boolean> => {
+    clearPreviewState()
     setSavingDraft(true)
     try {
       const res = await api.savePeachInboxDraft({
@@ -201,18 +257,53 @@ export function PeachInboxTab({
         await loadGroups()
         if (expandedGroup) void loadGroupItems(expandedGroup, groupItemsOffset)
       }
+      return true
     } catch (err) {
       handleErr(err, '保存分拣草稿失败')
+      return false
     } finally {
       setSavingDraft(false)
     }
-  }, [data?.version, draft.version, expandedGroup, groupItemsOffset, handleErr, loadGroupItems, loadGroups])
+  }, [clearPreviewState, data?.version, draft.version, expandedGroup, groupItemsOffset, handleErr, loadGroupItems, loadGroups])
 
-  const toggleGroupSelected = (groupKey: string) => {
-    const cur = new Set(draft.selected_groups || [])
-    if (cur.has(groupKey)) cur.delete(groupKey)
-    else cur.add(groupKey)
-    void persistDraft({ selected_groups: Array.from(cur) })
+  const toggleGroupSelected = (grp: PeachInboxGroup, selectAllAcrossDirs = false, forceSelected?: boolean) => {
+    const nextSelected = forceSelected !== undefined
+      ? forceSelected
+      : (selectAllAcrossDirs ? true : !grp.selected)
+    if (selectAllAcrossDirs) {
+      onNoticeRef.current('info', `已请求跨目录全选该组共 ${grp.total_video_count ?? grp.video_count} 部视频`)
+    }
+    void persistDraft({
+      action: 'select_group',
+      group_key: grp.group_key,
+      selected: nextSelected,
+      dir_filter: selectAllAcrossDirs ? '' : (dirFilter === 'all' ? '' : dirFilter),
+      status_filter: selectAllAcrossDirs ? '' : statusFilter,
+      view,
+    })
+  }
+
+  const setItemCategoryOverride = (item: PeachInboxItem, nextCategory: string) => {
+    const nextOverrides: Record<string, PeachInboxTargetChoice | null> = {
+      ...(draft.item_overrides || {}),
+    }
+    if (!nextCategory) {
+      nextOverrides[item.item_id] = null
+    } else {
+      const base = item.override || draft.target_choice
+      const nextMode: PeachInboxTargetMode =
+        nextCategory === '02_素人_社媒'
+          ? base.mode
+          : (base.mode === 'split_by_account' ? 'keep_collection' : base.mode)
+      nextOverrides[item.item_id] = {
+        category: nextCategory,
+        mode: nextMode,
+        source: nextCategory === '02_素人_社媒' ? base.source : '',
+        subcategory: nextCategory === '03_动漫_3D' ? base.subcategory : '',
+        folder_name: base.folder_name || '',
+      }
+    }
+    void persistDraft({ item_overrides: nextOverrides })
   }
 
   const toggleItemExcluded = (itemId: string) => {
@@ -256,16 +347,60 @@ export function PeachInboxTab({
     }
   }
 
+  const loadPreviewPage = useCallback(async (
+    previewId: string,
+    offset = 0,
+    status = '',
+  ) => {
+    if (!previewId) return
+    setLoadingPreviewRows(true)
+    try {
+      const page = await api.getPeachInboxPreviewItems({
+        preview_id: previewId,
+        offset,
+        limit: PREVIEW_PAGE_SIZE,
+        status,
+      })
+      setPreviewRows(page.items)
+      setPreviewRowsTotal(page.total)
+      setPreviewRowsOffset(page.offset)
+      setPreviewStatusFilter(status)
+    } catch (err) {
+      handleErr(err, '读取预览分页明细失败')
+    } finally {
+      setLoadingPreviewRows(false)
+    }
+  }, [handleErr])
+
   const handlePreview = async () => {
     setLoadingPreview(true)
     try {
+      if (sourceInput !== draft.target_choice.source || folderInput !== draft.target_choice.folder_name) {
+        const ok = await persistDraft({
+          target_choice: { ...draft.target_choice, source: sourceInput, folder_name: folderInput },
+        })
+        if (!ok) return
+      }
       const res = await api.previewPeachInbox(view, conflictPolicy, allowConflicts)
       setPreviewResult(res)
+      setPreviewRows(res.items.slice(0, PREVIEW_PAGE_SIZE))
+      setPreviewRowsTotal(res.total_items ?? res.video_count)
+      setPreviewRowsOffset(0)
+      setPreviewStatusFilter('')
+      void loadPreviewPage(res.preview_id, 0, '')
     } catch (err) {
       handleErr(err, '生成移动预览失败')
     } finally {
       setLoadingPreview(false)
     }
+  }
+
+  const handleExcludeAndRepreview = async (itemId: string) => {
+    const nextExcluded = new Set(draft.excluded_items || [])
+    nextExcluded.add(itemId)
+    const ok = await persistDraft({ excluded_items: Array.from(nextExcluded) })
+    if (!ok) return
+    await handlePreview()
   }
 
   const handleExecute = async () => {
@@ -280,7 +415,7 @@ export function PeachInboxTab({
     setExecuting(true)
     try {
       const res = await api.executePeachInbox(previewResult.preview_id)
-      setPreviewResult(null)
+      clearPreviewState()
       if (res.task_id && (!res.already_executed || res.reused)) {
         onScanStarted(res.task_id, Boolean(res.reused), 'inbox-execute')
       } else if (res.already_executed) {
@@ -288,7 +423,9 @@ export function PeachInboxTab({
         await loadGroups()
       }
     } catch (err) {
+      clearPreviewState()
       handleErr(err, '启动待整理执行失败')
+      void loadGroups()
     } finally {
       setExecuting(false)
     }
@@ -368,6 +505,11 @@ export function PeachInboxTab({
             </span>
           )}
         </div>
+        {data?.needs_rescan && (
+          <div style={{ fontSize: 12, color: 'var(--warning)', padding: '6px 10px', borderRadius: 6, background: 'var(--surface-2)' }}>
+            回滚或磁盘变动后待整理清单需要刷新，请点击右上角「检查变化」更新计数后再执行预览。
+          </div>
+        )}
       </section>
 
       {/* 三栏工作区 */}
@@ -458,8 +600,8 @@ export function PeachInboxTab({
                     type="checkbox"
                     checked={grp.selected}
                     disabled={savingDraft}
-                    onChange={() => toggleGroupSelected(grp.group_key)}
-                    aria-label={`勾选分组 ${grp.label}`}
+                    onChange={() => toggleGroupSelected(grp, false)}
+                    aria-label={privacyMode ? '勾选分组' : `勾选分组 ${grp.label}`}
                   />
                   <span style={{ fontWeight: 600, fontSize: 14 }}>
                     {privacyMode ? MASK_TEXT : grp.label}
@@ -467,11 +609,38 @@ export function PeachInboxTab({
                   <span className="mono muted" style={{ fontSize: 12 }}>
                     {grp.video_count} 部 · 旁车 {grp.companion_count}
                   </span>
+                  {(grp.total_video_count ?? grp.video_count) > grp.video_count && (
+                    <>
+                      <span className="badge badge--retrying">
+                        跨目录共 {grp.total_video_count} 部（当前筛选 {grp.video_count}）
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        disabled={savingDraft}
+                        onClick={() => toggleGroupSelected(grp, true)}
+                      >
+                        全选跨目录({grp.total_video_count})
+                      </button>
+                    </>
+                  )}
                   {grp.conflict_count > 0 && (
                     <span className="badge badge--conflict">冲突 {grp.conflict_count}</span>
                   )}
-                  {!grp.selected && (grp.selected_count || 0) > 0 && (
-                    <span className="badge badge--planned">已选 {grp.selected_count}/{grp.video_count}</span>
+                  {(grp.partial_selected || (!grp.selected && (grp.selected_count || 0) > 0)) && (
+                    <>
+                      <span className="badge badge--planned">
+                        已选 {grp.selected_count}/{grp.selectable_count ?? grp.video_count}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        disabled={savingDraft}
+                        onClick={() => toggleGroupSelected(grp, false, false)}
+                      >
+                        取消本组
+                      </button>
+                    </>
                   )}
                   {grp.excluded_count > 0 && (
                     <span className="badge badge--retrying">排除 {grp.excluded_count}</span>
@@ -585,6 +754,21 @@ export function PeachInboxTab({
                         {it.is_conflict && (
                           <span className="badge badge--conflict" title={privacyMode ? '' : it.conflict_reason}>冲突</span>
                         )}
+                        {it.override && (
+                          <span className="badge badge--queued">已覆盖</span>
+                        )}
+                        <select
+                          value={it.override?.category || ''}
+                          disabled={savingDraft}
+                          onChange={(e) => setItemCategoryOverride(it, e.target.value)}
+                          aria-label="单片分类覆盖"
+                          style={{ fontSize: 11, padding: '2px 4px', maxWidth: 124 }}
+                        >
+                          <option value="">默认去向</option>
+                          {CATEGORY_OPTIONS.map((c) => (
+                            <option key={c.key} value={c.key}>{c.label}</option>
+                          ))}
+                        </select>
                         <button
                           type="button"
                           className="btn btn--ghost btn--sm"
@@ -633,7 +817,18 @@ export function PeachInboxTab({
 
         {/* 右侧：目标去向与路径示例 */}
         <aside className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12, position: 'sticky', top: 14 }}>
-          <div style={{ fontWeight: 600, fontSize: 14 }}>指定去向（草稿）</div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <span style={{ fontWeight: 600, fontSize: 14 }}>指定去向（草稿）</span>
+            {privacyMode && (
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                onClick={() => setRevealDraftInputs((v) => !v)}
+              >
+                {revealDraftInputs ? '隐藏输入' : '显示输入'}
+              </button>
+            )}
+          </div>
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
             <span className="muted">目标大类</span>
@@ -663,7 +858,7 @@ export function PeachInboxTab({
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
               <span className="muted">来源目录（留空则有平台用平台，否则「{data?.unknown_platform_dir || '其他来源'}」）</span>
               <input
-                type="text"
+                type={privacyMode && !revealDraftInputs ? 'password' : 'text'}
                 placeholder="例如 x / tg / 其他来源"
                 value={sourceInput}
                 onChange={(e) => setSourceInput(e.target.value)}
@@ -694,10 +889,10 @@ export function PeachInboxTab({
           )}
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-            <span className="muted">合集名 / 番号目录（可选）</span>
+            <span className="muted">合集名 / 番号目录（留空保留原多级子合集；填写则合并）</span>
             <input
-              type="text"
-              placeholder="保留合集时使用"
+              type={privacyMode && !revealDraftInputs ? 'password' : 'text'}
+              placeholder="留空保留原层级"
               value={folderInput}
               onChange={(e) => setFolderInput(e.target.value)}
               onBlur={() => {
@@ -724,7 +919,7 @@ export function PeachInboxTab({
               value={conflictPolicy}
               onChange={(e) => {
                 setConflictPolicy(e.target.value as PeachInboxConflictPolicy)
-                setPreviewResult(null)
+                clearPreviewState()
               }}
             >
               <option value="skip">整组跳过（默认，不覆盖）</option>
@@ -739,7 +934,7 @@ export function PeachInboxTab({
               checked={allowConflicts}
               onChange={(e) => {
                 setAllowConflicts(e.target.checked)
-                setPreviewResult(null)
+                clearPreviewState()
               }}
             />
             允许一并处理冲突项（不抢占共用旁车）
@@ -760,9 +955,9 @@ export function PeachInboxTab({
         <button type="button" className="btn btn--sm" disabled={savingDraft || counts.selected === 0} onClick={handleDeferSelected}>
           暂缓当前展开选中
         </button>
-        <button type="button" className="btn btn--primary btn--sm" disabled={loadingPreview || counts.selected === 0} onClick={() => void handlePreview()}>
+        <button type="button" className="btn btn--primary btn--sm" disabled={savingDraft || busy || loadingPreview || counts.selected === 0} onClick={() => void handlePreview()}>
           <Icon name="arrow-right" size={14} />
-          {loadingPreview ? '生成中…' : '生成移动预览'}
+          {savingDraft ? '保存中…' : (loadingPreview ? '生成中…' : '生成移动预览')}
         </button>
       </footer>
 
@@ -773,9 +968,9 @@ export function PeachInboxTab({
             position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)',
             display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 900, padding: 20,
           }}
-          onClick={() => setPreviewResult(null)}
+          onClick={clearPreviewState}
         >
-          <div className="card" style={{ width: 'min(940px, 100%)', maxHeight: '84vh', display: 'flex', flexDirection: 'column', gap: 12, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+          <div className="card" style={{ width: 'min(960px, 100%)', maxHeight: '86vh', display: 'flex', flexDirection: 'column', gap: 12, padding: 18 }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <span className={previewResult.execution_enabled ? 'badge badge--planned' : 'badge badge--retrying'}>
                 {previewResult.execution_enabled ? '移动预览 · 待确认' : '当前无可移动项'}
@@ -789,14 +984,34 @@ export function PeachInboxTab({
                 </span>
               )}
               <div style={{ flex: 1 }} />
-              <button type="button" className="btn btn--ghost btn--sm" onClick={() => setPreviewResult(null)}>
+              <button type="button" className="btn btn--ghost btn--sm" onClick={clearPreviewState}>
                 <Icon name="x" size={15} />
               </button>
             </div>
             <div className="muted" style={{ fontSize: 12 }}>{previewResult.notice}</div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              {PREVIEW_STATUS_TABS.map((tab) => (
+                <button
+                  key={tab.key || '__all'}
+                  type="button"
+                  className={previewStatusFilter === tab.key ? 'btn btn--primary btn--sm' : 'btn btn--ghost btn--sm'}
+                  disabled={loadingPreviewRows}
+                  onClick={() => void loadPreviewPage(previewResult.preview_id, 0, tab.key)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+              <span className="muted mono" style={{ fontSize: 12, marginLeft: 'auto' }}>
+                {previewRowsTotal > 0
+                  ? `共 ${previewRowsTotal} 条 · 当前 ${previewRowsOffset + 1}–${Math.min(previewRowsOffset + PREVIEW_PAGE_SIZE, previewRowsTotal)}`
+                  : '0 条明细'}
+              </span>
+            </div>
             <div style={{ overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {previewResult.items.map((row) => {
+              {loadingPreviewRows && <div className="muted" style={{ fontSize: 12, padding: 8 }}>正在加载预览分页…</div>}
+              {!loadingPreviewRows && previewRows.map((row) => {
                 const st = row.status || 'PLANNED'
+                const showDetail = !privacyMode || Boolean(revealedIds[row.item_id])
                 const badgeClass =
                   st === 'PLANNED'
                     ? (row.renamed ? 'badge badge--retrying' : 'badge badge--planned')
@@ -815,33 +1030,67 @@ export function PeachInboxTab({
                       <span className={badgeClass}>{badgeText}</span>
                       {row.override_applied && <span className="badge badge--queued">单片覆盖</span>}
                       <span className="mono" style={{ wordBreak: 'break-all', flex: 1 }}>
-                        {privacyMode ? MASK_TEXT : `${row.src_rel} → ${row.dst_rel}`}
+                        {showDetail ? `${row.src_rel} → ${row.dst_rel}` : MASK_TEXT}
                       </span>
+                      {!showDetail && (
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          onClick={() => revealItem(row.item_id)}
+                        >
+                          显示详情
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        disabled={savingDraft || loadingPreview || executing}
+                        onClick={() => void handleExcludeAndRepreview(row.item_id)}
+                      >
+                        排除并重预览
+                      </button>
                     </div>
                     <div className="muted">
-                      {row.reason} · 旁车 {row.companions.length}
+                      {showDetail ? row.reason : safePreviewReason(row)} · 旁车 {row.companions.length}
                       {row.shared_companions.length > 0 ? ` · 共用旁车 ${row.shared_companions.length}（不移动）` : ''}
-                      {row.is_conflict && !privacyMode ? ` · 冲突：${row.conflict_reason}` : ''}
+                      {row.is_conflict && showDetail ? ` · 冲突：${row.conflict_reason}` : ''}
                     </div>
                   </div>
                 )
               })}
-              {previewResult.truncated && (
-                <div className="muted" style={{ fontSize: 12, textAlign: 'center' }}>仅展示前 300 条明细。</div>
-              )}
             </div>
+            {previewRowsTotal > PREVIEW_PAGE_SIZE && (
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  disabled={loadingPreviewRows || previewRowsOffset <= 0}
+                  onClick={() => void loadPreviewPage(previewResult.preview_id, Math.max(0, previewRowsOffset - PREVIEW_PAGE_SIZE), previewStatusFilter)}
+                >
+                  上一页
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  disabled={loadingPreviewRows || previewRowsOffset + PREVIEW_PAGE_SIZE >= previewRowsTotal}
+                  onClick={() => void loadPreviewPage(previewResult.preview_id, previewRowsOffset + PREVIEW_PAGE_SIZE, previewStatusFilter)}
+                >
+                  下一页
+                </button>
+              </div>
+            )}
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingTop: 10, borderTop: '1px solid var(--line-soft)', flexWrap: 'wrap' }}>
               <span className="muted" style={{ fontSize: 12 }}>
                 策略：{conflictPolicy === 'rename' ? '重名整组同后缀改名' : '重名整组跳过'} · 冻结清单仅移动当前预览成员
               </span>
               <div style={{ display: 'flex', gap: 8 }}>
-                <button type="button" className="btn btn--sm" onClick={() => setPreviewResult(null)}>
+                <button type="button" className="btn btn--sm" onClick={clearPreviewState}>
                   返回调整
                 </button>
                 <button
                   type="button"
                   className="btn btn--primary btn--sm"
-                  disabled={executing || busy || !previewResult.execution_enabled || (previewResult.planned_video_count ?? 0) <= 0}
+                  disabled={executing || savingDraft || busy || !previewResult.execution_enabled || (previewResult.planned_video_count ?? 0) <= 0}
                   onClick={() => void handleExecute()}
                 >
                   <Icon name="play" size={13} />

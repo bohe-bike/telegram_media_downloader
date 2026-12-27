@@ -377,6 +377,40 @@ export function PeachPage({ onAuthRequired }: Props) {
     })
   }, [])
 
+  const handleInboxNotice = useCallback((kind: NoticeState['kind'], message: string) => {
+    setNotice({ kind, message })
+  }, [])
+
+  const handleInboxScanStarted = useCallback((
+    taskId: string,
+    reused?: boolean,
+    kind: 'inbox' | 'inbox-execute' = 'inbox',
+  ) => {
+    const isExecKind = kind === 'inbox-execute'
+    setCancelRequested(false)
+    setActiveTask({
+      id: taskId,
+      kind,
+      execute: isExecKind,
+      status: 'running',
+      progress: {
+        stage: isExecKind ? '移动待整理文件' : '扫描待整理目录',
+        directories: 0,
+        files: 0,
+        bytes_read: 0,
+        cache_hits: 0,
+      },
+      elapsed: 0,
+    })
+    if (isExecKind) markAllPreviewsStale()
+    setNotice({
+      kind: 'info',
+      message: reused
+        ? '已有相同任务正在运行，已接管进度'
+        : (isExecKind ? '已启动待整理批量移动任务' : '已启动待整理只读分组扫描'),
+    })
+  }, [markAllPreviewsStale])
+
   const markSinglePreviewStale = useCallback((slot: PreviewSlot) => {
     setResults((prev) => {
       const existing = prev[slot]
@@ -628,10 +662,12 @@ export function PeachPage({ onAuthRequired }: Props) {
   useEffect(() => {
     if (!activeTaskId) return
     let stopped = false
+    let finished = false
     let timerId: number | null = null
 
     const handleFinish = async (snap: PeachTaskSnapshot) => {
-      if (stopped || !mountedRef.current) return
+      if (finished || !mountedRef.current) return
+      finished = true
       setActiveTask(null)
       setCancelRequested(false)
 
@@ -698,6 +734,7 @@ export function PeachPage({ onAuthRequired }: Props) {
             void loadUndoLogs()
           }
           if (kind === 'cleanup' && isExec) {
+            setInboxRefreshTick((t) => t + 1)
             void loadTrash()
           }
           setNotice({
@@ -768,6 +805,7 @@ export function PeachPage({ onAuthRequired }: Props) {
 
     return () => {
       stopped = true
+      finished = true
       document.removeEventListener('visibilitychange', onVisibility)
       if (timerId !== null) {
         window.clearInterval(timerId)
@@ -1051,9 +1089,11 @@ export function PeachPage({ onAuthRequired }: Props) {
   const handleUndoLog = useCallback(
     async (logName: string) => {
       if (rollingBackLog) return
+      const isInboxBatch = undoStatuses[logName]?.origin === 'inbox'
       const isCodeReview = logName.startsWith('undo_log_codes_')
+      const typeLabel = isInboxBatch ? '待整理工作台' : isCodeReview ? '归档复核' : '普通整理'
       const ok = window.confirm(
-        `确认回滚批次「${logName}」吗？\n类型：${isCodeReview ? '归档复核' : '普通整理'}。遇到同名文件时将跳过并保留现有文件。`,
+        `确认回滚批次「${logName}」吗？\n类型：${typeLabel}。遇到同名文件时将跳过并保留现有文件。`,
       )
       if (!ok) return
       setRollingBackLog(logName)
@@ -1093,7 +1133,7 @@ export function PeachPage({ onAuthRequired }: Props) {
         if (mountedRef.current) setRollingBackLog(null)
       }
     },
-    [loadUndoLogs, loadWorkbench, markAllPreviewsStale, reportError, rollingBackLog],
+    [loadUndoLogs, loadWorkbench, markAllPreviewsStale, reportError, rollingBackLog, undoStatuses],
   )
 
   const busy = activeTask?.status === 'running' || startingAction
@@ -3351,32 +3391,8 @@ export function PeachPage({ onAuthRequired }: Props) {
           privacyMode={privacyMode}
           busy={activeTask?.status === 'running' || startingAction}
           refreshTick={inboxRefreshTick}
-          onScanStarted={(taskId, reused, kind = 'inbox') => {
-            const isExecKind = kind === 'inbox-execute'
-            setCancelRequested(false)
-            setActiveTask({
-              id: taskId,
-              kind,
-              execute: isExecKind,
-              status: 'running',
-              progress: {
-                stage: isExecKind ? '移动待整理文件' : '扫描待整理目录',
-                directories: 0,
-                files: 0,
-                bytes_read: 0,
-                cache_hits: 0,
-              },
-              elapsed: 0,
-            })
-            if (isExecKind) markAllPreviewsStale()
-            setNotice({
-              kind: 'info',
-              message: reused
-                ? '已有相同任务正在运行，已接管进度'
-                : (isExecKind ? '已启动待整理批量移动任务' : '已启动待整理只读分组扫描'),
-            })
-          }}
-          onNotice={(kind, message) => setNotice({ kind, message })}
+          onScanStarted={handleInboxScanStarted}
+          onNotice={handleInboxNotice}
           onAuthRequired={onAuthRequired}
         />
       )}

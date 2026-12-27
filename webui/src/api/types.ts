@@ -1055,6 +1055,7 @@ export interface PeachInboxTargetChoice {
 
 export interface PeachInboxDraft {
   version: number
+  revision?: number
   selected_groups: string[]
   selected_items?: string[]
   excluded_items: string[]
@@ -1063,6 +1064,22 @@ export interface PeachInboxDraft {
   target_choice: PeachInboxTargetChoice
   can_undo?: boolean
   updated_at?: number
+}
+
+export interface PeachInboxDraftPayload {
+  version?: number
+  action?: 'undo' | 'select_group'
+  group_key?: string
+  selected?: boolean
+  dir_filter?: string
+  status_filter?: string
+  view?: PeachInboxView
+  selected_groups?: string[]
+  selected_items?: string[]
+  excluded_items?: string[]
+  deferred_items?: string[]
+  item_overrides?: Record<string, PeachInboxTargetChoice | null>
+  target_choice?: PeachInboxTargetChoice
 }
 
 export interface PeachInboxDirNode {
@@ -1077,11 +1094,15 @@ export interface PeachInboxGroup {
   label: string
   reason: string
   video_count: number
+  selectable_count?: number
+  total_video_count?: number
+  cross_dir_count?: number
   companion_count: number
   conflict_count: number
   deferred_count: number
   excluded_count: number
   selected_count?: number
+  partial_selected?: boolean
   selected: boolean
   dirs: string[]
   nicknames: string[]
@@ -1112,6 +1133,7 @@ export interface PeachInboxGroupsResponse {
   groups: PeachInboxGroup[]
   draft: PeachInboxDraft
   unknown_platform_dir: string
+  needs_rescan?: boolean
 }
 
 export interface PeachInboxItem {
@@ -1177,11 +1199,15 @@ export interface PeachInboxPreviewItem {
 
 export interface PeachInboxPreviewResponse {
   version: number
+  draft_revision?: number
   preview_id: string
+  plan_digest?: string
   view: PeachInboxView
   conflict_policy?: PeachInboxConflictPolicy
   allow_conflicts?: boolean
   video_count: number
+  total_items?: number
+  page_size?: number
   planned_video_count?: number
   skipped_video_count?: number
   companion_count: number
@@ -1197,6 +1223,18 @@ export interface PeachInboxPreviewResponse {
   notice: string
   items: PeachInboxPreviewItem[]
   truncated: boolean
+}
+
+export interface PeachInboxPreviewItemsResponse {
+  preview_id: string
+  found: boolean
+  status: string
+  total: number
+  offset: number
+  limit: number
+  stale?: boolean
+  created_at?: number
+  items: PeachInboxPreviewItem[]
 }
 
 export interface PeachInboxExecuteResponse {

@@ -35,9 +35,11 @@ import type {
   PeachCategory,
   PeachInboxConflictPolicy,
   PeachInboxDraft,
+  PeachInboxDraftPayload,
   PeachInboxExecuteResponse,
   PeachInboxGroupsResponse,
   PeachInboxItemsResponse,
+  PeachInboxPreviewItemsResponse,
   PeachInboxPreviewResponse,
   PeachInboxView,
   PeachMaintenancePayload,
@@ -629,7 +631,7 @@ export const api = {
     qs.set('limit', String(params.limit ?? 50))
     return request<PeachInboxItemsResponse>(`/api/peach/inbox/items?${qs.toString()}`)
   },
-  async savePeachInboxDraft(payload: Partial<PeachInboxDraft> & { action?: 'undo' }): Promise<{ ok: boolean; undone?: boolean; draft: PeachInboxDraft }> {
+  async savePeachInboxDraft(payload: PeachInboxDraftPayload): Promise<{ ok: boolean; undone?: boolean; draft: PeachInboxDraft }> {
     const res = await fetch('/api/peach/inbox/draft', {
       method: 'POST',
       credentials: 'same-origin',
@@ -658,6 +660,20 @@ export const api = {
     const data = await res.json()
     if (!res.ok) throw new Error(data?.error || '生成移动预览失败')
     return data as PeachInboxPreviewResponse
+  },
+  getPeachInboxPreviewItems(params: {
+    preview_id: string
+    offset?: number
+    limit?: number
+    status?: string
+  }): Promise<PeachInboxPreviewItemsResponse> {
+    const qs = new URLSearchParams()
+    qs.set('offset', String(params.offset ?? 0))
+    qs.set('limit', String(params.limit ?? 100))
+    if (params.status) qs.set('status', params.status)
+    return request<PeachInboxPreviewItemsResponse>(
+      `/api/peach/inbox/previews/${encodeURIComponent(params.preview_id)}/items?${qs.toString()}`,
+    )
   },
   async executePeachInbox(preview_id: string): Promise<PeachInboxExecuteResponse> {
     const res = await fetch('/api/peach/inbox/execute', {
