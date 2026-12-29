@@ -1824,6 +1824,19 @@ class PeachService:
                     cleaned["confirmed"] = bool(cat)
                 else:
                     cleaned["confirmed"] = bool(fallback.get("confirmed", False)) and bool(cat)
+            else:
+                # 仅单片覆盖允许携带人工番号/确认无番号归入 01 的标记，避免批量草稿绕过拦截
+                if "manual_code" in raw_choice:
+                    mc = str(raw_choice.get("manual_code") or "").strip()[:40]
+                    if "\x00" in mc or "/" in mc or "\\" in mc or ".." in mc or ":" in mc:
+                        raise ValueError("manual_code 包含非法字符")
+                    if mc:
+                        cleaned["manual_code"] = mc
+                if "confirm_no_code" in raw_choice:
+                    if not isinstance(raw_choice["confirm_no_code"], bool):
+                        raise ValueError("confirm_no_code 应为布尔值")
+                    if raw_choice["confirm_no_code"]:
+                        cleaned["confirm_no_code"] = True
             return cleaned
 
         snap_prev = {k: v for k, v in current.items() if k != "history"}
@@ -2399,7 +2412,8 @@ class PeachService:
         if not isinstance(rec, dict):
             return False
         dec = str(rec.get("decision") or "").strip()
-        if not dec:
+        note = str(rec.get("note") or "").strip()
+        if not dec and not note:
             return False
         rec_dev = str(rec.get("dev") or "")
         rec_ino = str(rec.get("ino") or "")
@@ -2761,7 +2775,10 @@ class PeachService:
             except (TypeError, ValueError) as exc:
                 raise ValueError("草稿修订号无效") from exc
             cur_rev = int(current.get("revision") or 0)
-            if req_rev > 0 and req_rev != cur_rev:
+            if req_rev < 0:
+                raise ValueError("草稿修订号无效")
+            # 包含 revision=0 在内的所有显式修订号均严格校验，防止双标签页在初始状态下相互覆盖
+            if req_rev != cur_rev:
                 raise PreviewChanged("草稿已被其他操作更新，请刷新后重试")
 
         action = str(body.get("action") or "").strip()
@@ -2777,6 +2794,12 @@ class PeachService:
             safe["can_undo"] = bool(history)
             return {"ok": True, "undone": True, "draft": safe, "read_only": True}
 
+        held_ids = {
+            str(it["item_id"])
+            for it in items
+            if str(it.get("review_decision") or "") in ("keep", "defer")
+        }
+
         def _sync_library_groups(
             candidate_keys: List[str],
             sel_items: Set[str],
@@ -2786,7 +2809,7 @@ class PeachService:
                 return list(dict.fromkeys(candidate_keys))
             kept: List[str] = []
             for gk in dict.fromkeys(candidate_keys):
-                full_ids = resolve_library_group_item_ids(items, gk) - excl_items
+                full_ids = resolve_library_group_item_ids(items, gk) - excl_items - held_ids
                 if full_ids and full_ids.issubset(sel_items):
                     kept.append(gk)
             return kept
@@ -2801,12 +2824,14 @@ class PeachService:
             decision = str(body.get("decision") or "").strip()
             if decision not in ("", "keep", "defer"):
                 raise ValueError(f"不支持的复查决定: {decision}")
-            note = str(body.get("note") or "").strip()[:200]
+            note_provided = "note" in body
+            provided_note = str(body.get("note") or "").strip()[:200] if note_provided else ""
             missing = [iid for iid in unique_ids if iid not in items_by_id]
             if missing:
                 raise ValueError(f"库内条目不存在或清单已更新: {missing[0]}")
             for iid in unique_ids:
                 it = items_by_id[iid]
+                eff_note = provided_note if note_provided else str(it.get("review_note") or "")
                 self.task_store.set_library_review_decision(
                     iid,
                     decision,
@@ -2814,14 +2839,15 @@ class PeachService:
                     ino=str(it.get("ino") or ""),
                     size=int(it.get("size") or 0),
                     mtime_ns=int(it.get("mtime_ns") or 0),
-                    note=note,
+                    note=eff_note,
                 )
             draft_out = current
             if decision in ("keep", "defer"):
+                held_ids |= set(unique_ids)
                 cur_sel = {str(x) for x in (current.get("selected_items") or []) if x}
                 cur_excl = {str(x) for x in (current.get("excluded_items") or []) if x}
                 cur_groups = [str(g) for g in (current.get("selected_groups") or []) if isinstance(g, str) and g]
-                next_sel = cur_sel - set(unique_ids)
+                next_sel = cur_sel - held_ids
                 if next_sel != cur_sel:
                     snap_prev = {k: v for k, v in current.items() if k != "history"}
                     history.append(snap_prev)
@@ -2907,8 +2933,8 @@ class PeachService:
                 excluded_items=next_excluded_set,
             )
             if want_selected:
-                next_selected_items -= (matched_ids & next_excluded_set)
-                next_selected_items |= (matched_ids - next_excluded_set)
+                next_selected_items -= (matched_ids & (next_excluded_set | held_ids))
+                next_selected_items |= (matched_ids - next_excluded_set - held_ids)
                 candidate_groups = [*next_selected_groups, target_group_key]
             else:
                 next_selected_items -= matched_ids
@@ -2923,8 +2949,9 @@ class PeachService:
             }
             want_selected = _strict_selected_flag()
             if want_selected:
-                next_selected_items |= page_ids
-                next_excluded_set -= page_ids
+                selectable_page = page_ids - held_ids
+                next_selected_items |= selectable_page
+                next_excluded_set -= selectable_page
             else:
                 next_selected_items -= page_ids
             next_selected_groups = _sync_library_groups(next_selected_groups, next_selected_items, next_excluded_set)
@@ -2944,9 +2971,26 @@ class PeachService:
             )
             matched_ids = {str(it["item_id"]) for it in matched}
             if want_selected:
-                next_selected_items |= (matched_ids - next_excluded_set)
+                next_selected_items -= (matched_ids & held_ids)
+                next_selected_items |= (matched_ids - next_excluded_set - held_ids)
             else:
                 next_selected_items -= matched_ids
+            next_selected_groups = _sync_library_groups(next_selected_groups, next_selected_items, next_excluded_set)
+        elif action == "clear_hidden_selection":
+            matched = filter_library_items(
+                items,
+                category=safe_cat,
+                dir_filter=safe_dir,
+                batch_filter=safe_batch,
+                review_status=safe_review,
+                code_status=code_status,
+                manual=manual,
+                preset=preset,
+                selected_items=prev_selected_items,
+                excluded_items=next_excluded_set,
+            )
+            visible_ids = {str(it["item_id"]) for it in matched}
+            next_selected_items = (prev_selected_items & visible_ids) - next_excluded_set - held_ids
             next_selected_groups = _sync_library_groups(next_selected_groups, next_selected_items, next_excluded_set)
         elif action == "clear_selection":
             next_selected_items = set()
@@ -2967,8 +3011,8 @@ class PeachService:
                 explicit_sel = {
                     str(x) for x in body["selected_items"] if x and (not valid_ids or str(x) in valid_ids)
                 }
-                newly_selected = explicit_sel - prev_selected_items
-                next_selected_items = explicit_sel
+                newly_selected = explicit_sel - prev_selected_items - held_ids
+                next_selected_items = explicit_sel - held_ids
                 if "excluded_items" not in body:
                     next_excluded_set -= newly_selected
             if "excluded_items" in body:
@@ -2977,9 +3021,9 @@ class PeachService:
                 next_excluded_set = {
                     str(x) for x in body["excluded_items"] if x and (not valid_ids or str(x) in valid_ids)
                 }
-                next_selected_items -= next_excluded_set
+                next_selected_items -= (next_excluded_set | held_ids)
             else:
-                next_selected_items -= next_excluded_set
+                next_selected_items -= (next_excluded_set | held_ids)
             candidate_groups = (
                 [str(g) for g in body["selected_groups"] if isinstance(g, str) and g]
                 if "selected_groups" in body and isinstance(body.get("selected_groups"), (list, set, tuple))

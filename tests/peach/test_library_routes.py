@@ -408,6 +408,104 @@ class InboxTargetConfirmGuardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "确认本批整理去向"):
                 svc.preview_inbox({"view": "dir"})
 
+    def test_no_code_to_01_blocked_unless_per_item_confirmed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            data_dir = base / "data"
+            for i in range(3):
+                _touch(lib / INBOX / "nocode" / f"clip_{i}.mp4", f"v-{i}".encode())
+
+            svc = _make_service(lib, data_dir)
+            svc.scan_inbox({}, ScanProgress())
+            items = svc.get_inbox_items(group_key="dir::nocode")["items"]
+            all_ids = [it["item_id"] for it in items]
+
+            svc.save_inbox_draft({
+                "selected_items": all_ids,
+                "target_choice": {"category": SCRAPABLE, "mode": "keep_collection"},
+            })
+            # 批量选 01 即使开启 allow_conflicts 也必须拦截全部 3 部无番号视频
+            pv = svc.preview_inbox({"view": "dir", "allow_conflicts": True})
+            self.assertEqual(pv["planned_video_count"], 0)
+            self.assertEqual(pv["skipped_video_count"], 3)
+            self.assertEqual(pv["missing_code_01_count"], 3)
+            self.assertFalse(pv["execution_enabled"])
+
+            # 逐片人工填编号或确认无番号仅放行对应条目，其余仍拦截
+            svc.save_inbox_draft({
+                "item_overrides": {
+                    all_ids[0]: {"category": SCRAPABLE, "mode": "keep_collection", "manual_code": "MIDA-849"},
+                    all_ids[1]: {"category": SCRAPABLE, "mode": "keep_collection", "confirm_no_code": True},
+                }
+            })
+            pv2 = svc.preview_inbox({"view": "dir"})
+            self.assertEqual(pv2["planned_video_count"], 2)
+            self.assertEqual(pv2["skipped_video_count"], 1)
+            self.assertEqual(pv2["missing_code_01_count"], 1)
+
+    def test_library_review_fixes_held_selection_clear_hidden_note_and_rev0(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            data_dir = base / "data"
+            _touch(lib / SCRAPABLE / "A组" / "a1.mp4", b"a1")
+            _touch(lib / SCRAPABLE / "A组" / "a2.mp4", b"a2")
+            _touch(lib / SCRAPABLE / "A组" / "a3.mp4", b"a3")
+            _touch(lib / SOCIAL / "B组" / "b1.mp4", b"b1")
+
+            svc = _make_service(lib, data_dir)
+            svc.scan_library({}, ScanProgress())
+            all_items = svc.get_library_items(offset=0, limit=20)["items"]
+            by_name = {it["filename"]: it["item_id"] for it in all_items}
+
+            # 1) 初始草稿 revision=0：第一个标签页保存后 revision 变为 1，第二个带 revision=0 的请求必须冲突
+            svc.save_library_draft({"revision": 0, "selected_items": [by_name["b1.mp4"]]})
+            with self.assertRaises(ValueError):
+                svc.save_library_draft({"revision": 0, "selected_items": [by_name["a1.mp4"]]})
+
+            # 2) 待复查条目（decision=""）保存备注后持久化，重读不丢失；清空决定+清空备注后删除
+            svc.save_library_draft({
+                "action": "set_decision",
+                "item_ids": [by_name["a1.mp4"]],
+                "decision": "",
+                "note": "可能是糖心合集",
+            })
+            refreshed = {it["filename"]: it for it in svc.get_library_items(offset=0, limit=20)["items"]}
+            self.assertEqual(refreshed["a1.mp4"]["review_decision"], "")
+            self.assertEqual(refreshed["a1.mp4"]["review_note"], "可能是糖心合集")
+
+            # 3) 暂缓 a2 后再对 A组执行 select_filtered / select_group / select_page，a2 不得写入 selected_items
+            svc.save_library_draft({"action": "clear_selection"})
+            svc.save_library_draft({
+                "action": "set_decision",
+                "item_ids": [by_name["a2.mp4"]],
+                "decision": "defer",
+                "note": "稍后核对",
+            })
+            svc.save_library_draft({"action": "select_filtered", "category": SCRAPABLE, "selected": True})
+            raw_draft = svc.task_store.get_library_draft()
+            self.assertNotIn(by_name["a2.mp4"], raw_draft["selected_items"])
+            self.assertEqual(set(raw_draft["selected_items"]), {by_name["a1.mp4"], by_name["a3.mp4"]})
+
+            # 重新打开 a2 复查后，a2 保持未选中且保留原备注
+            svc.save_library_draft({"action": "set_decision", "item_ids": [by_name["a2.mp4"]], "decision": ""})
+            after_reopen = {it["filename"]: it for it in svc.get_library_items(offset=0, limit=20)["items"]}
+            self.assertFalse(after_reopen["a2.mp4"]["selected"])
+            self.assertEqual(after_reopen["a2.mp4"]["review_note"], "稍后核对")
+
+            # 显式清空备注后删除记录
+            svc.save_library_draft({"action": "set_decision", "item_ids": [by_name["a2.mp4"]], "decision": "", "note": ""})
+            self.assertNotIn(by_name["a2.mp4"], svc.task_store.get_library_review_decisions())
+
+            # 4) clear_hidden_selection 仅清空筛选外（02 B组）选区，保留当前筛选（01 A组）选区
+            svc.save_library_draft({"action": "select_page", "item_ids": [by_name["b1.mp4"]], "selected": True})
+            gp_01 = svc.get_library_groups(category=SCRAPABLE)
+            self.assertEqual(gp_01["counts"]["hidden_selected"], 1)
+            svc.save_library_draft({"action": "clear_hidden_selection", "category": SCRAPABLE})
+            raw_after = svc.task_store.get_library_draft()
+            self.assertEqual(set(raw_after["selected_items"]), {by_name["a1.mp4"], by_name["a3.mp4"]})
+
 
 @unittest.skipUnless(HAS_FLASK, "Flask not installed")
 class LibraryBlueprintRouteTests(unittest.TestCase):

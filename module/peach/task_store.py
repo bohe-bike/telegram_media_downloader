@@ -2380,14 +2380,16 @@ class TaskStore:
         if not iid:
             raise ValueError("item_id 不能为空")
         now = time.time()
+        clean_note = str(note or "").strip()
         with self._lock, closing(self._connect()) as conn, conn:
-            if norm_dec == "":
+            # 仅当复查决定与备注同时为空时才删除记录，避免待复查影片的备注刷新后丢失
+            if norm_dec == "" and not clean_note:
                 conn.execute("DELETE FROM library_review_decisions WHERE item_id = ?", (iid,))
                 return None
             record = {
                 "item_id": iid,
                 "decision": norm_dec,
-                "note": str(note or ""),
+                "note": clean_note,
                 "dev": str(dev or ""),
                 "ino": str(ino or ""),
                 "size": int(size or 0),

@@ -1138,6 +1138,7 @@ def build_inbox_move_plans(
     digest = hashlib.sha256()
     companion_total = 0
     conflict_total = 0
+    missing_code_01_total = 0
     planned_videos = 0
     skipped_videos = 0
     fast_videos = 0
@@ -1196,6 +1197,30 @@ def build_inbox_move_plans(
         if dst_rel.startswith(f"{INBOX}/") or dst_rel == INBOX:
             base_row["status"] = "SKIPPED"
             base_row["reason"] = "目标仍为 04_待整理_Inbox，未产生移动"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        # 无可靠番号归入 01 可刮削影视时默认拦截，不允许靠批量选择或 allow_conflicts 绕过，仅接受逐片覆盖确认
+        targets_scrapable = dst_rel == SCRAPABLE or dst_rel.startswith(f"{SCRAPABLE}/")
+        has_reliable_code = bool(str(it.get("detected_code") or "").strip()) and not bool(it.get("is_generic"))
+        manual_01_confirmed = (
+            has_override
+            and str(choice.get("category") or "") == SCRAPABLE
+            and (
+                bool(choice.get("confirm_no_code"))
+                or bool(str(choice.get("manual_code") or "").strip())
+            )
+        )
+        if targets_scrapable and not has_reliable_code and not manual_01_confirmed:
+            msg = "缺少可靠番号，归入 01 可刮削影视前需逐片填编号或人工确认（默认留在原处）"
+            base_row["status"] = "REVIEW"
+            base_row["is_conflict"] = True
+            base_row["conflict_reason"] = msg if not conflict_reason else f"{conflict_reason}；{msg}"
+            base_row["reason"] = base_row["conflict_reason"]
+            if not is_conflict:
+                conflict_total += 1
+            missing_code_01_total += 1
             skipped_videos += 1
             preview_rows.append(base_row)
             continue
@@ -1459,6 +1484,7 @@ def build_inbox_move_plans(
         "skipped_video_count": skipped_videos,
         "companion_count": companion_total,
         "conflict_count": conflict_total,
+        "missing_code_01_count": missing_code_01_total,
         "excluded_count": len(excluded_items),
         "deferred_count": len(deferred_items),
         "fast_videos": fast_videos,
@@ -1469,10 +1495,15 @@ def build_inbox_move_plans(
         "execution_enabled": planned_videos > 0,
         "notice": (
             f"已锁定 {planned_videos} 部主视频（配套 {companion_total} 个）；"
+            + (f"其中 {missing_code_01_total} 部因缺少可靠番号已拦截留在原处；" if missing_code_01_total > 0 else "")
             + (f"预计跨卷复制 {copy_files} 个文件。" if copy_files > 0 else "预计全部同卷快速移动。")
             + "确认后执行移动，可在「回滚记录」中整批恢复。"
             if planned_videos > 0
-            else "当前没有可直接移动的视频（请检查冲突项、重名策略或筛选范围）。"
+            else (
+                f"当前没有可直接移动的视频（{missing_code_01_total} 部因缺少可靠番号归入 01 已默认拦截）。"
+                if missing_code_01_total > 0
+                else "当前没有可直接移动的视频（请检查冲突项、重名策略或筛选范围）。"
+            )
         ),
         "items": preview_rows[:300],
         "truncated": len(preview_rows) > 300,

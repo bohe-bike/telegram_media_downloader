@@ -1052,6 +1052,8 @@ export interface PeachInboxTargetChoice {
   subcategory: string
   folder_name: string
   confirmed?: boolean
+  manual_code?: string
+  confirm_no_code?: boolean
 }
 
 export interface PeachInboxDraft {
@@ -1311,11 +1313,11 @@ export interface PeachLibrarySourceBatch {
 }
 
 export interface PeachLibraryClues {
-  filename?: string[]
-  dir?: string[]
-  nfo?: string[]
-  caption?: string[]
-  history?: string[]
+  filename?: string | string[]
+  dir?: string | string[]
+  nfo?: string | string[]
+  caption?: string | string[]
+  history?: string | string[]
   platform_candidate?: string
 }
 
@@ -1340,6 +1342,7 @@ export interface PeachLibraryDraftPayload {
     | 'select_page'
     | 'select_filtered'
     | 'clear_selection'
+    | 'clear_hidden_selection'
     | 'clear_target'
     | 'set_decision'
   group_key?: string

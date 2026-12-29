@@ -529,7 +529,9 @@ export function PeachLibraryTab({
           ? 'select_filtered'
           : patch.action === 'clear_selection'
             ? 'clear_selection'
-            : patch.action === 'set_decision'
+            : patch.action === 'clear_hidden_selection'
+              ? 'clear_hidden_selection'
+              : patch.action === 'set_decision'
               ? `set_decision:${patch.decision || 'reopen'}`
               : patch.excluded_items !== undefined
                 ? 'excluded_items'
@@ -547,7 +549,9 @@ export function PeachLibraryTab({
             ? '筛选结果全选'
             : patch.action === 'clear_selection'
               ? '清空选择'
-              : patch.action === 'set_decision'
+              : patch.action === 'clear_hidden_selection'
+                ? '清空筛选外'
+                : patch.action === 'set_decision'
                 ? '复查决定'
                 : patch.excluded_items !== undefined
                   ? '排除设置'
@@ -986,12 +990,21 @@ export function PeachLibraryTab({
 
     const codeMeta = codeStatusMeta(item.code_status)
     const platCand = item.clues?.platform_candidate || ''
+    const formatClue = (val?: string | string[]): string => {
+      if (Array.isArray(val)) return val.map((v) => String(v || '').trim()).filter(Boolean).join('/')
+      return String(val || '').trim()
+    }
     const clueDetails: string[] = []
-    if (item.clues?.filename?.length) clueDetails.push(`文件名(${item.clues.filename.join('/')})`)
-    if (item.clues?.dir?.length) clueDetails.push(`目录(${item.clues.dir.join('/')})`)
-    if (item.clues?.nfo?.length) clueDetails.push(`NFO(${item.clues.nfo.join('/')})`)
-    if (item.clues?.caption?.length) clueDetails.push(`正文(${item.clues.caption.join('/')})`)
-    if (item.clues?.history?.length) clueDetails.push(`历史(${item.clues.history.join('/')})`)
+    const fnClue = formatClue(item.clues?.filename)
+    const dirClue = formatClue(item.clues?.dir)
+    const nfoClue = formatClue(item.clues?.nfo)
+    const capClue = formatClue(item.clues?.caption)
+    const histClue = formatClue(item.clues?.history)
+    if (fnClue) clueDetails.push(`文件名(${fnClue})`)
+    if (dirClue) clueDetails.push(`目录(${dirClue})`)
+    if (nfoClue) clueDetails.push(`NFO(${nfoClue})`)
+    if (capClue) clueDetails.push(`正文(${capClue})`)
+    if (histClue) clueDetails.push(`历史(${histClue})`)
 
     return (
       <div className="lib-clues-grid">
@@ -1725,9 +1738,18 @@ export function PeachLibraryTab({
                   type="button"
                   style={{ border: 'none', background: 'transparent', color: 'inherit', fontWeight: 700, cursor: 'pointer', padding: 0, textDecoration: 'underline' }}
                   disabled={savingDraft}
-                  onClick={() => void persistDraft({ action: 'clear_selection' })}
+                  onClick={() => void persistDraft({
+                    action: 'clear_hidden_selection',
+                    category: categoryFilter,
+                    dir_filter: dirFilter === 'all' ? '' : dirFilter,
+                    batch_filter: batchFilter,
+                    review_status: reviewStatus,
+                    code_status: codeStatus,
+                    manual: manualFilter,
+                    preset,
+                  })}
                 >
-                  清空
+                  清空筛选外
                 </button>
               </span>
             )}
