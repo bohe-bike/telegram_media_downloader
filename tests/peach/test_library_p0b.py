@@ -14,6 +14,7 @@ from module.peach.classifier import ANIMATION, INBOX, SCRAPABLE, SOCIAL
 from module.peach.library import (
     build_library_move_plans,
     prune_stale_library_draft,
+    rescan_library_dirs,
     scan_library,
 )
 from module.peach.task_store import TaskStore
@@ -778,6 +779,143 @@ class PeachLibraryP0BCoreTests(unittest.TestCase):
             self.assertTrue(meta_rec["manual_override"])
             self.assertEqual(meta_rec["source_tag"], "x")
             self.assertTrue(v1.is_file())
+
+    def test_cross_subdir_held_counts_and_preview_row_categories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            data_dir = base / "data"
+            store = TaskStore(data_dir / "tasks.sqlite3")
+
+            # 16 部社媒 + 2 部动漫分布在合集子目录 A；1 部 keep 在独立子目录 B；1 部 defer 在独立子目录 C
+            for idx in range(18):
+                _touch(lib / SCRAPABLE / "糖心" / "合集A" / f"v_{idx:02d}.mp4", f"va-{idx}".encode())
+            _touch(lib / SCRAPABLE / "糖心" / "子目录B" / "keep_me.mp4", b"vb")
+            _touch(lib / SCRAPABLE / "糖心" / "子目录C" / "defer_me.mp4", b"vc")
+
+            items = _scan_items(lib, data_dir, store)
+            by_name = {it["filename"]: it for it in items}
+            for fname, dec in (("keep_me.mp4", "keep"), ("defer_me.mp4", "defer")):
+                it = by_name[fname]
+                store.set_library_review_decision(
+                    it["item_id"],
+                    dec,
+                    dev=it["dev"],
+                    ino=it["ino"],
+                    size=it["size"],
+                    mtime_ns=it["mtime_ns"],
+                )
+            items = _scan_items(lib, data_dir, store)
+            by_name = {it["filename"]: it for it in items}
+
+            selected_18 = [by_name[f"v_{idx:02d}.mp4"]["item_id"] for idx in range(18)]
+            overrides = {
+                by_name["v_16.mp4"]["item_id"]: {"category": ANIMATION, "mode": "keep_collection", "subcategory": "MMD"},
+                by_name["v_17.mp4"]["item_id"]: {"category": ANIMATION, "mode": "keep_collection", "subcategory": "MMD"},
+            }
+            draft = {
+                "selected_items": selected_18,
+                "excluded_items": [],
+                "item_overrides": overrides,
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "糖心"},
+            }
+            _, summary, _ = build_library_move_plans(lib, items, draft, view="dir")
+            self.assertEqual(summary["planned_video_count"], 18)
+            self.assertEqual(summary["kept_count"], 1)
+            self.assertEqual(summary["deferred_count"], 1)
+            self.assertEqual(summary["review_video_count"], 0)
+            self.assertEqual(summary["category_counts"], {SOCIAL: 16, ANIMATION: 2})
+            for row in summary["_all_preview_rows"]:
+                self.assertIn(row["category"], (SOCIAL, ANIMATION))
+
+            # 混合场景含无番号进 01 REVIEW 行时，category 与 review_video_count 均正确
+            nocode_override = {
+                by_name["v_00.mp4"]["item_id"]: {"category": SCRAPABLE, "mode": "direct"},
+            }
+            _, summary_rev, _ = build_library_move_plans(
+                lib,
+                items,
+                {
+                    "selected_items": selected_18[:3],
+                    "excluded_items": [],
+                    "item_overrides": nocode_override,
+                    "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "糖心"},
+                },
+                view="dir",
+                allow_conflicts=False,
+            )
+            self.assertEqual(summary_rev["review_video_count"], 1)
+            rev_row = next(r for r in summary_rev["_all_preview_rows"] if r["status"] == "REVIEW")
+            self.assertEqual(rev_row["category"], SCRAPABLE)
+
+    def test_rescan_library_dirs_preserves_total_and_skips_unchanged_nfo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            data_dir = base / "data"
+            store = TaskStore(data_dir / "tasks.sqlite3")
+
+            for idx in range(3):
+                _touch(lib / SCRAPABLE / "待移" / f"m_{idx}.mp4", f"m-{idx}".encode())
+            _touch(lib / SCRAPABLE / "未动" / "stay_0.mp4", b"s0")
+            _touch(lib / SCRAPABLE / "未动" / "stay_0.nfo", b"<movie><title>Stay0</title></movie>")
+            _touch(lib / SOCIAL / "原有" / "stay_1.mp4", b"s1")
+
+            scan_library(lib, data_dir, store, force_full=True)
+            _, _, stats0, items0 = store.load_library_snapshot()
+            self.assertEqual(stats0["total_videos"], 5)
+
+            # 实际移动 3 部视频至 02_素人_社媒/糖心/待移
+            plans = []
+            for idx in range(3):
+                src = lib / SCRAPABLE / "待移" / f"m_{idx}.mp4"
+                dst = lib / SOCIAL / "糖心" / "待移" / f"m_{idx}.mp4"
+                st = src.stat()
+                plans.append(MovePlan(
+                    src=src,
+                    dst=dst,
+                    category=SOCIAL,
+                    reason="test move",
+                    status="PLANNED",
+                    size=int(st.st_size),
+                    mtime_ns=int(st.st_mtime_ns),
+                    video_group=str(src),
+                    manual_override=True,
+                    source_origin="library",
+                ))
+            undo_log = data_dir / "undo_log_codes_20261229_150000.csv"
+            moved, failed, errs, _ = execute_plans(
+                plans,
+                undo_log,
+                cleanup_empty_subdirs=False,
+                protected_roots=[lib / SCRAPABLE],
+                task_store=store,
+                batch_origin="library",
+            )
+            self.assertEqual((moved, failed, errs), (3, 0, []))
+
+            with mock.patch("module.peach.library.read_nfo_clues", wraps=lambda p: ({}, False)) as mock_nfo:
+                res = rescan_library_dirs(
+                    lib,
+                    data_dir,
+                    store,
+                    {lib / SCRAPABLE / "待移", lib / SOCIAL / "糖心" / "待移"},
+                )
+            self.assertEqual(mock_nfo.call_count, 0)
+            self.assertEqual(res["stats"]["total_videos"], 5)
+            self.assertEqual(res["stats"]["in_01"], 1)
+            self.assertEqual(res["stats"]["in_02"], 4)
+            self.assertFalse(res["stats"].get("needs_rescan"))
+            # 确认历史批次汇总已更新
+            batches = store.load_library_batch_summaries()
+            self.assertTrue(any(b["batch_name"] == undo_log.name for b in batches))
+            # 确认移动后的 3 部已在快照中登记新路径
+            _, _, _, items1 = store.load_library_snapshot()
+            rels = {it["rel_path"] for it in items1}
+            self.assertEqual(len(rels), 5)
+            self.assertIn(f"{SOCIAL}/糖心/待移/m_0.mp4", rels)
+            self.assertIn(f"{SCRAPABLE}/未动/stay_0.mp4", rels)
+            self.assertEqual(len(items0), 5)
 
 
 if __name__ == "__main__":

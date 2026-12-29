@@ -3021,7 +3021,7 @@ export function PeachLibraryTab({
       >
         {previewResult && (() => {
           const breakdown = formatCategoryBreakdown(previewResult.category_counts)
-          const hasConflictBar = previewResult.conflict_count > 0 || previewResult.missing_code_01_count > 0
+          const conflictsIncluded = Boolean(previewResult.allow_conflicts) && previewResult.conflict_count > 0
           const derivedReviewCount = Math.max(
             0,
             previewResult.video_count
@@ -3029,9 +3029,10 @@ export function PeachLibraryTab({
               - previewResult.skipped_video_count
               - previewResult.noop_video_count,
           )
-          const pendingReviewCount = derivedReviewCount > 0
-            ? derivedReviewCount
-            : Math.max(previewResult.conflict_count, previewResult.missing_code_01_count)
+          const pendingReviewCount = typeof previewResult.review_video_count === 'number'
+            ? previewResult.review_video_count
+            : (previewResult.allow_conflicts ? previewResult.missing_code_01_count : derivedReviewCount)
+          const hasConflictBar = conflictsIncluded || pendingReviewCount > 0 || previewResult.missing_code_01_count > 0
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               {/* §1.4 顶部汇总与细项计数 */}
@@ -3096,18 +3097,33 @@ export function PeachLibraryTab({
                   }}
                 >
                   <div>
-                    <b>
-                      已选 {previewResult.video_count} · 可移动 {previewResult.planned_video_count} · 待核对 {pendingReviewCount}
-                    </b>
-                    <span style={{ fontSize: 12, marginLeft: 8 }}>
-                      （冲突 {previewResult.conflict_count}，无番号拦截 {previewResult.missing_code_01_count}）
-                    </span>
+                    {conflictsIncluded ? (
+                      <>
+                        <b>
+                          已开启「一并处理冲突项」，当前计划中包含 {previewResult.conflict_count} 部冲突项
+                        </b>
+                        {previewResult.missing_code_01_count > 0 && (
+                          <span style={{ fontSize: 12, marginLeft: 8 }}>
+                            （另有 {previewResult.missing_code_01_count} 部无番号归入 01 已拦截）
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <b>
+                          已选 {previewResult.video_count} · 可移动 {previewResult.planned_video_count} · 待核对 {pendingReviewCount}
+                        </b>
+                        <span style={{ fontSize: 12, marginLeft: 8 }}>
+                          （冲突 {previewResult.conflict_count}，无番号拦截 {previewResult.missing_code_01_count}）
+                        </span>
+                      </>
+                    )}
                   </div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       className="btn btn--sm"
-                      disabled={loadingPreviewRows}
+                      disabled={loadingPreviewRows || loadingPreview || executing}
                       onClick={() => {
                         void loadPreviewPage(previewResult.preview_id, 0, 'conflict')
                         previewListRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
@@ -3115,7 +3131,20 @@ export function PeachLibraryTab({
                     >
                       查看待核对
                     </button>
-                    {previewResult.planned_video_count > 0 && (
+                    {conflictsIncluded ? (
+                      <button
+                        type="button"
+                        className="btn btn--primary btn--sm"
+                        disabled={loadingPreview || executing || busy}
+                        onClick={() => {
+                          setOnlyPlannedHint(false)
+                          setAllowConflicts(false)
+                          void handlePreview({ allow_conflicts: false, preserveTrigger: true })
+                        }}
+                      >
+                        关闭冲突放行并仅处理无冲突项
+                      </button>
+                    ) : previewResult.planned_video_count > 0 && (
                       <button
                         type="button"
                         className="btn btn--primary btn--sm"

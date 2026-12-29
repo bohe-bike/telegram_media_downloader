@@ -1208,10 +1208,14 @@ export function PeachPage({ onAuthRequired }: Props) {
         }
         setLastUndoResult({ logName, result: res })
         markAllPreviewsStale()
-        if (res.library_needs_rescan) {
+        if (res.library_needs_rescan || res.library_refreshed) {
           setLibraryRefreshTick((t) => t + 1)
         }
-        const rescanHint = res.library_needs_rescan ? ' · 已重开对应复查项，建议前往「库内整理」刷新核对' : ''
+        const rescanHint = res.library_refreshed
+          ? ' · 已同步更新库内清单并重开对应复查项'
+          : res.library_needs_rescan
+            ? ' · 已重开对应复查项，建议前往「库内整理」刷新核对'
+            : ''
         const undoStatus = res.status || (res.failed > 0 ? 'needs_review' : 'completed')
         if (undoStatus === 'waiting_retry') {
           setNotice({
@@ -3317,7 +3321,12 @@ export function PeachPage({ onAuthRequired }: Props) {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {(blockedUndo.details.length > 0
               ? blockedUndo.details
-              : blockedUndo.blockedBy.map((b) => ({ batch_name: b, count: 0, origin: '' }))
+              : blockedUndo.blockedBy.map((b): PeachUndoBlockedDetail => ({
+                  batch_name: b,
+                  count: 0,
+                  origin: '',
+                  sample_paths: [],
+                }))
             ).map((d) => {
               const originText = d.origin === 'library' ? '库内整理' : d.origin === 'inbox' ? '待整理工作台' : ''
               return (
@@ -3384,13 +3393,15 @@ export function PeachPage({ onAuthRequired }: Props) {
           </div>
           <div style={{ fontSize: 13 }}>
             成功恢复 <b className="mono">{lastUndoResult.result.restored}</b> 个文件，失败 <b className="mono">{lastUndoResult.result.failed}</b> 个。
-            {lastUndoResult.result.library_needs_rescan && (
+            {(lastUndoResult.result.library_refreshed || lastUndoResult.result.library_needs_rescan) && (
               <span style={{ marginLeft: 8, fontWeight: 500 }}>
-                已重开对应复查项，建议前往「库内整理」刷新核对。
+                {lastUndoResult.result.library_refreshed
+                  ? '已同步更新库内清单并重开对应复查项。'
+                  : '已重开对应复查项，建议前往「库内整理」刷新核对。'}
               </span>
             )}
           </div>
-          {lastUndoResult.result.library_needs_rescan && (
+          {(lastUndoResult.result.library_refreshed || lastUndoResult.result.library_needs_rescan) && (
             <div>
               <Link to="/peach?tab=library" className="btn btn--sm" style={{ textDecoration: 'none' }}>
                 前往库内整理 <Icon name="arrow-right" size={13} />

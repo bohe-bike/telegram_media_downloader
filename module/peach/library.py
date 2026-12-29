@@ -25,7 +25,7 @@ import time
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from uuid import uuid4
 
 from .classifier import (
@@ -1027,6 +1027,158 @@ def _evaluate_code_and_clues(
     return detected_code, code_status, clues, conflict_reasons
 
 
+def _build_library_item_record(
+    video: Path,
+    lib_root: Path,
+    *,
+    category: str,
+    parent_rel: str,
+    is_loose: bool,
+    stem_counts: Counter[str],
+    exclusive_comps: List[str],
+    shared_comps: List[str],
+    nfo_path: Optional[Path],
+    prev: Optional[Dict[str, Any]],
+    archive_meta: Dict[str, Dict[str, Any]],
+    force_full: bool,
+    stats: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """构建单条库内媒体记录（无变化且规则版本一致时复用缓存，零视频内容哈希）。
+
+    返回 ``(record, reused)``；文件消失无法 stat 时返回 ``(None, False)``。
+    """
+    rel_path = str(video.relative_to(lib_root)).replace("\\", "/")
+    item_id = anonymous_item_id(rel_path)
+    try:
+        v_st = video.stat(follow_symlinks=False)
+    except OSError:
+        return None, False
+
+    nfo_sig = ""
+    if nfo_path is not None:
+        try:
+            nst = nfo_path.stat(follow_symlinks=False)
+            nfo_sig = f"{nst.st_dev}:{nst.st_ino}:{nst.st_size}:{nst.st_mtime_ns}"
+        except OSError:
+            nfo_sig = ""
+
+    raw_meta = archive_meta.get(_path_match_key(str(video)))
+    meta = _has_meta_identity_match(raw_meta, v_st)
+    meta_sig = _meta_signature(meta)
+    cand_prev = None if force_full else prev
+
+    if (
+        cand_prev is not None
+        and int(cand_prev.get("rules_version") or 0) == LIBRARY_RULES_VERSION
+        and str(cand_prev.get("dev")) == str(v_st.st_dev)
+        and str(cand_prev.get("ino")) == str(v_st.st_ino)
+        and int(cand_prev.get("size") or 0) == int(v_st.st_size)
+        and int(cand_prev.get("mtime_ns") or 0) == int(v_st.st_mtime_ns)
+        and list(cand_prev.get("companions") or []) == exclusive_comps
+        and list(cand_prev.get("shared_companions") or []) == shared_comps
+        and str(cand_prev.get("nfo_sig") or "") == nfo_sig
+        and str(cand_prev.get("_meta_sig") or "") == meta_sig
+    ):
+        record = dict(cand_prev)
+        record["item_id"] = item_id
+        record["category"] = category
+        record["parent_rel"] = parent_rel
+        record["is_loose"] = is_loose
+        stats["reused_items"] = int(stats.get("reused_items") or 0) + 1
+        if nfo_path is not None:
+            stats["nfo_cache_hits"] = int(stats.get("nfo_cache_hits") or 0) + 1
+        return record, True
+
+    stats["changed_items"] = int(stats.get("changed_items") or 0) + 1
+    # 仅当 nfo_sig 变化或无旧缓存时才重新读取 NFO XML
+    nfo_data: Dict[str, Any] = {"title": "", "actors": [], "tags": [], "num": "", "error": ""}
+    if nfo_path is not None:
+        prev_nfo = cand_prev.get("nfo") if cand_prev is not None and isinstance(cand_prev.get("nfo"), dict) else None
+        if prev_nfo is not None and str(cand_prev.get("nfo_sig") or "") == nfo_sig:
+            nfo_data = dict(prev_nfo)
+            stats["nfo_cache_hits"] = int(stats.get("nfo_cache_hits") or 0) + 1
+        else:
+            parsed_nfo, _ = read_nfo_clues(nfo_path)
+            nfo_data.update(parsed_nfo)
+            stats["nfo_parsed"] = int(stats.get("nfo_parsed") or 0) + 1
+
+    rel_parts = tuple(video.relative_to(lib_root).parts)
+    accounts, platform_hint, account_notes = extract_account_clues(video.stem, rel_parts, meta)
+    if not platform_hint:
+        platform_hint = _detect_platform_hint(rel_parts, meta)
+    collection = "" if is_generic_filename(video.stem) else normalize_collection_name(video.stem)
+
+    detected_code, code_status, clues, conflict_reasons = _evaluate_code_and_clues(
+        video,
+        category,
+        parent_rel,
+        rel_parts,
+        nfo_data,
+        meta,
+        accounts,
+        platform_hint,
+    )
+    if len(accounts) > 1:
+        conflict_reasons.append("检测到多个候选 @账号")
+    if stem_counts[video.stem.lower()] > 1:
+        conflict_reasons.append("同目录存在同名不同格式视频")
+    if shared_comps:
+        conflict_reasons.append("存在归属不明/共用的旁车文件")
+    if nfo_data.get("error"):
+        conflict_reasons.append(str(nfo_data["error"]))
+    if detected_code and code_status == "reliable" and is_generic_filename(video.stem):
+        conflict_reasons.append("文件名疑似流水号，疑似误识别番号")
+
+    original_path = str(meta.get("original_path") or "") if meta else ""
+    source_tag = str(meta.get("source_tag") or "") if meta else ""
+    channel_folder = str(meta.get("channel_folder") or "") if meta else ""
+    source_name = str(meta.get("source_name") or "") if meta else ""
+    extra_hint = str(meta.get("extra_hint") or "") if meta else ""
+    manual_override = bool(meta.get("manual_override")) if meta else False
+
+    record = {
+        "item_id": item_id,
+        "category": category,
+        "rel_path": rel_path,
+        "parent_rel": parent_rel,
+        "filename": video.name,
+        "dev": str(v_st.st_dev),
+        "ino": str(v_st.st_ino),
+        "size": int(v_st.st_size),
+        "mtime_ns": int(v_st.st_mtime_ns),
+        "companions": exclusive_comps,
+        "shared_companions": shared_comps,
+        "accounts": accounts,
+        "platform_hint": platform_hint,
+        "account_notes": account_notes,
+        "actors": list(nfo_data.get("actors") or []),
+        "nfo": nfo_data,
+        "collection": collection,
+        "is_loose": is_loose,
+        "detected_code": detected_code,
+        "code_status": code_status,
+        "manual_override": manual_override,
+        "original_path": original_path,
+        "source_tag": source_tag,
+        "channel_folder": channel_folder,
+        "source_name": source_name,
+        "extra_hint": extra_hint,
+        "clues": clues,
+        "conflict_reason": "；".join(dict.fromkeys(conflict_reasons)),
+        "is_conflict": bool(conflict_reasons),
+        "source_batches": [],
+        "batch_names": [],
+        "from_inbox": False,
+        "is_suspicious_01": False,
+        "review_decision": "",
+        "review_note": "",
+        "rules_version": LIBRARY_RULES_VERSION,
+        "nfo_sig": nfo_sig,
+        "_meta_sig": meta_sig,
+    }
+    return record, False
+
+
 def scan_library(
     library_root: Path,
     data_dir: Path,
@@ -1147,134 +1299,24 @@ def scan_library(
                     return {"cancelled": True, "version": prev_version, "stats": prev_stats}
                 rel_path = str(video.relative_to(lib_root)).replace("\\", "/")
                 seen_rels.add(rel_path)
-                item_id = anonymous_item_id(rel_path)
                 exclusive_comps, shared_comps, nfo_path = comp_by_rel[rel_path]
-                try:
-                    v_st = video.stat(follow_symlinks=False)
-                except OSError:
+                record, _ = _build_library_item_record(
+                    video,
+                    lib_root,
+                    category=category,
+                    parent_rel=parent_rel,
+                    is_loose=is_loose,
+                    stem_counts=stem_counts,
+                    exclusive_comps=exclusive_comps,
+                    shared_comps=shared_comps,
+                    nfo_path=nfo_path,
+                    prev=prev_by_rel.get(rel_path),
+                    archive_meta=archive_meta,
+                    force_full=force_full,
+                    stats=stats,
+                )
+                if record is None:
                     continue
-
-                nfo_sig = ""
-                if nfo_path is not None:
-                    try:
-                        nst = nfo_path.stat(follow_symlinks=False)
-                        nfo_sig = f"{nst.st_dev}:{nst.st_ino}:{nst.st_size}:{nst.st_mtime_ns}"
-                    except OSError:
-                        nfo_sig = ""
-
-                raw_meta = archive_meta.get(_path_match_key(str(video)))
-                meta = _has_meta_identity_match(raw_meta, v_st)
-                meta_sig = _meta_signature(meta)
-                prev = None if force_full else prev_by_rel.get(rel_path)
-
-                if (
-                    prev is not None
-                    and int(prev.get("rules_version") or 0) == LIBRARY_RULES_VERSION
-                    and str(prev.get("dev")) == str(v_st.st_dev)
-                    and str(prev.get("ino")) == str(v_st.st_ino)
-                    and int(prev.get("size") or 0) == int(v_st.st_size)
-                    and int(prev.get("mtime_ns") or 0) == int(v_st.st_mtime_ns)
-                    and list(prev.get("companions") or []) == exclusive_comps
-                    and list(prev.get("shared_companions") or []) == shared_comps
-                    and str(prev.get("nfo_sig") or "") == nfo_sig
-                    and str(prev.get("_meta_sig") or "") == meta_sig
-                ):
-                    record = dict(prev)
-                    record["item_id"] = item_id
-                    record["category"] = category
-                    record["parent_rel"] = parent_rel
-                    record["is_loose"] = is_loose
-                    stats["reused_items"] += 1
-                    if nfo_path is not None:
-                        stats["nfo_cache_hits"] += 1
-                else:
-                    stats["changed_items"] += 1
-                    # 仅当 nfo_sig 变化或无旧缓存时才重新读取 NFO XML
-                    nfo_data: Dict[str, Any] = {"title": "", "actors": [], "tags": [], "num": "", "error": ""}
-                    if nfo_path is not None:
-                        prev_nfo = prev.get("nfo") if prev is not None and isinstance(prev.get("nfo"), dict) else None
-                        if prev_nfo is not None and str(prev.get("nfo_sig") or "") == nfo_sig:
-                            nfo_data = dict(prev_nfo)
-                            stats["nfo_cache_hits"] += 1
-                        else:
-                            parsed_nfo, _ = read_nfo_clues(nfo_path)
-                            nfo_data.update(parsed_nfo)
-                            stats["nfo_parsed"] += 1
-
-                    rel_parts = tuple(video.relative_to(lib_root).parts)
-                    accounts, platform_hint, account_notes = extract_account_clues(video.stem, rel_parts, meta)
-                    if not platform_hint:
-                        platform_hint = _detect_platform_hint(rel_parts, meta)
-                    collection = "" if is_generic_filename(video.stem) else normalize_collection_name(video.stem)
-
-                    detected_code, code_status, clues, conflict_reasons = _evaluate_code_and_clues(
-                        video,
-                        category,
-                        parent_rel,
-                        rel_parts,
-                        nfo_data,
-                        meta,
-                        accounts,
-                        platform_hint,
-                    )
-                    if len(accounts) > 1:
-                        conflict_reasons.append("检测到多个候选 @账号")
-                    if stem_counts[video.stem.lower()] > 1:
-                        conflict_reasons.append("同目录存在同名不同格式视频")
-                    if shared_comps:
-                        conflict_reasons.append("存在归属不明/共用的旁车文件")
-                    if nfo_data.get("error"):
-                        conflict_reasons.append(str(nfo_data["error"]))
-                    if detected_code and code_status == "reliable" and is_generic_filename(video.stem):
-                        conflict_reasons.append("文件名疑似流水号，疑似误识别番号")
-
-                    original_path = str(meta.get("original_path") or "") if meta else ""
-                    source_tag = str(meta.get("source_tag") or "") if meta else ""
-                    channel_folder = str(meta.get("channel_folder") or "") if meta else ""
-                    source_name = str(meta.get("source_name") or "") if meta else ""
-                    extra_hint = str(meta.get("extra_hint") or "") if meta else ""
-                    manual_override = bool(meta.get("manual_override")) if meta else False
-
-                    record = {
-                        "item_id": item_id,
-                        "category": category,
-                        "rel_path": rel_path,
-                        "parent_rel": parent_rel,
-                        "filename": video.name,
-                        "dev": str(v_st.st_dev),
-                        "ino": str(v_st.st_ino),
-                        "size": int(v_st.st_size),
-                        "mtime_ns": int(v_st.st_mtime_ns),
-                        "companions": exclusive_comps,
-                        "shared_companions": shared_comps,
-                        "accounts": accounts,
-                        "platform_hint": platform_hint,
-                        "account_notes": account_notes,
-                        "actors": list(nfo_data.get("actors") or []),
-                        "nfo": nfo_data,
-                        "collection": collection,
-                        "is_loose": is_loose,
-                        "detected_code": detected_code,
-                        "code_status": code_status,
-                        "manual_override": manual_override,
-                        "original_path": original_path,
-                        "source_tag": source_tag,
-                        "channel_folder": channel_folder,
-                        "source_name": source_name,
-                        "extra_hint": extra_hint,
-                        "clues": clues,
-                        "conflict_reason": "；".join(dict.fromkeys(conflict_reasons)),
-                        "is_conflict": bool(conflict_reasons),
-                        "source_batches": [],
-                        "batch_names": [],
-                        "from_inbox": False,
-                        "is_suspicious_01": False,
-                        "review_decision": "",
-                        "review_note": "",
-                        "rules_version": LIBRARY_RULES_VERSION,
-                        "nfo_sig": nfo_sig,
-                        "_meta_sig": meta_sig,
-                    }
 
                 items.append(record)
                 stats["total_videos"] += 1
@@ -1383,6 +1425,215 @@ def scan_library(
         "cancelled": False,
         "version": new_version,
         "stats": stats,
+        "batch_count": len(batch_summaries),
+    }
+
+
+def rescan_library_dirs(
+    library_root: Path,
+    data_dir: Path,
+    task_store: Any,
+    affected_dirs: Iterable[Path],
+) -> Dict[str, Any]:
+    """局部增量刷新受移动/回滚影响的 ``01``～``03`` 父目录，保持未变动条目原样不变。
+
+    - 仅扫描 ``affected_dirs`` 中位于 ``01``～``03`` 内且非隐藏/忽略/符号链接的目录本身（不递归）。
+    - 重新运行 ``reconcile_history_batches`` 并重挂有效 ``review_decisions``、重算完整 ``stats`` 与 ``version``。
+    - 全程零视频内容哈希读取；目录已不存在时移除其下旧记录。
+    """
+    t0 = time.monotonic()
+    lib_root = library_root.resolve()
+
+    prev_version = 0
+    prev_items: List[Dict[str, Any]] = []
+    if task_store is not None and hasattr(task_store, "load_library_snapshot"):
+        prev_version, _, _, prev_items = task_store.load_library_snapshot()
+
+    prev_by_rel: Dict[str, Dict[str, Any]] = {
+        str(it["rel_path"]): it for it in prev_items if it.get("rel_path")
+    }
+    affected_parent_rels: List[str] = []
+    affected_set: Set[str] = set()
+    for raw_dir in affected_dirs:
+        if raw_dir is None:
+            continue
+        p = Path(raw_dir)
+        rel = _extract_rel_under_root(str(p), lib_root)
+        if not rel:
+            try:
+                rel = _extract_rel_under_root(str(p.resolve(strict=False)), lib_root)
+            except OSError:
+                continue
+        if not rel:
+            continue
+        parts = tuple(seg for seg in rel.replace("\\", "/").split("/") if seg)
+        if not parts or parts[0] not in LIBRARY_CATEGORIES:
+            continue
+        if any(seg in (".", "..") or seg.startswith(".") or seg.lower() in _IGNORE_DIR_NAMES for seg in parts):
+            continue
+        parent_rel = "/".join(parts)
+        if parent_rel not in affected_set:
+            affected_set.add(parent_rel)
+            affected_parent_rels.append(parent_rel)
+
+    archive_meta = _load_archive_meta_map(task_store)
+    review_decisions: Dict[str, Dict[str, Any]] = {}
+    if task_store is not None and hasattr(task_store, "get_library_review_decisions"):
+        try:
+            review_decisions = dict(task_store.get_library_review_decisions() or {})
+        except Exception:
+            review_decisions = {}
+
+    stats: Dict[str, Any] = {
+        "scanned_dirs": 0,
+        "total_videos": 0,
+        "in_01": 0,
+        "in_02": 0,
+        "in_03": 0,
+        "loose_videos": 0,
+        "reused_items": 0,
+        "changed_items": 0,
+        "removed_items": 0,
+        "stale_decisions_cleared": 0,
+        "invalidated_draft_items": 0,
+        "nfo_parsed": 0,
+        "nfo_cache_hits": 0,
+        "video_hash_bytes": 0,
+        "conflict_items": 0,
+        "shared_companion_items": 0,
+        "suspicious_01": 0,
+        "batch_count": 0,
+        "elapsed_ms": 0,
+        "rules_version": LIBRARY_RULES_VERSION,
+        "needs_rescan": False,
+    }
+
+    # 保留未受影响目录中的既有条目原样不变
+    merged_items: List[Dict[str, Any]] = []
+    for it in prev_items:
+        p_rel = str(it.get("parent_rel") or "").replace("\\", "/").strip("/")
+        if p_rel in affected_set:
+            continue
+        merged_items.append(dict(it))
+
+    # 逐个轻量重扫受影响父目录（不递归）
+    for parent_rel in sorted(affected_parent_rels):
+        parts = tuple(parent_rel.split("/"))
+        category = parts[0]
+        is_loose = parent_rel == category
+        cur = lib_root
+        is_safe = True
+        for seg in parts:
+            cur = cur / seg
+            if cur.is_symlink():
+                is_safe = False
+                break
+        if not is_safe:
+            continue
+        try:
+            if not cur.exists() or not cur.is_dir():
+                continue
+            resolved_dir = cur.resolve(strict=True)
+            cat_root = (lib_root / category).resolve(strict=True)
+            if not resolved_dir.is_relative_to(lib_root) or not resolved_dir.is_relative_to(cat_root):
+                continue
+            videos, stem_counts, comp_by_rel = _scan_dir_files(resolved_dir, lib_root)
+        except (OSError, ValueError):
+            continue
+        stats["scanned_dirs"] += 1
+        for video in videos:
+            rel_path = str(video.relative_to(lib_root)).replace("\\", "/")
+            exclusive_comps, shared_comps, nfo_path = comp_by_rel[rel_path]
+            record, _ = _build_library_item_record(
+                video,
+                lib_root,
+                category=category,
+                parent_rel=parent_rel,
+                is_loose=is_loose,
+                stem_counts=stem_counts,
+                exclusive_comps=exclusive_comps,
+                shared_comps=shared_comps,
+                nfo_path=nfo_path,
+                prev=prev_by_rel.get(rel_path),
+                archive_meta=archive_meta,
+                force_full=False,
+                stats=stats,
+            )
+            if record is not None:
+                merged_items.append(record)
+
+    batch_summaries, batch_links, item_batch_refs = reconcile_history_batches(
+        lib_root,
+        data_dir,
+        task_store,
+        merged_items,
+        archive_meta_map=archive_meta,
+    )
+
+    for it in merged_items:
+        iid = str(it["item_id"])
+        cat = str(it.get("category") or "")
+        stats["total_videos"] += 1
+        if cat == SCRAPABLE:
+            stats["in_01"] += 1
+        elif cat == SOCIAL:
+            stats["in_02"] += 1
+        elif cat == ANIMATION:
+            stats["in_03"] += 1
+        if it.get("is_loose"):
+            stats["loose_videos"] += 1
+        if it.get("shared_companions"):
+            stats["shared_companion_items"] += 1
+        if it.get("is_conflict"):
+            stats["conflict_items"] += 1
+
+        refs = item_batch_refs.get(iid, [])
+        it["source_batches"] = refs
+        it["batch_names"] = sorted({str(r["batch_name"]) for r in refs if r.get("batch_name")})
+        from_inbox = any(
+            r.get("origin") in ("inbox", "inbox_legacy") or bool(r.get("in_04"))
+            for r in refs
+        ) or bool(it.get("original_path") and _is_path_in_inbox(str(it["original_path"]), lib_root))
+        it["from_inbox"] = from_inbox
+        is_susp_01 = bool(
+            cat == SCRAPABLE
+            and from_inbox
+            and it.get("manual_override")
+            and it.get("code_status") != "reliable"
+        )
+        it["is_suspicious_01"] = is_susp_01
+        if is_susp_01:
+            stats["suspicious_01"] += 1
+
+        dec = review_decisions.get(iid)
+        if dec and _identity_matches(
+            it,
+            _extract_identity_tuple(dec.get("dev"), dec.get("ino"), dec.get("size"), dec.get("mtime_ns")),
+        ):
+            it["review_decision"] = str(dec.get("decision") or "")
+            it["review_note"] = str(dec.get("note") or "")
+        else:
+            it["review_decision"] = ""
+            it["review_note"] = ""
+
+    merged_items.sort(key=lambda r: str(r.get("rel_path") or ""))
+    stats["batch_count"] = len(batch_summaries)
+    stats["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+
+    new_version = max(int(time.time() * 1000), int(prev_version or 0) + 1)
+    if task_store is not None and hasattr(task_store, "save_library_snapshot"):
+        task_store.save_library_snapshot(
+            new_version,
+            merged_items,
+            stats,
+            batch_links=batch_links,
+            batch_summaries=batch_summaries,
+        )
+
+    return {
+        "version": new_version,
+        "stats": stats,
+        "items": merged_items,
         "batch_count": len(batch_summaries),
     }
 
@@ -2040,16 +2291,48 @@ def build_library_move_plans(
         context_ids: Set[str] = set(selected_item_ids) | {str(k) for k in item_overrides.keys()}
         for gk in selected_groups:
             context_ids |= resolve_library_group_item_ids(items, gk)
-        selected_parents = {
-            str(it.get("parent_rel") or "")
-            for it in items
-            if str(it.get("item_id") or "") in selected_item_ids and it.get("parent_rel")
-        }
+        for hist_snap in (draft.get("history") or []):
+            if isinstance(hist_snap, dict):
+                context_ids |= {str(x) for x in (hist_snap.get("selected_items") or []) if x}
+        selected_parents: Set[str] = set()
+        selected_view_groups: Set[str] = set()
+        selected_top_dirs: Set[str] = set()
+        selected_batch_names: Set[str] = set()
+        selected_categories: Set[str] = set()
+        for it in items:
+            iid = str(it.get("item_id") or "")
+            if iid not in selected_item_ids:
+                continue
+            cat = str(it.get("category") or "")
+            p_rel = str(it.get("parent_rel") or "")
+            if cat:
+                selected_categories.add(cat)
+            if p_rel:
+                selected_parents.add(p_rel)
+                if cat and _category_sub_dir(cat, p_rel) != ".":
+                    selected_top_dirs.add(_dir_tree_key(cat, p_rel))
+            gk_cur, _, _ = group_key_for_library_item(it, safe_view)
+            if gk_cur:
+                selected_view_groups.add(gk_cur)
+            for bn in (it.get("batch_names") or []):
+                if bn:
+                    selected_batch_names.add(str(bn))
         kept_count = 0
         deferred_count = 0
         for it in items:
             iid = str(it.get("item_id") or "")
-            in_ctx = iid in context_ids or str(it.get("parent_rel") or "") in selected_parents
+            cat = str(it.get("category") or "")
+            p_rel = str(it.get("parent_rel") or "")
+            top_dir = _dir_tree_key(cat, p_rel) if (cat and p_rel and _category_sub_dir(cat, p_rel) != ".") else ""
+            gk_cur, _, _ = group_key_for_library_item(it, safe_view)
+            it_batches = {str(bn) for bn in (it.get("batch_names") or []) if bn}
+            in_ctx = (
+                iid in context_ids
+                or p_rel in selected_parents
+                or gk_cur in selected_view_groups
+                or (bool(top_dir) and top_dir in selected_top_dirs)
+                or bool(selected_batch_names and (it_batches & selected_batch_names))
+            )
             if not in_ctx:
                 continue
             dec = str(it.get("review_decision") or "")
@@ -2057,6 +2340,15 @@ def build_library_move_plans(
                 kept_count += 1
             elif dec == "defer":
                 deferred_count += 1
+        if kept_count == 0 and deferred_count == 0 and selected_categories:
+            for it in items:
+                if str(it.get("category") or "") not in selected_categories:
+                    continue
+                dec = str(it.get("review_decision") or "")
+                if dec == "keep":
+                    kept_count += 1
+                elif dec == "defer":
+                    deferred_count += 1
 
     namer = TargetNames()
     plans: List[MovePlan] = []
@@ -2137,11 +2429,18 @@ def build_library_move_plans(
         else:
             dst_rel, reason = suggest_target_rel_path(suggest_item, suggest_choice)
 
+        dst_head = dst_rel.split("/", 1)[0] if dst_rel else ""
+        derived_target_cat = (
+            dst_head
+            if dst_head in LIBRARY_CATEGORIES
+            else (choice_cat if choice_cat in LIBRARY_CATEGORIES else "")
+        )
         base_row: Dict[str, Any] = {
             "item_id": iid,
             "src_rel": src_rel,
             "dst_rel": dst_rel,
             "src_category": src_category,
+            "category": derived_target_cat,
             "reason": reason,
             "companions": comps_rel,
             "shared_companions": shared_comps_rel,
@@ -2191,6 +2490,7 @@ def build_library_move_plans(
         if _path_match_key(src_rel) == _path_match_key(dst_rel):
             base_row["status"] = "NOOP"
             base_row["dst_rel"] = src_rel
+            base_row["category"] = src_category
             base_row["reason"] = "已在目标路径，无需移动"
             noop_videos += 1
             preview_rows.append(base_row)
@@ -2410,6 +2710,7 @@ def build_library_move_plans(
         )
         base_row.update({
             "dst_rel": final_dst_rel,
+            "category": target_cat,
             "reason": plan_reason,
             "move_mode": move_mode,
             "status": "PLANNED",
@@ -2534,6 +2835,8 @@ def build_library_move_plans(
     else:
         notice = "当前没有可直接移动的视频（请检查冲突项、目标大类、重名策略或筛选范围）。"
 
+    review_video_count = sum(1 for r in preview_rows if r.get("status") == "REVIEW")
+
     summary: Dict[str, Any] = {
         "preview_id": preview_id,
         "plan_digest": plan_digest,
@@ -2548,6 +2851,7 @@ def build_library_move_plans(
         "skipped_video_count": skipped_videos,
         "noop_video_count": noop_videos,
         "conflict_count": conflict_total,
+        "review_video_count": review_video_count,
         "missing_code_01_count": missing_code_01_total,
         "companion_count": companion_total,
         "excluded_count": len(excluded_items),
@@ -2585,6 +2889,7 @@ __all__ = [
     "group_key_for_library_item",
     "prune_stale_library_draft",
     "reconcile_history_batches",
+    "rescan_library_dirs",
     "resolve_library_group_item_ids",
     "resolve_library_item_file",
     "scan_library",

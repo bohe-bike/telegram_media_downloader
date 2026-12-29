@@ -273,10 +273,16 @@ class LibraryP0BServiceTests(unittest.TestCase):
             self.assertEqual(res_ok["succeeded_groups"], 1)
             self.assertGreaterEqual(res_ok["moved"], 2)  # video + nfo + srt
             self.assertTrue(res_ok["undo_log_name"].startswith("undo_log_codes_"))
-            self.assertTrue(res_ok["needs_rescan"])
+            self.assertTrue(res_ok["library_refreshed"])
+            self.assertFalse(res_ok["needs_rescan"])
             self.assertIn(SCRAPABLE, res_ok["affected_categories"])
             self.assertIn(SOCIAL, res_ok["affected_categories"])
             self.assertFalse(files["c1"].exists())
+            # 无需手动重新扫描，库内清单总数仍保持完整且 c1 已更新到 02
+            after_items = svc.get_library_items(offset=0, limit=20)["items"]
+            self.assertEqual(len(after_items), 3)
+            c1_after = next(it for it in after_items if it["filename"] == "clip_01.mp4")
+            self.assertEqual(c1_after["category"], SOCIAL)
 
             # 成功后重置 target_choice.confirmed = False
             after_draft = svc.get_library_groups()["draft"]
@@ -358,6 +364,7 @@ class LibraryP0BServiceTests(unittest.TestCase):
             with patch("module.peach.service.find_undo_dependent_batches", return_value=[]), \
                     patch("module.peach.service.read_undo_batch_status", side_effect=[before_st, after_st]), \
                     patch("module.peach.service.run_undo", return_value=(1, 0, [])), \
+                    patch("module.peach.service.rescan_library_dirs", side_effect=RuntimeError("mock rescan fail")), \
                     patch.object(svc.task_store, "delete_library_review_decisions", wraps=svc.task_store.delete_library_review_decisions) as mock_del, \
                     patch.object(svc.task_store, "remove_library_items") as mock_rm, \
                     patch.object(svc.task_store, "set_library_needs_rescan") as mock_rescan:
@@ -365,11 +372,107 @@ class LibraryP0BServiceTests(unittest.TestCase):
 
             self.assertEqual(res["restored"], 1)
             self.assertTrue(res.get("library_needs_rescan"))
+            self.assertFalse(res.get("library_refreshed", False))
             called_ids = set(mock_del.call_args.args[0])
             self.assertIn(orig_id, called_ids)
             self.assertIn(cur_id, called_ids)
             mock_rm.assert_called_once_with([cur_id])
             mock_rescan.assert_called_once_with(True)
+
+    def test_library_manual_code_and_confirm_no_code_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc, lib, _, _ = self._seed_and_scan(Path(tmp))
+            by_name = {it["filename"]: it["item_id"] for it in svc.get_library_items(offset=0, limit=20)["items"]}
+            c1_id = by_name["clip_01.mp4"]
+            c2_id = by_name["clip_02.mp4"]
+            mmd_id = by_name["mmd_01.mp4"]
+
+            # 1) 批量 target_choice 不得保留 manual_code / confirm_no_code，防止绕过拦截
+            saved_global = svc.save_library_draft({
+                "selected_items": [c1_id, c2_id, mmd_id],
+                "target_choice": {
+                    "category": SCRAPABLE,
+                    "mode": "direct",
+                    "manual_code": "MIDA-849",
+                    "confirm_no_code": True,
+                },
+            })
+            self.assertNotIn("manual_code", saved_global["draft"]["target_choice"])
+            self.assertNotIn("confirm_no_code", saved_global["draft"]["target_choice"])
+            pv_block = svc.preview_library({"view": "dir", "allow_conflicts": True})
+            self.assertEqual(pv_block["planned_video_count"], 0)
+            self.assertEqual(pv_block["missing_code_01_count"], 3)
+
+            # 2) 非法字符与非布尔 confirm_no_code 必须拒绝
+            with self.assertRaises(ValueError):
+                svc.save_library_draft({
+                    "item_overrides": {c1_id: {"category": SCRAPABLE, "manual_code": "../evil"}},
+                })
+            with self.assertRaises(ValueError):
+                svc.save_library_draft({
+                    "item_overrides": {c2_id: {"category": SCRAPABLE, "confirm_no_code": "yes"}},
+                })
+
+            # 3) 逐片覆盖保留 manual_code 与 confirm_no_code，并生成正确番号目录与 detected_code
+            saved_ov = svc.save_library_draft({
+                "item_overrides": {
+                    c1_id: {"category": SCRAPABLE, "mode": "keep_collection", "manual_code": "MIDA-849"},
+                    c2_id: {"category": SCRAPABLE, "mode": "direct", "confirm_no_code": True},
+                },
+            })
+            ov_map = saved_ov["draft"]["item_overrides"]
+            self.assertEqual(ov_map[c1_id]["manual_code"], "MIDA-849")
+            self.assertTrue(ov_map[c2_id]["confirm_no_code"])
+
+            pv_ok = svc.preview_library({"view": "dir"})
+            self.assertEqual(pv_ok["planned_video_count"], 2)
+            self.assertEqual(pv_ok["missing_code_01_count"], 1)
+            self.assertEqual(pv_ok["review_video_count"], 1)
+            row_by_id = {r["item_id"]: r for r in pv_ok["items"]}
+            self.assertEqual(row_by_id[c1_id]["dst_rel"], f"{SCRAPABLE}/MIDA-849/clip_01.mp4")
+            self.assertEqual(row_by_id[c1_id]["category"], SCRAPABLE)
+            self.assertEqual(row_by_id[mmd_id]["category"], SCRAPABLE)
+            locked = svc.task_store.get_preview("library", include_items=True)
+            locked_by_id = {e["item_id"]: e for e in (locked or {}).get("items", [])}
+            self.assertEqual(locked_by_id[c1_id]["detected_code"], "MIDA-849")
+
+    def test_execute_and_undo_keep_library_total_count_intact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            data_dir = base / "data"
+            for idx in range(5):
+                _touch(lib / SCRAPABLE / "batch5" / f"f_{idx}.mp4", f"f-{idx}".encode())
+            svc = _make_service(lib, data_dir)
+            svc.scan_library({"force_full": True}, ScanProgress())
+            items = svc.get_library_items(offset=0, limit=20)["items"]
+            self.assertEqual(len(items), 5)
+
+            sel3 = [it["item_id"] for it in items[:3]]
+            svc.save_library_draft({
+                "selected_items": sel3,
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "糖心"},
+            })
+            pv = svc.preview_library({"view": "dir"})
+            res_exec = svc.execute_library({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="keep-5-exec")
+            self.assertEqual(res_exec["succeeded_groups"], 3)
+            self.assertTrue(res_exec["library_refreshed"])
+            self.assertFalse(res_exec["needs_rescan"])
+            # 不手动扫描，直接查清单应仍为 5 部（3 部在 02，2 部在 01）
+            after_exec = svc.get_library_groups()
+            self.assertEqual(after_exec["counts"]["total"], 5)
+            self.assertEqual(after_exec["counts"]["in_01"], 2)
+            self.assertEqual(after_exec["counts"]["in_02"], 3)
+
+            # 回滚该批次后无需手动扫描，总数仍为 5 且全部回到 01
+            undo_res = svc.run_undo_log(res_exec["undo_log_name"])
+            self.assertEqual(undo_res["restored"], 3)
+            self.assertTrue(undo_res["library_refreshed"])
+            self.assertFalse(undo_res.get("library_needs_rescan", False))
+            after_undo = svc.get_library_groups()
+            self.assertEqual(after_undo["counts"]["total"], 5)
+            self.assertEqual(after_undo["counts"]["in_01"], 5)
+            self.assertEqual(after_undo["counts"]["in_02"], 0)
 
 
 @unittest.skipUnless(HAS_FLASK, "Flask not installed")

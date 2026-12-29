@@ -771,6 +771,7 @@ export interface PeachUndoResult {
   already_undone?: boolean
   blocked_by?: string[]
   blocked_by_details?: PeachUndoBlockedDetail[]
+  library_refreshed?: boolean
   library_needs_rescan?: boolean
   errors: string[]
 }
@@ -1563,6 +1564,7 @@ export interface PeachLibraryPreviewSummary {
   skipped_video_count: number
   noop_video_count: number
   conflict_count: number
+  review_video_count?: number
   missing_code_01_count: number
   companion_count: number
   excluded_count: number
