@@ -1,6 +1,6 @@
 # Peach Tidy 与 X 点赞下载器合并迁移指南
 
-存量媒体的下一步整理建议见[待整理工作台开发指导方案](peach-inbox-workbench.md)（待开发）。
+04 待整理区的分拣设计见[待整理工作台开发指导方案](peach-inbox-workbench.md)。已入库影片的批次复查、误归档纠正和二级目录整理见[库内整理开发计划](peach-library-reorganization.md)（待开发）。
 
 本项目现已将原独立的 `peach-tidy` 伴侣服务与本地 X（Twitter）点赞下载工具完整融合进 `telegram_media_downloader`（单一仓库、单一镜像、单一 `5000` 端口控制台），彻底消除中间过渡文件夹，实现从 **TG / MeTube（YouTube） / X 点赞** 一步同卷硬链接秒移入库 `PeachVault`。
 
