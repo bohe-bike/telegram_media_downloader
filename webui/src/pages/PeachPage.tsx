@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api, AuthRequiredError } from '../api/client'
 import type {
+  PeachLibraryExecuteResponse,
   PeachMaintenancePayload,
   PeachPreviewItemsResponse,
   PeachPreviewSummary,
@@ -10,6 +11,7 @@ import type {
   PeachTaskSnapshot,
   PeachTrashPayload,
   PeachUndoBatchStatus,
+  PeachUndoBlockedDetail,
   PeachUndoResult,
   PeachWorkbench,
 } from '../api/types'
@@ -93,6 +95,7 @@ const KIND_LABELS: Record<string, string> = {
   inbox: '待整理分组',
   'inbox-execute': '待整理执行',
   library: '库内整理',
+  'library-execute': '库内整理执行',
   organize: '归档整理',
   cleanup: '媒体清理',
   'clean-tags': '标签清洗',
@@ -110,7 +113,7 @@ const CACHE_STATUS_MESSAGES: Record<string, string> = {
 
 function kindToTab(kind?: string): PeachTab {
   if (kind === 'inbox' || kind === 'inbox-execute') return 'inbox'
-  if (kind === 'library') return 'library'
+  if (kind === 'library' || kind === 'library-execute') return 'library'
   if (kind === 'organize') return 'organize'
   if (kind === 'cleanup') return 'cleanup'
   if (kind === 'clean-tags') return 'tags'
@@ -283,6 +286,7 @@ export function PeachPage({ onAuthRequired }: Props) {
   const [cancelRequested, setCancelRequested] = useState(false)
   const [inboxRefreshTick, setInboxRefreshTick] = useState(0)
   const [libraryRefreshTick, setLibraryRefreshTick] = useState(0)
+  const [lastLibraryExecuteResult, setLastLibraryExecuteResult] = useState<PeachLibraryExecuteResponse | null>(null)
   const [results, setResults] = useState<Partial<Record<PreviewSlot, ResultEntry>>>({})
   const [pagedData, setPagedData] = useState<Partial<Record<PreviewSlot, PeachPreviewItemsResponse>>>({})
   const [loadingPage, setLoadingPage] = useState<PreviewSlot | null>(null)
@@ -336,6 +340,12 @@ export function PeachPage({ onAuthRequired }: Props) {
   const [undoLoading, setUndoLoading] = useState(false)
   const [rollingBackLog, setRollingBackLog] = useState<string | null>(null)
   const [lastUndoResult, setLastUndoResult] = useState<{ logName: string; result: PeachUndoResult } | null>(null)
+  const [blockedUndo, setBlockedUndo] = useState<{
+    logName: string
+    blockedBy: string[]
+    details: PeachUndoBlockedDetail[]
+    errors: string[]
+  } | null>(null)
 
   const sourcesInitializedRef = useRef(false)
   const selectAllSourcesRef = useRef<HTMLInputElement | null>(null)
@@ -428,15 +438,20 @@ export function PeachPage({ onAuthRequired }: Props) {
     })
   }, [markAllPreviewsStale])
 
-  const handleLibraryScanStarted = useCallback((taskId: string, reused?: boolean) => {
+  const handleLibraryScanStarted = useCallback((
+    taskId: string,
+    reused?: boolean,
+    kind: 'library' | 'library-execute' = 'library',
+  ) => {
+    const isExecKind = kind === 'library-execute'
     setCancelRequested(false)
     setActiveTask({
       id: taskId,
-      kind: 'library',
-      execute: false,
+      kind,
+      execute: isExecKind,
       status: 'running',
       progress: {
-        stage: '扫描已入库媒体清单',
+        stage: isExecKind ? '移动库内媒体文件' : '扫描已入库媒体清单',
         directories: 0,
         files: 0,
         bytes_read: 0,
@@ -444,11 +459,21 @@ export function PeachPage({ onAuthRequired }: Props) {
       },
       elapsed: 0,
     })
+    if (isExecKind) {
+      markAllPreviewsStale()
+      setLastLibraryExecuteResult(null)
+    }
     setNotice({
       kind: 'info',
-      message: reused ? '已有相同库内扫描任务正在运行，已接管进度' : '已启动库内只读清单扫描',
+      message: reused
+        ? '已有相同任务正在运行，已接管进度'
+        : (isExecKind ? '已启动库内整理批量移动任务' : '已启动库内只读清单扫描'),
     })
-  }, [])
+  }, [markAllPreviewsStale])
+
+  const handleLibraryExecuteStarted = useCallback((taskId: string, reused?: boolean) => {
+    handleLibraryScanStarted(taskId, reused, 'library-execute')
+  }, [handleLibraryScanStarted])
 
   const markSinglePreviewStale = useCallback((slot: PreviewSlot) => {
     setResults((prev) => {
@@ -732,6 +757,25 @@ export function PeachPage({ onAuthRequired }: Props) {
         } else if (kind === 'library') {
           setLibraryRefreshTick((t) => t + 1)
           setNotice({ kind: 'success', message: '库内清单扫描完成' })
+        } else if (kind === 'library-execute') {
+          markAllPreviewsStale()
+          setLibraryRefreshTick((t) => t + 1)
+          void loadUndoLogs()
+          setLastLibraryExecuteResult({
+            task_id: snap.id,
+            status: snap.status,
+            result: resData,
+          })
+          const okG = asNum(resData.succeeded_groups)
+          const skG = asNum(resData.skipped_groups)
+          const flG = asNum(resData.failed_groups)
+          const mv = asNum(resData.moved)
+          const logName = asStr(resData.undo_log_name || resData.batch_name || resData.log_name)
+          const safeLogText = logName && !privacyRef.current ? ` · 回滚日志 ${logName}` : ''
+          setNotice({
+            kind: resData.stopped_early || flG > 0 ? 'warning' : 'success',
+            message: `库内整理执行完成：成功 ${okG} 组（${mv} 个文件），跳过 ${skG} 组，失败 ${flG} 组${safeLogText}${resData.stopped_early ? '（已按请求安全停止）' : ''}`,
+          })
         } else if (kind === 'inbox-execute') {
           markAllPreviewsStale()
           setInboxRefreshTick((t) => t + 1)
@@ -788,6 +832,9 @@ export function PeachPage({ onAuthRequired }: Props) {
       } else if (snap.status === 'cancelled') {
         if (kind === 'inbox-execute') {
           setInboxRefreshTick((t) => t + 1)
+          void loadUndoLogs()
+        } else if (kind === 'library-execute') {
+          setLibraryRefreshTick((t) => t + 1)
           void loadUndoLogs()
         }
         setNotice({ kind: 'warning', message: `${label}已取消` })
@@ -1142,16 +1189,34 @@ export function PeachPage({ onAuthRequired }: Props) {
       if (!ok) return
       setRollingBackLog(logName)
       setNotice(null)
+      setBlockedUndo(null)
       try {
         const res = await api.undoPeachLog(logName)
         if (!mountedRef.current) return
+        if (Array.isArray(res.blocked_by) && res.blocked_by.length > 0) {
+          setBlockedUndo({
+            logName,
+            blockedBy: res.blocked_by,
+            details: Array.isArray(res.blocked_by_details) ? res.blocked_by_details : [],
+            errors: Array.isArray(res.errors) ? res.errors : [],
+          })
+          setNotice({
+            kind: 'warning',
+            message: `回滚已阻断：请先撤回后续批次 ${res.blocked_by.join('、')}`,
+          })
+          return
+        }
         setLastUndoResult({ logName, result: res })
         markAllPreviewsStale()
+        if (res.library_needs_rescan) {
+          setLibraryRefreshTick((t) => t + 1)
+        }
+        const rescanHint = res.library_needs_rescan ? ' · 已重开对应复查项，建议前往「库内整理」刷新核对' : ''
         const undoStatus = res.status || (res.failed > 0 ? 'needs_review' : 'completed')
         if (undoStatus === 'waiting_retry') {
           setNotice({
             kind: 'warning',
-            message: `回滚等待重试：部分文件暂时不可见或挂载异常（本次恢复 ${res.restored} 个，未标为完成）`,
+            message: `回滚等待重试：部分文件暂时不可见或挂载异常（本次恢复 ${res.restored} 个，未标为完成）${rescanHint}`,
           })
         } else if (undoStatus === 'running' || res.batch_running) {
           setNotice({
@@ -1161,17 +1226,41 @@ export function PeachPage({ onAuthRequired }: Props) {
         } else if (undoStatus === 'needs_review' || res.failed > 0) {
           setNotice({
             kind: 'warning',
-            message: `回滚待人工核对：恢复 ${res.restored} 个文件，失败/待核对 ${res.failed} 个`,
+            message: `回滚待人工核对：恢复 ${res.restored} 个文件，失败/待核对 ${res.failed} 个${rescanHint}`,
           })
         } else {
           setNotice({
             kind: 'success',
-            message: `回滚完成：恢复 ${res.restored} 个文件，失败 ${res.failed} 个`,
+            message: `回滚完成：恢复 ${res.restored} 个文件，失败 ${res.failed} 个${rescanHint}`,
           })
         }
         await loadUndoLogs()
         void loadWorkbench()
       } catch (err) {
+        const typedErr = err as Error & {
+          status?: number
+          blocked_by?: string[]
+          blocked_by_details?: PeachUndoBlockedDetail[]
+          errors?: string[]
+        }
+        const blockedBy = Array.isArray(typedErr?.blocked_by) ? typedErr.blocked_by : []
+        const details = Array.isArray(typedErr?.blocked_by_details) ? typedErr.blocked_by_details : []
+        if (typedErr?.status === 409 || blockedBy.length > 0 || details.length > 0) {
+          const allNames = blockedBy.length > 0 ? blockedBy : details.map((d) => d.batch_name).filter(Boolean)
+          setBlockedUndo({
+            logName,
+            blockedBy: allNames,
+            details,
+            errors: Array.isArray(typedErr?.errors) ? typedErr.errors : [typedErr?.message || '回滚被后续批次阻断'],
+          })
+          setNotice({
+            kind: 'warning',
+            message: allNames.length > 0
+              ? `回滚已阻断：请先撤回后续批次 ${allNames.join('、')}`
+              : '回滚已阻断（409）：存在依赖冲突或后续批次变更，未执行回滚',
+          })
+          return
+        }
         reportError(err, '回滚失败')
       } finally {
         if (mountedRef.current) setRollingBackLog(null)
@@ -3201,6 +3290,78 @@ export function PeachPage({ onAuthRequired }: Props) {
 
   const renderUndoTab = () => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {blockedUndo && (
+        <section
+          className="card"
+          role="alert"
+          style={{
+            padding: 16,
+            borderColor: 'var(--warning-border)',
+            background: 'var(--warning-soft)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ fontWeight: 700, fontSize: 14, color: 'var(--warning)' }}>
+              无法回滚批次 <span className="mono">{blockedUndo.logName}</span>：存在后续变更批次
+            </span>
+            <button type="button" className="btn btn--ghost btn--sm" onClick={() => setBlockedUndo(null)}>
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+          <div style={{ fontSize: 13 }}>
+            请先按顺序撤回以下后续批次后，再重试回滚本批：
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {(blockedUndo.details.length > 0
+              ? blockedUndo.details
+              : blockedUndo.blockedBy.map((b) => ({ batch_name: b, count: 0, origin: '' }))
+            ).map((d) => {
+              const originText = d.origin === 'library' ? '库内整理' : d.origin === 'inbox' ? '待整理工作台' : ''
+              return (
+                <div
+                  key={d.batch_name}
+                  className="card"
+                  style={{ padding: '8px 12px', background: 'var(--surface)', display: 'flex', flexDirection: 'column', gap: 4 }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {originText && (
+                      <span className={d.origin === 'library' ? 'badge badge--success' : 'badge badge--downloading'} style={{ height: 22, padding: '0 8px', fontSize: 11 }}>
+                        {originText}
+                      </span>
+                    )}
+                    <span className="mono" style={{ fontWeight: 600, fontSize: 12.5 }}>{d.batch_name}</span>
+                    {d.count > 0 && <span className="muted num" style={{ fontSize: 12 }}>涉及 {d.count} 个文件</span>}
+                    <div style={{ flex: 1 }} />
+                    <Link
+                      to={`/peach?tab=library&batch=${encodeURIComponent(d.batch_name)}`}
+                      className="btn btn--ghost btn--sm"
+                      style={{ textDecoration: 'none' }}
+                    >
+                      查看此批次 <Icon name="arrow-right" size={13} />
+                    </Link>
+                  </div>
+                  {d.sample_paths && d.sample_paths.length > 0 && (
+                    <div className="muted mono" style={{ fontSize: 11.5, wordBreak: 'break-all' }}>
+                      示例：{privacyMode ? `${d.sample_paths.length} 条路径（隐私模式已隐藏）` : d.sample_paths.slice(0, 3).join('；')}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          {blockedUndo.errors.length > 0 && (
+            <div style={{ color: 'var(--danger)', fontSize: 12 }}>
+              {privacyMode
+                ? `共 ${blockedUndo.errors.length} 条阻断详情（已开启隐私模式）`
+                : blockedUndo.errors.map((errMsg, i) => <div key={i}>{errMsg}</div>)}
+            </div>
+          )}
+        </section>
+      )}
+
       {lastUndoResult && (
         <section
           className="card"
@@ -3223,7 +3384,19 @@ export function PeachPage({ onAuthRequired }: Props) {
           </div>
           <div style={{ fontSize: 13 }}>
             成功恢复 <b className="mono">{lastUndoResult.result.restored}</b> 个文件，失败 <b className="mono">{lastUndoResult.result.failed}</b> 个。
+            {lastUndoResult.result.library_needs_rescan && (
+              <span style={{ marginLeft: 8, fontWeight: 500 }}>
+                已重开对应复查项，建议前往「库内整理」刷新核对。
+              </span>
+            )}
           </div>
+          {lastUndoResult.result.library_needs_rescan && (
+            <div>
+              <Link to="/peach?tab=library" className="btn btn--sm" style={{ textDecoration: 'none' }}>
+                前往库内整理 <Icon name="arrow-right" size={13} />
+              </Link>
+            </div>
+          )}
           {lastUndoResult.result.errors?.length > 0 && (
             <div style={{ color: 'var(--danger)', fontSize: 12, marginTop: 4 }}>
               {privacyMode
@@ -3345,7 +3518,7 @@ export function PeachPage({ onAuthRequired }: Props) {
   const tabHeadingMap: Record<PeachTab, { title: string; desc: string }> = {
     workbench: { title: '媒体库概览', desc: '查看运行中任务、待处理项与最近批次' },
     inbox: { title: '待整理', desc: '仅处理 04_待整理_Inbox' },
-    library: { title: '库内整理', desc: '只读核对 01～03 已归档内容与历史批次' },
+    library: { title: '库内整理', desc: '核对 01～03 已归档内容、预览调整并执行' },
     organize: { title: '归档复核', desc: '核对已归档分类或导入外部源目录' },
     cleanup: { title: '媒体清理', desc: '重复文件、不合口味与回收站管理' },
     tags: { title: '标签清洗', desc: '清洗 NFO 标签与维护规则' },
@@ -3443,6 +3616,10 @@ export function PeachPage({ onAuthRequired }: Props) {
           busy={activeTask?.status === 'running' || startingAction}
           refreshTick={libraryRefreshTick}
           onScanStarted={handleLibraryScanStarted}
+          onExecuteStarted={handleLibraryExecuteStarted}
+          onNavigateTab={(nextTab) => setTab(parsePeachTab(nextTab))}
+          lastExecuteResult={lastLibraryExecuteResult}
+          onDismissExecuteResult={() => setLastLibraryExecuteResult(null)}
           onNotice={handleInboxNotice}
           onAuthRequired={onAuthRequired}
         />

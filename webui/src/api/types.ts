@@ -756,12 +756,22 @@ export interface PeachUndoBatchStatus {
   undone_at?: number | null
 }
 
+export interface PeachUndoBlockedDetail {
+  batch_name: string
+  origin?: string
+  count: number
+  sample_paths?: string[]
+}
+
 export interface PeachUndoResult {
   restored: number
   failed: number
   status?: PeachUndoBatchLifecycle | string
   batch_running?: boolean
   already_undone?: boolean
+  blocked_by?: string[]
+  blocked_by_details?: PeachUndoBlockedDetail[]
+  library_needs_rescan?: boolean
   errors: string[]
 }
 
@@ -1479,4 +1489,126 @@ export interface PeachLibraryItemsResponse {
   offset: number
   limit: number
   items: PeachLibraryItem[]
+}
+
+// ---- Peach 库内整理工作台（P0-B 预览与执行） ----
+export type PeachLibraryPreviewStatusFilter =
+  | ''
+  | 'planned'
+  | 'conflict'
+  | 'renamed'
+  | 'copy'
+  | 'skipped'
+  | 'noop'
+
+export interface PeachLibraryPreviewSample {
+  item_id: string
+  src_rel: string
+  dst_rel: string
+  renamed: boolean
+  move_mode: 'fast' | 'copy'
+}
+
+export interface PeachLibraryPreviewTargetGroup {
+  category: string
+  target_dir: string
+  count: number
+  companion_count: number
+  copy_videos: number
+  copy_bytes: number
+  samples: PeachLibraryPreviewSample[]
+}
+
+export interface PeachLibraryPreviewRow {
+  item_id: string
+  src_rel: string
+  dst_rel: string
+  reason: string
+  companions: string[]
+  shared_companions: string[]
+  is_conflict: boolean
+  conflict_reason: string
+  move_mode: 'fast' | 'copy'
+  status: 'PLANNED' | 'REVIEW' | 'SKIPPED' | 'NOOP'
+  size_bytes: number
+  total_bytes: number
+  renamed: boolean
+  override_applied: boolean
+  category?: string
+  src_category?: string
+}
+
+export interface PeachLibraryPreviewPayload {
+  view?: PeachLibraryView
+  conflict_policy?: PeachInboxConflictPolicy
+  allow_conflicts?: boolean
+  exclude_copy?: boolean
+  version?: number
+  revision?: number
+}
+
+export interface PeachLibraryPreviewSummary {
+  preview_id: string
+  plan_digest: string
+  version: number
+  draft_revision: number
+  view: PeachLibraryView
+  conflict_policy: PeachInboxConflictPolicy
+  allow_conflicts: boolean
+  exclude_copy: boolean
+  video_count: number
+  total_items: number
+  page_size: number
+  planned_video_count: number
+  skipped_video_count: number
+  noop_video_count: number
+  conflict_count: number
+  missing_code_01_count: number
+  companion_count: number
+  excluded_count: number
+  kept_count: number
+  deferred_count: number
+  fast_videos: number
+  copy_videos: number
+  copy_files: number
+  copy_bytes: number
+  category_counts: Record<string, number>
+  target_groups: PeachLibraryPreviewTargetGroup[]
+  source_batches: string[]
+  requires_scope_confirm: boolean
+  scope_confirm_reason: string
+  read_only: boolean
+  execution_enabled: boolean
+  notice: string
+  items: PeachLibraryPreviewRow[]
+  truncated: boolean
+  needs_target_confirm?: boolean
+  target_choice?: PeachInboxTargetChoice
+}
+
+export interface PeachLibraryPreviewItemsResponse {
+  preview_id: string
+  found: boolean
+  status: string
+  total: number
+  offset: number
+  limit: number
+  created_at?: number
+  stale?: boolean
+  items: PeachLibraryPreviewRow[]
+}
+
+export interface PeachLibraryExecutePayload {
+  preview_id: string
+  confirm_scope?: boolean
+  background?: boolean
+}
+
+export interface PeachLibraryExecuteResponse {
+  task_id?: string
+  reused?: boolean
+  already_executed?: boolean
+  status?: string
+  result?: Record<string, any>
+  error?: string
 }

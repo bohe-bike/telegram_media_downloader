@@ -45,9 +45,15 @@ import type {
   PeachLibraryBatchesResponse,
   PeachLibraryDraft,
   PeachLibraryDraftPayload,
+  PeachLibraryExecutePayload,
+  PeachLibraryExecuteResponse,
   PeachLibraryGroupsResponse,
   PeachLibraryItemsResponse,
   PeachLibraryPreset,
+  PeachLibraryPreviewItemsResponse,
+  PeachLibraryPreviewPayload,
+  PeachLibraryPreviewStatusFilter,
+  PeachLibraryPreviewSummary,
   PeachLibraryReviewStatus,
   PeachLibraryView,
   PeachMaintenancePayload,
@@ -58,6 +64,7 @@ import type {
   PeachTaskStarted,
   PeachTrashPayload,
   PeachUndoBatchStatus,
+  PeachUndoBlockedDetail,
   PeachUndoResult,
   PeachWorkbench,
   SaveOrganizeProfilesPayload,
@@ -577,8 +584,23 @@ export const api = {
     })
     const contentType = res.headers.get('content-type') || ''
     if (contentType.includes('text/html')) throw new AuthRequiredError()
-    const data = await res.json()
-    if (!res.ok) throw new Error(data?.error || '回滚失败')
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      const fallbackMsg = Array.isArray(data?.errors) && data.errors.length > 0
+        ? String(data.errors[0])
+        : (data?.error || '回滚失败')
+      const err = new Error(fallbackMsg) as Error & {
+        status?: number
+        blocked_by?: string[]
+        blocked_by_details?: PeachUndoBlockedDetail[]
+        errors?: string[]
+      }
+      err.status = res.status
+      if (Array.isArray(data?.blocked_by)) err.blocked_by = data.blocked_by
+      if (Array.isArray(data?.blocked_by_details)) err.blocked_by_details = data.blocked_by_details
+      if (Array.isArray(data?.errors)) err.errors = data.errors
+      throw err
+    }
     return data as PeachUndoResult
   },
   getPeachRules(): Promise<Record<string, any>> {
@@ -792,6 +814,52 @@ export const api = {
       throw err
     }
     return data
+  },
+  async previewPeachLibrary(payload: PeachLibraryPreviewPayload = {}): Promise<PeachLibraryPreviewSummary> {
+    const res = await fetch('/api/peach/library/preview', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      const err = new Error(data?.error || '生成库内移动预览失败') as Error & { status?: number }
+      err.status = res.status
+      throw err
+    }
+    return data as PeachLibraryPreviewSummary
+  },
+  getPeachLibraryPreviewItems(
+    previewId: string,
+    params?: { offset?: number; limit?: number; status?: PeachLibraryPreviewStatusFilter | string },
+  ): Promise<PeachLibraryPreviewItemsResponse> {
+    const qs = new URLSearchParams()
+    qs.set('offset', String(params?.offset ?? 0))
+    qs.set('limit', String(params?.limit ?? 100))
+    if (params?.status) qs.set('status', params.status)
+    return request<PeachLibraryPreviewItemsResponse>(
+      `/api/peach/library/previews/${encodeURIComponent(previewId)}/items?${qs.toString()}`,
+    )
+  },
+  async executePeachLibrary(payload: PeachLibraryExecutePayload): Promise<PeachLibraryExecuteResponse> {
+    const res = await fetch('/api/peach/library/execute', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ background: true, ...payload }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      const err = new Error(data?.error || '启动库内整理执行失败') as Error & { status?: number }
+      err.status = res.status
+      throw err
+    }
+    return data as PeachLibraryExecuteResponse
   },
   peachLibraryThumbnailUrl(itemId: string, slot = 0): string {
     return `/api/peach/library/items/${encodeURIComponent(itemId)}/thumbnail?slot=${slot}`

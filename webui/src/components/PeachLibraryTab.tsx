@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, AuthRequiredError } from '../api/client'
 import type {
+  PeachInboxConflictPolicy,
   PeachInboxTargetChoice,
   PeachInboxTargetMode,
   PeachLibraryBatch,
@@ -9,10 +10,14 @@ import type {
   PeachLibraryDecision,
   PeachLibraryDraft,
   PeachLibraryDraftPayload,
+  PeachLibraryExecuteResponse,
   PeachLibraryGroup,
   PeachLibraryGroupsResponse,
   PeachLibraryItem,
   PeachLibraryPreset,
+  PeachLibraryPreviewRow,
+  PeachLibraryPreviewStatusFilter,
+  PeachLibraryPreviewSummary,
   PeachLibraryReviewStatus,
   PeachLibraryView,
 } from '../api/types'
@@ -25,14 +30,29 @@ interface Props {
   privacyMode: boolean
   busy: boolean
   refreshTick: number
-  onScanStarted: (taskId: string, reused?: boolean) => void
+  onScanStarted: (taskId: string, reused?: boolean, kind?: 'library' | 'library-execute') => void
   onNotice: (kind: 'info' | 'success' | 'warning' | 'danger', message: string) => void
   onAuthRequired: () => void
+  onExecuteStarted?: (taskId: string, reused?: boolean) => void
+  onNavigateTab?: (tab: string) => void
+  lastExecuteResult?: PeachLibraryExecuteResponse | null
+  onDismissExecuteResult?: () => void
 }
 
 const GROUP_PAGE_SIZE = 30
 const ITEM_PAGE_SIZE = 50
+const PREVIEW_PAGE_SIZE = 100
 const LARGE_SELECTION_THRESHOLD = 100
+
+const PREVIEW_STATUS_TABS: Array<{ key: PeachLibraryPreviewStatusFilter; label: string }> = [
+  { key: '', label: '全部' },
+  { key: 'planned', label: '计划移动' },
+  { key: 'conflict', label: '待核对' },
+  { key: 'renamed', label: '重名改名' },
+  { key: 'copy', label: '跨卷复制' },
+  { key: 'skipped', label: '跳过' },
+  { key: 'noop', label: '无需移动' },
+]
 
 const VIEW_TABS: Array<{ key: PeachLibraryView; label: string }> = [
   { key: 'dir', label: '按原目录' },
@@ -101,6 +121,42 @@ function categoryTinyLabel(category: string): string {
   return category
 }
 
+function categoryMoveLabel(category: string): string {
+  if (category === '01_可刮削影视') return '影视'
+  if (category === '02_素人_社媒') return '社媒'
+  if (category === '03_动漫_3D') return '动漫'
+  return category
+}
+
+function formatCategoryBreakdown(categoryCounts?: Record<string, number>): string {
+  if (!categoryCounts) return ''
+  return Object.entries(categoryCounts)
+    .filter(([, count]) => Number(count) > 0)
+    .map(([cat, count]) => `${categoryMoveLabel(cat)} ${count}`)
+    .join('、')
+}
+
+function fileNameFromRel(rel: string): string {
+  const parts = String(rel || '').replace(/\\/g, '/').split('/')
+  return parts[parts.length - 1] || rel
+}
+
+function parentDirFromRel(rel: string): string {
+  const norm = String(rel || '').replace(/\\/g, '/')
+  const idx = norm.lastIndexOf('/')
+  return idx > 0 ? `${norm.slice(0, idx)}/` : norm
+}
+
+function safePreviewReason(row: PeachLibraryPreviewRow): string {
+  const st = row.status || 'PLANNED'
+  if (st === 'REVIEW') return '存在冲突、无番号拦截或配套文件变化，已原位保留（隐私模式已隐藏详情）'
+  if (st === 'SKIPPED') return '已按规则跳过（隐私模式已隐藏详情）'
+  if (st === 'NOOP') return '当前已在目标位置，无需移动'
+  if (row.renamed) return '目标同名，已按规则整组改名保留'
+  if (row.move_mode === 'copy') return '预计跨卷复制（隐私模式已隐藏详情）'
+  return '预计同卷快速移动（隐私模式已隐藏详情）'
+}
+
 function modeOptionsForCategory(category: string): Array<{ key: PeachInboxTargetMode; label: string }> {
   if (category === '02_素人_社媒') return ALL_MODE_OPTIONS
   return ALL_MODE_OPTIONS.filter((m) => m.key !== 'split_by_account')
@@ -160,6 +216,10 @@ export function PeachLibraryTab({
   onScanStarted,
   onNotice,
   onAuthRequired,
+  onExecuteStarted,
+  onNavigateTab,
+  lastExecuteResult,
+  onDismissExecuteResult,
 }: Props) {
   const [searchParams, setSearchParams] = useSearchParams()
   const urlBatch = searchParams.get('batch') || ''
@@ -191,6 +251,20 @@ export function PeachLibraryTab({
 
   const [sourceInput, setSourceInput] = useState('')
   const [folderInput, setFolderInput] = useState('')
+  const [conflictPolicy, setConflictPolicy] = useState<PeachInboxConflictPolicy>('skip')
+  const [allowConflicts, setAllowConflicts] = useState(false)
+  const [excludeCopy, setExcludeCopy] = useState(false)
+  const [previewResult, setPreviewResult] = useState<PeachLibraryPreviewSummary | null>(null)
+  const [previewRows, setPreviewRows] = useState<PeachLibraryPreviewRow[]>([])
+  const [previewRowsTotal, setPreviewRowsTotal] = useState(0)
+  const [previewRowsOffset, setPreviewRowsOffset] = useState(0)
+  const [previewStatusFilter, setPreviewStatusFilter] = useState<PeachLibraryPreviewStatusFilter>('')
+  const [loadingPreviewRows, setLoadingPreviewRows] = useState(false)
+  const [loadingPreview, setLoadingPreview] = useState(false)
+  const [executing, setExecuting] = useState(false)
+  const [scopeConfirmed, setScopeConfirmed] = useState(false)
+  const [onlyPlannedHint, setOnlyPlannedHint] = useState(false)
+  const [manualCodeDrafts, setManualCodeDrafts] = useState<Record<string, string>>({})
   const [showMoreOptions, setShowMoreOptions] = useState(false)
   const [showBatches, setShowBatches] = useState(Boolean(urlBatch))
   const [showDirDrawer, setShowDirDrawer] = useState(false)
@@ -209,6 +283,10 @@ export function PeachLibraryTab({
   const privacyModeRef = useRef(privacyMode)
   privacyModeRef.current = privacyMode
   const mobileTargetBtnRef = useRef<HTMLButtonElement | null>(null)
+  const previewTriggerRef = useRef<HTMLElement | null>(null)
+  const previewListRef = useRef<HTMLDivElement | null>(null)
+  const scopeConfirmRef = useRef<HTMLDivElement | null>(null)
+  const confirmExecuteBtnRef = useRef<HTMLButtonElement | null>(null)
   const sourceDirtyRef = useRef(false)
   const folderDirtyRef = useRef(false)
   const targetDirtyRef = useRef(false)
@@ -224,6 +302,10 @@ export function PeachLibraryTab({
   const failedOtherOpsRef = useRef<Map<string, { label: string }>>(new Map())
   const loadGroupsSeqRef = useRef(0)
   const loadItemsSeqRef = useRef(0)
+  const previewReqSeqRef = useRef(0)
+  const previewPageSeqRef = useRef(0)
+  const activePreviewIdRef = useRef('')
+  activePreviewIdRef.current = previewResult?.preview_id || ''
   const lastSyncedUrlRef = useRef<{ batch: string; preset: PeachLibraryPreset }>({
     batch: urlBatch,
     preset: urlPreset,
@@ -297,6 +379,22 @@ export function PeachLibraryTab({
     }, { replace: true })
   }, [setSearchParams])
 
+  const clearPreviewState = useCallback((invalidateInFlight = true) => {
+    if (invalidateInFlight) {
+      previewReqSeqRef.current += 1
+      previewPageSeqRef.current += 1
+      setLoadingPreview(false)
+    }
+    activePreviewIdRef.current = ''
+    setPreviewResult(null)
+    setPreviewRows([])
+    setPreviewRowsTotal(0)
+    setPreviewRowsOffset(0)
+    setPreviewStatusFilter('')
+    setScopeConfirmed(false)
+    setOnlyPlannedHint(false)
+  }, [])
+
   useEffect(() => {
     if (privacyMode) {
       setRevealDraftInputs(false)
@@ -304,6 +402,7 @@ export function PeachLibraryTab({
       setVideoPreviewId('')
       setNoteEditingId('')
       setNoteInput('')
+      setManualCodeDrafts({})
     }
   }, [privacyMode])
 
@@ -370,6 +469,7 @@ export function PeachLibraryTab({
         targetDirtyRef.current = false
         sourceDirtyRef.current = false
         folderDirtyRef.current = false
+        clearPreviewState()
       }
       setData((prev) => {
         if (inFlightSavesRef.current > 0 && prev?.draft) {
@@ -412,7 +512,7 @@ export function PeachLibraryTab({
         setLoading(false)
       }
     }
-  }, [batchFilter, categoryFilter, codeStatus, dirFilter, groupOffset, handleErr, preset, reviewStatus, sampleSeed, view])
+  }, [batchFilter, categoryFilter, clearPreviewState, codeStatus, dirFilter, groupOffset, handleErr, preset, reviewStatus, sampleSeed, view])
 
   const loadGroupsRef = useRef<() => Promise<boolean>>(loadGroups)
   loadGroupsRef.current = loadGroups
@@ -420,6 +520,10 @@ export function PeachLibraryTab({
   useEffect(() => {
     void loadGroups()
   }, [loadGroups, refreshTick])
+
+  useEffect(() => {
+    clearPreviewState()
+  }, [clearPreviewState, refreshTick, view])
 
   const loadGroupItems = useCallback(async (groupKey: string, offset = 0) => {
     if (!groupKey) return
@@ -514,8 +618,9 @@ export function PeachLibraryTab({
 
   const persistDraft = useCallback((
     patch: PeachLibraryDraftPayload,
-    options?: { opLabel?: string },
+    options?: { opLabel?: string; preservePreviewRequest?: boolean },
   ): Promise<boolean> => {
+    clearPreviewState(!options?.preservePreviewRequest)
     const saveSeq = ++saveSeqRef.current
     const kind: 'target' | 'other' | 'undo' =
       patch.action === 'undo'
@@ -679,7 +784,7 @@ export function PeachLibraryTab({
 
     saveChainRef.current = saveChainRef.current.then(run, run)
     return resultPromise
-  }, [data?.version, draft.version, handleErr])
+  }, [clearPreviewState, data?.version, draft.version, handleErr])
 
   const resetPagingAndExpand = () => {
     setGroupOffset(0)
@@ -861,6 +966,242 @@ export function PeachLibraryTab({
     void persistDraft({ item_overrides: nextOverrides }, { opLabel: '单片分类覆盖' })
   }
 
+  const updateItemScrapableConfirm = async (
+    item: PeachLibraryItem,
+    patch: { manual_code?: string; confirm_no_code?: boolean },
+  ) => {
+    const nextOverrides: Record<string, PeachInboxTargetChoice | null> = {
+      ...(draft.item_overrides || {}),
+    }
+    const prevOv = item.override
+    const manualCode = patch.manual_code !== undefined
+      ? patch.manual_code.trim()
+      : (prevOv?.manual_code || '')
+    const confirmNoCode = patch.confirm_no_code !== undefined
+      ? patch.confirm_no_code
+      : (patch.manual_code && patch.manual_code.trim() ? false : Boolean(prevOv?.confirm_no_code))
+    nextOverrides[item.item_id] = {
+      category: '01_可刮削影视',
+      mode: prevOv?.mode === 'direct' ? 'direct' : 'keep_collection',
+      source: '',
+      subcategory: '',
+      folder_name: manualCode || prevOv?.folder_name || '',
+      confirmed: true,
+      ...(manualCode ? { manual_code: manualCode } : {}),
+      ...(confirmNoCode ? { confirm_no_code: true } : {}),
+    }
+    const ok = await persistDraft({ item_overrides: nextOverrides }, { opLabel: '人工确认番号' })
+    if (ok && patch.manual_code !== undefined) {
+      setManualCodeDrafts((prev) => {
+        const copy = { ...prev }
+        delete copy[item.item_id]
+        return copy
+      })
+    }
+  }
+
+  const loadPreviewPage = useCallback(async (
+    previewId: string,
+    offset = 0,
+    status: PeachLibraryPreviewStatusFilter = '',
+  ) => {
+    if (!previewId) return
+    const pageSeq = ++previewPageSeqRef.current
+    setLoadingPreviewRows(true)
+    try {
+      const page = await api.getPeachLibraryPreviewItems(previewId, {
+        offset,
+        limit: PREVIEW_PAGE_SIZE,
+        status,
+      })
+      if (pageSeq !== previewPageSeqRef.current || activePreviewIdRef.current !== previewId) return
+      setPreviewRows(page.items)
+      setPreviewRowsTotal(page.total)
+      setPreviewRowsOffset(page.offset)
+      setPreviewStatusFilter(status)
+    } catch (err) {
+      if (pageSeq !== previewPageSeqRef.current || activePreviewIdRef.current !== previewId) return
+      handleErr(err, '读取库内移动预览明细失败')
+    } finally {
+      if (pageSeq === previewPageSeqRef.current) {
+        setLoadingPreviewRows(false)
+      }
+    }
+  }, [handleErr])
+
+  const handlePreview = async (overrideOpts?: {
+    exclude_copy?: boolean
+    conflict_policy?: PeachInboxConflictPolicy
+    allow_conflicts?: boolean
+    preserveTrigger?: boolean
+  }) => {
+    const curExcludedSet = new Set(draft.excluded_items || [])
+    const curActiveSelected = (draft.selected_items || []).filter((id) => !curExcludedSet.has(id))
+    const curOverrides = draft.item_overrides || {}
+    const curAllOverridden = curActiveSelected.length > 0
+      && curActiveSelected.length >= counts.selected
+      && curActiveSelected.every((id) => Boolean(curOverrides[id]?.category))
+    const curCat = latestChoiceRef.current.category || ''
+    const curNeedsConfirm = (!curCat || Boolean(draft.needs_target_confirm)) && !curAllOverridden
+    if (counts.selected === 0) {
+      onNoticeRef.current('warning', '请先勾选要调整的分组或影片后再预览')
+      return
+    }
+    if (curNeedsConfirm) {
+      onNoticeRef.current('warning', '请先选择并确认目标去向，或为全部已选影片设置单片覆盖后再预览')
+      return
+    }
+    const previewSeq = ++previewReqSeqRef.current
+    const reqView = view
+    const reqConflictPolicy = overrideOpts?.conflict_policy ?? conflictPolicy
+    const reqAllowConflicts = overrideOpts?.allow_conflicts ?? allowConflicts
+    const reqExcludeCopy = overrideOpts?.exclude_copy ?? excludeCopy
+    if (!overrideOpts?.preserveTrigger) {
+      const activeEl = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null
+      previewTriggerRef.current = showTargetSheet && mobileTargetBtnRef.current
+        ? mobileTargetBtnRef.current
+        : activeEl
+    }
+    setLoadingPreview(true)
+    setShowTargetSheet(false)
+    setOnlyPlannedHint(false)
+    try {
+      await saveChainRef.current
+      if (previewSeq !== previewReqSeqRef.current) return
+      const pendingErr = lastSaveErrorRef.current
+      if (pendingErr?.isConflict) {
+        onNoticeRef.current('warning', '草稿或清单版本已更新，请点击右上角「检查变化」刷新后再预览')
+        return
+      }
+      if (pendingErr?.kind === 'other' || failedOtherOpsRef.current.size > 0) {
+        const failedLabels = Array.from(failedOtherOpsRef.current.values()).map((it) => it.label)
+        const detail = !privacyModeRef.current && failedLabels.length > 0
+          ? `（${failedLabels.join('、')}）`
+          : (failedLabels.length > 0 ? `（共 ${failedLabels.length} 项）` : '')
+        void loadGroupsRef.current()
+        onNoticeRef.current('warning', `仍有未保存成功的选区或设置变更${detail}，已刷新实际勾选范围，请核对或重试后再预览`)
+        return
+      }
+      const curSource = sourceInputRef.current
+      const curFolder = folderInputRef.current
+      const latest = latestChoiceRef.current
+      if (
+        (latest.category || curSource || curFolder)
+        && (
+          targetDirtyRef.current
+          || sourceDirtyRef.current
+          || folderDirtyRef.current
+          || pendingErr?.kind === 'target'
+          || curSource !== (latest.source || '')
+          || curFolder !== (latest.folder_name || '')
+        )
+      ) {
+        const merged: PeachInboxTargetChoice = {
+          ...latest,
+          source: curSource,
+          folder_name: curFolder,
+        }
+        targetDirtyRef.current = true
+        latestChoiceRef.current = merged
+        const ok = await persistDraft({ target_choice: merged }, { preservePreviewRequest: true })
+        if (!ok || previewSeq !== previewReqSeqRef.current) return
+      }
+      const res = await api.previewPeachLibrary({
+        view: reqView,
+        conflict_policy: reqConflictPolicy,
+        allow_conflicts: reqAllowConflicts,
+        exclude_copy: reqExcludeCopy,
+        version: snapshotVersionRef.current || data?.version || draft.version || 0,
+        revision: draftRevisionRef.current,
+      })
+      if (previewSeq !== previewReqSeqRef.current) return
+      if (res.needs_target_confirm) {
+        onNoticeRef.current('warning', res.notice || '请先确认本批目标去向后再预览移动')
+        void loadGroupsRef.current()
+        return
+      }
+      const normalized: PeachLibraryPreviewSummary = {
+        ...res,
+        conflict_policy: res.conflict_policy ?? reqConflictPolicy,
+        allow_conflicts: res.allow_conflicts ?? reqAllowConflicts,
+        exclude_copy: res.exclude_copy ?? reqExcludeCopy,
+      }
+      activePreviewIdRef.current = normalized.preview_id
+      setScopeConfirmed(false)
+      setPreviewResult(normalized)
+      setPreviewRows(normalized.items.slice(0, PREVIEW_PAGE_SIZE))
+      setPreviewRowsTotal(normalized.total_items ?? normalized.video_count)
+      setPreviewRowsOffset(0)
+      setPreviewStatusFilter('')
+      void loadPreviewPage(normalized.preview_id, 0, '')
+    } catch (err) {
+      if (previewSeq !== previewReqSeqRef.current) return
+      clearPreviewState(false)
+      const status = (err as { status?: number } | null)?.status
+      if (status === 409) {
+        onNoticeRef.current('warning', '清单或草稿版本已更新，请核对最新选区后再重新预览')
+        void loadGroupsRef.current()
+      } else {
+        handleErr(err, '生成库内移动预览失败')
+      }
+    } finally {
+      if (previewSeq === previewReqSeqRef.current) {
+        setLoadingPreview(false)
+      }
+    }
+  }
+
+  const handleExcludeAndRepreview = async (itemId: string) => {
+    const nextExcluded = new Set(draft.excluded_items || [])
+    nextExcluded.add(itemId)
+    const ok = await persistDraft({ excluded_items: Array.from(nextExcluded) }, { opLabel: '排除并重预览' })
+    if (!ok) return
+    await handlePreview({ preserveTrigger: true })
+  }
+
+  const handleExecute = async () => {
+    if (!previewResult || !previewResult.execution_enabled) return
+    const planned = previewResult.planned_video_count ?? 0
+    if (planned <= 0) return
+    if (previewResult.requires_scope_confirm && !scopeConfirmed) {
+      onNoticeRef.current('warning', '请先勾选「我已核对涉及批次与移动数量」后再确认移动')
+      scopeConfirmRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      return
+    }
+    setExecuting(true)
+    try {
+      const res = await api.executePeachLibrary({
+        preview_id: previewResult.preview_id,
+        confirm_scope: previewResult.requires_scope_confirm ? true : undefined,
+        background: true,
+      })
+      clearPreviewState()
+      if (res.task_id && (!res.already_executed || res.reused)) {
+        if (onExecuteStarted) {
+          onExecuteStarted(res.task_id, Boolean(res.reused))
+        } else {
+          onScanStarted(res.task_id, Boolean(res.reused), 'library-execute')
+        }
+      } else if (res.already_executed) {
+        onNoticeRef.current('info', res.error || '该预览批次已执行完成，已刷新当前列表')
+        void loadGroupsRef.current()
+      }
+    } catch (err) {
+      clearPreviewState()
+      const status = (err as { status?: number } | null)?.status
+      if (status === 409) {
+        onNoticeRef.current('warning', '预览已过期或草稿/文件发生变动，请重新生成预览后再执行')
+      } else {
+        handleErr(err, '启动库内整理执行失败')
+      }
+      void loadGroupsRef.current()
+    } finally {
+      setExecuting(false)
+    }
+  }
+
   const updateChoice = (patch: Partial<PeachInboxTargetChoice>) => {
     const base: PeachInboxTargetChoice = {
       ...latestChoiceRef.current,
@@ -928,6 +1269,32 @@ export function PeachLibraryTab({
   const targetCategory = draft.target_choice?.category || ''
   const needsTargetConfirm = !targetCategory || Boolean(draft.needs_target_confirm)
   const supportedModes = modeOptionsForCategory(targetCategory)
+  const excludedIdSet = useMemo(() => new Set(draft.excluded_items || []), [draft.excluded_items])
+  const activeSelectedIds = useMemo(
+    () => (draft.selected_items || []).filter((id) => !excludedIdSet.has(id)),
+    [draft.selected_items, excludedIdSet],
+  )
+  const selectedOverriddenCount = useMemo(
+    () => activeSelectedIds.filter((id) => Boolean(draft.item_overrides?.[id]?.category)).length,
+    [activeSelectedIds, draft.item_overrides],
+  )
+  const allSelectedOverridden = activeSelectedIds.length > 0
+    && activeSelectedIds.length >= counts.selected
+    && selectedOverriddenCount === activeSelectedIds.length
+  const missingTarget = needsTargetConfirm && !allSelectedOverridden
+  const previewDisabledReason = busy
+    ? '当前有后台任务正在运行'
+    : loadingPreview
+      ? '正在生成预览…'
+      : savingDraft
+        ? '正在保存草稿…'
+        : failedOtherOpsCount > 0
+          ? '存在未保存成功的选区或设置变更，请先刷新确认实际选区'
+          : counts.selected === 0
+            ? '请先勾选左侧分组或影片'
+            : missingTarget
+              ? (targetCategory ? '请先确认沿用上次去向，或为全部已选影片设置单片覆盖' : '请先选择目标分类，或为全部已选影片设置单片覆盖')
+              : ''
 
   const activeDirNode = dirFilter === 'all'
     ? null
@@ -1082,11 +1449,11 @@ export function PeachLibraryTab({
       </div>
 
       <div className="lib-readonly-note">
-        <b>P0-A 只读复查阶段：</b>
-        目标去向与选区仅保存至草稿，不会移动或删除任何文件。移动预览与执行将在 P0-B 开放。
+        <b>先预览，再执行：</b>
+        确认移动前不会修改或删除任何文件；同名文件默认跳过，执行后可在「操作记录」整批回滚。
       </div>
 
-      {needsTargetConfirm && (
+      {needsTargetConfirm && !allSelectedOverridden && (
         <div className="lib-warn-callout" role="status" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ fontWeight: 600 }}>请选择去向</div>
           {targetCategory ? (
@@ -1106,8 +1473,14 @@ export function PeachLibraryTab({
               </button>
             </>
           ) : (
-            <div style={{ fontSize: 12.5 }}>默认不预选社媒，请按抽样证据明确选择目标大类。</div>
+            <div style={{ fontSize: 12.5 }}>默认不预选社媒，请按抽样证据明确选择目标大类，或为已选影片逐片覆盖。</div>
           )}
+        </div>
+      )}
+
+      {allSelectedOverridden && !targetCategory && (
+        <div className="card" style={{ padding: '8px 10px', fontSize: 12.5, background: 'var(--primary-soft)', borderColor: 'var(--primary)' }}>
+          当前已选 {counts.selected} 部均已设置单片覆盖，可直接点击下方预览调整。
         </div>
       )}
 
@@ -1133,7 +1506,7 @@ export function PeachLibraryTab({
 
       {showNoCode01Reminder && (
         <div className="lib-warn-callout" role="alert">
-          含无可靠番号项，P0-B 默认留在原处（不会批量套用示例番号，可在 P0-B 逐片填写编号或改为留原处）。
+          含无可靠番号项，预览默认留在原处（不会批量套用示例番号，可在展开明细中逐片填写编号或勾选「确认无番号仍归入 01」）。
         </div>
       )}
 
@@ -1168,7 +1541,7 @@ export function PeachLibraryTab({
       )}
 
       <div style={{ padding: 10, borderRadius: 10, background: 'var(--surface-2)', fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
-        <span className="muted">目标路径示例（P0-B 以预览为准）</span>
+        <span className="muted">目标路径示例（实际路径以预览为准）</span>
         <PathText
           value={exampleTargetPath({ ...draft.target_choice, source: sourceInput, folder_name: folderInput })}
           privacyMode={privacyMode}
@@ -1183,7 +1556,7 @@ export function PeachLibraryTab({
           aria-expanded={showMoreOptions}
           onClick={() => setShowMoreOptions((v) => !v)}
         >
-          <span>更多草稿选项（来源/合集名）</span>
+          <span>更多选项（来源/合集名/重名策略）</span>
           <Icon name="chevron-down" size={14} style={{ transform: showMoreOptions ? 'rotate(180deg)' : undefined }} />
         </button>
 
@@ -1214,6 +1587,7 @@ export function PeachLibraryTab({
                     targetDirtyRef.current = true
                     sourceInputRef.current = val
                     setSourceInput(val)
+                    clearPreviewState()
                   }}
                   onBlur={() => {
                     if (sourceInputRef.current !== (latestChoiceRef.current.source || '')) {
@@ -1244,6 +1618,7 @@ export function PeachLibraryTab({
                   targetDirtyRef.current = true
                   folderInputRef.current = val
                   setFolderInput(val)
+                  clearPreviewState()
                 }}
                 onBlur={() => {
                   if (folderInputRef.current !== (latestChoiceRef.current.folder_name || '')) {
@@ -1259,18 +1634,73 @@ export function PeachLibraryTab({
                 }}
               />
             </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
+              <span className="muted">目标同名文件处理</span>
+              <select
+                className="field"
+                value={conflictPolicy}
+                onChange={(e) => {
+                  setConflictPolicy(e.target.value as PeachInboxConflictPolicy)
+                  clearPreviewState()
+                }}
+              >
+                <option value="skip">整组跳过（默认，不覆盖）</option>
+                <option value="rename">整组改名保留</option>
+              </select>
+            </label>
+
+            <label className="check-line" style={{ fontSize: 12.5 }}>
+              <input
+                type="checkbox"
+                className="rowcheck"
+                checked={allowConflicts}
+                onChange={(e) => {
+                  setAllowConflicts(e.target.checked)
+                  clearPreviewState()
+                }}
+              />
+              一并处理冲突项（不移动共用配套文件）
+            </label>
+
+            <label className="check-line" style={{ fontSize: 12.5 }}>
+              <input
+                type="checkbox"
+                className="rowcheck"
+                checked={excludeCopy}
+                onChange={(e) => {
+                  setExcludeCopy(e.target.checked)
+                  clearPreviewState()
+                }}
+              />
+              排除跨卷复制项（仅同卷快速移动）
+            </label>
           </div>
         )}
+      </div>
+
+      <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+        同名文件默认跳过，保留原文件。
       </div>
 
       <button
         type="button"
         className="btn btn--primary"
-        style={{ width: '100%', justifyContent: 'center', whiteSpace: 'normal', height: 'auto', minHeight: 40, padding: '8px 12px', textAlign: 'center' }}
-        disabled
+        style={{ width: '100%', justifyContent: 'center' }}
+        disabled={Boolean(previewDisabledReason)}
+        aria-busy={savingDraft || loadingPreview}
+        title={previewDisabledReason || undefined}
+        onClick={() => void handlePreview()}
       >
-        移动执行将在 P0-B 开放（当前只读复查）
+        {loadingPreview ? '生成预览中…' : `预览调整 ${counts.selected} 部`}
+        {!loadingPreview && <Icon name="arrow-right" size={15} />}
       </button>
+
+      {previewDisabledReason && !loadingPreview && (
+        <div className="muted" style={{ fontSize: 12 }}>
+          {previewDisabledReason}
+        </div>
+      )}
 
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
         <button
@@ -1304,7 +1734,7 @@ export function PeachLibraryTab({
             <span className="num">{counts.total}</span> 部（01: <span className="num">{counts.in_01}</span> / 02: <span className="num">{counts.in_02}</span> / 03: <span className="num">{counts.in_03}</span>）
             · {formatTime(data?.updated_at)}
             {' · '}
-            <span className="badge badge--planned" style={{ height: 22, padding: '0 8px', fontSize: 11 }}>只读复查 · P0-A</span>
+            <span className="badge badge--planned" style={{ height: 22, padding: '0 8px', fontSize: 11 }}>预览后执行 · P0-B</span>
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', position: 'relative' }}>
@@ -1385,6 +1815,70 @@ export function PeachLibraryTab({
           )}
         </div>
       </div>
+
+      {/* 最近一次库内整理执行结果提示卡 */}
+      {lastExecuteResult && (() => {
+        const res = lastExecuteResult.result || {}
+        const undoLogName = String(res.undo_log_name || res.batch_name || res.log_name || '')
+        const okCount = Number(res.succeeded_groups ?? res.succeeded_videos ?? res.moved_videos ?? 0)
+        const movedFiles = Number(res.moved ?? 0)
+        const skipCount = Number(res.skipped_groups ?? res.skipped_videos ?? res.skipped ?? 0)
+        const failCount = Number(res.failed_groups ?? res.failed_videos ?? res.failed ?? 0)
+        const errList = Array.isArray(res.errors) ? res.errors : []
+        const hasWarn = Boolean(res.stopped_early) || failCount > 0
+        return (
+          <section
+            className="card"
+            role="status"
+            style={{
+              padding: '12px 14px',
+              borderColor: hasWarn ? 'var(--warning-border)' : 'var(--success)',
+              background: hasWarn ? 'var(--warning-soft)' : 'var(--success-soft)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <div style={{ fontWeight: 600, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <Icon name="check-circle" size={16} />
+                <span>库内整理执行完成</span>
+                {res.stopped_early && <span className="badge badge--retrying">已安全停止</span>}
+                {undoLogName && (
+                  <span className="mono muted" style={{ fontSize: 12, fontWeight: 400 }}>
+                    回滚日志：{safeBatchName(undoLogName, privacyMode)}
+                  </span>
+                )}
+              </div>
+              {onDismissExecuteResult && (
+                <button type="button" className="btn btn--ghost btn--sm" onClick={onDismissExecuteResult} aria-label="关闭执行结果">
+                  <Icon name="x" size={14} />
+                </button>
+              )}
+            </div>
+            <div style={{ fontSize: 13 }}>
+              成功 <b className="num">{okCount}</b> 组{movedFiles > 0 ? `（${movedFiles} 个文件）` : ''} · 跳过 <b className="num">{skipCount}</b> 组 · 失败 <b className="num">{failCount}</b> 组
+              {errList.length > 0 && (
+                <span style={{ color: 'var(--danger)', marginLeft: 8 }}>
+                  {privacyMode ? `（含 ${errList.length} 条错误，隐私模式已隐藏详情）` : `（${String(errList[0])}）`}
+                </span>
+              )}
+            </div>
+            {onNavigateTab && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button type="button" className="btn btn--primary btn--sm" onClick={() => onNavigateTab('maintenance')}>
+                  <Icon name="external" size={14} />
+                  到 Peach 更新媒体库 / 馆藏核对
+                </button>
+                <button type="button" className="btn btn--sm" onClick={() => onNavigateTab('undo')}>
+                  <Icon name="history" size={14} />
+                  查看操作记录
+                </button>
+              </div>
+            )}
+          </section>
+        )
+      })()}
 
       {/* 一键入口横幅 */}
       {hasSnapshot && (
@@ -2193,6 +2687,73 @@ export function PeachLibraryTab({
                               <Icon name="edit" size={13} /> 备注
                             </button>
                           </div>
+
+                          {it.code_status !== 'reliable' && (it.override?.category === '01_可刮削影视' || (!it.override && draft.target_choice.category === '01_可刮削影视')) && (
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 8,
+                                flexWrap: 'wrap',
+                                paddingTop: 6,
+                                marginTop: 2,
+                                borderTop: '1px dashed var(--line-soft)',
+                                fontSize: 12,
+                              }}
+                            >
+                              <span style={{ color: 'var(--warning)', fontWeight: 500 }}>
+                                {it.override?.manual_code
+                                  ? (privacyMode ? '已人工确认番号' : `已人工确认番号：${it.override.manual_code}`)
+                                  : it.override?.confirm_no_code
+                                    ? '已确认无番号仍归入 01'
+                                    : '无可靠番号，归入 01 需逐片确认：'}
+                              </span>
+                              <input
+                                className="field mono"
+                                type={privacyMode && !revealDraftInputs ? 'password' : 'text'}
+                                autoComplete="off"
+                                placeholder="填写番号，如 MIDA-849"
+                                aria-label="填写番号"
+                                value={manualCodeDrafts[it.item_id] ?? (it.override?.manual_code || '')}
+                                onChange={(e) => {
+                                  const val = e.target.value
+                                  setManualCodeDrafts((prev) => ({ ...prev, [it.item_id]: val }))
+                                }}
+                                style={{ width: 170, height: 30, fontSize: 12, padding: '0 8px' }}
+                              />
+                              {privacyMode && (
+                                <button
+                                  type="button"
+                                  className="btn btn--ghost btn--sm"
+                                  style={{ height: 30, padding: '0 8px', fontSize: 11.5 }}
+                                  onClick={() => setRevealDraftInputs((v) => !v)}
+                                >
+                                  {revealDraftInputs ? '隐藏' : '显示'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn--sm"
+                                disabled={savingDraft || !(manualCodeDrafts[it.item_id] ?? (it.override?.manual_code || '')).trim()}
+                                onClick={() => {
+                                  const codeVal = (manualCodeDrafts[it.item_id] ?? (it.override?.manual_code || '')).trim()
+                                  void updateItemScrapableConfirm(it, { manual_code: codeVal })
+                                }}
+                              >
+                                确认番号
+                              </button>
+                              <label className="check-line" style={{ fontSize: 12 }}>
+                                <input
+                                  type="checkbox"
+                                  className="rowcheck"
+                                  disabled={savingDraft}
+                                  checked={Boolean(it.override?.confirm_no_code)}
+                                  onChange={(e) => void updateItemScrapableConfirm(it, { confirm_no_code: e.target.checked })}
+                                />
+                                确认无番号仍归入 01
+                              </label>
+                            </div>
+                          )}
                         </div>
                       )
                     })}
@@ -2267,7 +2828,9 @@ export function PeachLibraryTab({
             )}
           </div>
           <div className="muted" style={{ fontSize: 12 }}>
-            {targetCategory ? `${categoryShortLabel(targetCategory)} · 只读草稿` : '请选择去向（只读）'}
+            {targetCategory
+              ? `${categoryShortLabel(targetCategory)} · 可预览调整`
+              : (allSelectedOverridden ? '已逐片覆盖 · 可预览' : '请选择去向')}
           </div>
         </div>
         <button
@@ -2276,7 +2839,7 @@ export function PeachLibraryTab({
           className="btn btn--primary"
           onClick={() => setShowTargetSheet(true)}
         >
-          目标草稿 <Icon name="arrow-right" size={15} />
+          调整去向 <Icon name="arrow-right" size={15} />
         </button>
       </div>
 
@@ -2284,7 +2847,7 @@ export function PeachLibraryTab({
       <ConfirmDialog
         open={showTargetSheet}
         variant="sheet"
-        title="整理去向（只读草稿）"
+        title="调整去向与预览"
         onClose={() => setShowTargetSheet(false)}
         returnFocusRef={mobileTargetBtnRef}
       >
@@ -2406,6 +2969,376 @@ export function PeachLibraryTab({
         <div className="muted" style={{ fontSize: 13 }}>
           日常建议优先使用「检查变化」（增量扫描，复用未变更文件的缓存结果）。
         </div>
+      </ConfirmDialog>
+
+      {/* 移动预览确认弹窗（分页全量 + 目标分组 + 范围二次确认） */}
+      <ConfirmDialog
+        open={Boolean(previewResult)}
+        title={`确认移动 ${previewResult?.planned_video_count ?? 0} 部视频`}
+        subtitle={
+          previewResult
+            ? (() => {
+                const breakdown = formatCategoryBreakdown(previewResult.category_counts)
+                return `移动 ${previewResult.planned_video_count} 部${breakdown ? `（${breakdown}）` : ''} · 留在原处 ${previewResult.kept_count} · 暂缓 ${previewResult.deferred_count}`
+              })()
+            : undefined
+        }
+        maxWidth={900}
+        onClose={() => clearPreviewState()}
+        returnFocusRef={previewTriggerRef}
+        footer={
+          previewResult ? (
+            <>
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                {previewResult.conflict_policy === 'rename' ? '同名整组改名保留' : '同名默认跳过'}
+                {previewResult.exclude_copy ? ' · 已排除跨卷复制' : ''}
+                {' · '}执行后可在「操作记录」整批回滚
+              </span>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button type="button" className="btn btn--sm" onClick={() => clearPreviewState()}>
+                  返回调整
+                </button>
+                <button
+                  ref={confirmExecuteBtnRef}
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  disabled={
+                    executing
+                    || savingDraft
+                    || busy
+                    || !previewResult.execution_enabled
+                    || previewResult.planned_video_count <= 0
+                    || (previewResult.requires_scope_confirm && !scopeConfirmed)
+                  }
+                  onClick={() => void handleExecute()}
+                >
+                  {executing ? '提交中…' : `确认移动 ${previewResult.planned_video_count} 部`}
+                </button>
+              </div>
+            </>
+          ) : null
+        }
+      >
+        {previewResult && (() => {
+          const breakdown = formatCategoryBreakdown(previewResult.category_counts)
+          const hasConflictBar = previewResult.conflict_count > 0 || previewResult.missing_code_01_count > 0
+          const derivedReviewCount = Math.max(
+            0,
+            previewResult.video_count
+              - previewResult.planned_video_count
+              - previewResult.skipped_video_count
+              - previewResult.noop_video_count,
+          )
+          const pendingReviewCount = derivedReviewCount > 0
+            ? derivedReviewCount
+            : Math.max(previewResult.conflict_count, previewResult.missing_code_01_count)
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {/* §1.4 顶部汇总与细项计数 */}
+              <div className="card" style={{ padding: '12px 14px', background: 'var(--surface-2)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ fontSize: 14, fontWeight: 700 }}>
+                  移动 <span className="num">{previewResult.planned_video_count}</span> 部
+                  {breakdown ? `（${breakdown}）` : ''}
+                  {' · '}留在原处 <span className="num">{previewResult.kept_count}</span>
+                  {' · '}暂缓 <span className="num">{previewResult.deferred_count}</span>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 14px', fontSize: 12.5, color: 'var(--text-muted)' }}>
+                  <span>配套文件 <b className="num">{previewResult.companion_count}</b></span>
+                  <span>重名/跳过 <b className="num">{previewResult.skipped_video_count}</b></span>
+                  <span>无番号拦截 <b className="num">{previewResult.missing_code_01_count}</b></span>
+                  <span>无需移动 <b className="num">{previewResult.noop_video_count}</b></span>
+                  <span>已排除 <b className="num">{previewResult.excluded_count}</b></span>
+                  <span>同卷快移 <b className="num">{previewResult.fast_videos}</b></span>
+                  <span>
+                    跨卷复制 <b className="num">{previewResult.copy_videos}</b>
+                    {previewResult.copy_bytes > 0 ? `（${previewResult.copy_files} 文件 / ${formatSize(previewResult.copy_bytes)}）` : ''}
+                  </span>
+                </div>
+              </div>
+
+              {/* 跨卷复制提醒与一键排除 */}
+              {(previewResult.copy_videos > 0 || previewResult.copy_files > 0) && (
+                <div className="lib-warn-callout" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <span>
+                    跨卷移动提醒：预计复制 <b className="num">{previewResult.copy_videos}</b> 部（{previewResult.copy_files} 个文件，共 {formatSize(previewResult.copy_bytes)}），耗时可能较长。
+                  </span>
+                  {!previewResult.exclude_copy && (
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      disabled={loadingPreview || executing}
+                      onClick={() => {
+                        setExcludeCopy(true)
+                        void handlePreview({ exclude_copy: true, preserveTrigger: true })
+                      }}
+                    >
+                      一键排除跨卷复制
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* 冲突 / 无番号拦截提示条 */}
+              {hasConflictBar && (
+                <div
+                  className="card"
+                  style={{
+                    padding: '10px 12px',
+                    borderColor: 'var(--warning-border)',
+                    background: 'var(--warning-soft)',
+                    color: 'var(--warning)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    fontSize: 13,
+                  }}
+                >
+                  <div>
+                    <b>
+                      已选 {previewResult.video_count} · 可移动 {previewResult.planned_video_count} · 待核对 {pendingReviewCount}
+                    </b>
+                    <span style={{ fontSize: 12, marginLeft: 8 }}>
+                      （冲突 {previewResult.conflict_count}，无番号拦截 {previewResult.missing_code_01_count}）
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      disabled={loadingPreviewRows}
+                      onClick={() => {
+                        void loadPreviewPage(previewResult.preview_id, 0, 'conflict')
+                        previewListRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+                      }}
+                    >
+                      查看待核对
+                    </button>
+                    {previewResult.planned_video_count > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn--primary btn--sm"
+                        disabled={executing || busy || !previewResult.execution_enabled}
+                        onClick={() => {
+                          if (previewResult.requires_scope_confirm && !scopeConfirmed) {
+                            setOnlyPlannedHint(true)
+                            scopeConfirmRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                            return
+                          }
+                          setOnlyPlannedHint(true)
+                          confirmExecuteBtnRef.current?.focus()
+                        }}
+                      >
+                        只处理其余 {previewResult.planned_video_count} 部
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {onlyPlannedHint && (
+                <div className="card" style={{ padding: '8px 12px', fontSize: 12.5, background: 'var(--primary-soft)', borderColor: 'var(--primary)' }}>
+                  待核对项将原位保留。
+                  {previewResult.requires_scope_confirm && !scopeConfirmed
+                    ? '请先勾选下方「我已核对涉及批次与移动数量」，再点击右下角「确认移动」。'
+                    : `请核对无误后点击右下角「确认移动 ${previewResult.planned_video_count} 部」。`}
+                </div>
+              )}
+
+              {/* 目标分组概览 */}
+              {previewResult.target_groups && previewResult.target_groups.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>目标分组概览（{previewResult.target_groups.length}）</div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 8 }}>
+                    {previewResult.target_groups.map((tg, idx) => (
+                      <div key={`${tg.category}-${tg.target_dir}-${idx}`} className="card" style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="badge badge--planned" style={{ height: 22, padding: '0 8px', fontSize: 11 }}>
+                            {categoryTinyLabel(tg.category)} {categoryMoveLabel(tg.category)}
+                          </span>
+                          <span className="num" style={{ fontSize: 12.5, fontWeight: 600 }}>{tg.count} 部</span>
+                          <span className="muted num" style={{ fontSize: 12 }}>/ {tg.companion_count} 配套</span>
+                          {tg.copy_videos > 0 && (
+                            <span className="badge badge--retrying" style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}>
+                              跨卷 {tg.copy_videos}（{formatSize(tg.copy_bytes)}）
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 12.5 }}>
+                          <PathText value={tg.target_dir} privacyMode={privacyMode} />
+                        </div>
+                        {tg.samples && tg.samples.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, borderTop: '1px dashed var(--line-soft)', paddingTop: 6, fontSize: 11.5 }}>
+                            {tg.samples.slice(0, 3).map((s) => (
+                              <div key={s.item_id} style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                                  <PathText label="从" value={parentDirFromRel(s.src_rel)} privacyMode={privacyMode} />
+                                  {s.renamed && <span className="badge badge--retrying" style={{ height: 18, padding: '0 5px', fontSize: 10 }}>改名</span>}
+                                  {s.move_mode === 'copy' && <span className="badge badge--conflict" style={{ height: 18, padding: '0 5px', fontSize: 10 }}>跨卷</span>}
+                                </div>
+                                <PathText
+                                  label="到"
+                                  value={s.renamed || fileNameFromRel(s.src_rel) !== fileNameFromRel(s.dst_rel) ? s.dst_rel : parentDirFromRel(s.dst_rel)}
+                                  privacyMode={privacyMode}
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 跨批次或 >100 部范围二次确认 */}
+              {previewResult.requires_scope_confirm && (
+                <div
+                  ref={scopeConfirmRef}
+                  className="lib-warn-callout"
+                  role="alert"
+                  style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+                >
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>需要额外核对操作范围</div>
+                  <div style={{ fontSize: 12.5 }}>
+                    {previewResult.scope_confirm_reason || '本次调整涉及多个历史批次或超过 100 部影片，请核对后再执行。'}
+                  </div>
+                  {previewResult.source_batches && previewResult.source_batches.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, fontSize: 11.5 }}>
+                      <span className="muted">涉及批次：</span>
+                      {previewResult.source_batches.map((b) => (
+                        <span key={b} className="badge badge--queued mono" style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}>
+                          {safeBatchName(b, privacyMode)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <label className="check-line" style={{ fontSize: 13, fontWeight: 600 }}>
+                    <input
+                      type="checkbox"
+                      className="rowcheck"
+                      checked={scopeConfirmed}
+                      onChange={(e) => setScopeConfirmed(e.target.checked)}
+                    />
+                    我已核对涉及批次与移动数量
+                  </label>
+                </div>
+              )}
+
+              {/* 全量分页明细 */}
+              <div ref={previewListRef} style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                {PREVIEW_STATUS_TABS.map((pt) => (
+                  <button
+                    key={pt.key || '__all'}
+                    type="button"
+                    className={previewStatusFilter === pt.key ? 'btn btn--primary btn--sm' : 'btn btn--ghost btn--sm'}
+                    disabled={loadingPreviewRows}
+                    onClick={() => void loadPreviewPage(previewResult.preview_id, 0, pt.key)}
+                  >
+                    {pt.label}
+                  </button>
+                ))}
+                <span className="muted num" style={{ fontSize: 12.5, marginLeft: 'auto' }}>
+                  {previewRowsTotal > 0
+                    ? `共 ${previewRowsTotal} 条 · ${previewRowsOffset + 1}–${Math.min(previewRowsOffset + PREVIEW_PAGE_SIZE, previewRowsTotal)}`
+                    : '0 条明细'}
+                </span>
+              </div>
+
+              {loadingPreviewRows && <div className="muted" style={{ fontSize: 13, padding: 8 }}>正在加载明细…</div>}
+              {!loadingPreviewRows && previewRows.length === 0 && (
+                <div className="muted" style={{ fontSize: 13, padding: 12, textAlign: 'center' }}>当前筛选下无明细项</div>
+              )}
+              {!loadingPreviewRows && previewRows.map((row) => {
+                const st = row.status || 'PLANNED'
+                const showDetail = !privacyMode || Boolean(revealedIds[row.item_id])
+                const badgeClass =
+                  st === 'PLANNED'
+                    ? (row.renamed ? 'badge badge--retrying' : 'badge badge--success')
+                    : st === 'REVIEW'
+                      ? 'badge badge--conflict'
+                      : st === 'NOOP'
+                        ? 'badge badge--queued'
+                        : 'badge badge--skipped'
+                const badgeText =
+                  st === 'PLANNED'
+                    ? (row.renamed ? '改名保留' : (row.move_mode === 'copy' ? '跨卷复制' : '快速移动'))
+                    : st === 'REVIEW'
+                      ? '待核对'
+                      : st === 'NOOP'
+                        ? '无需移动'
+                        : '跳过'
+                return (
+                  <div key={row.item_id} className="preview-row-card">
+                    <div className="preview-row-card__head">
+                      <span className="path-wrap" style={{ fontWeight: 600, flex: '1 1 180px' }}>
+                        {showDetail ? fileNameFromRel(row.src_rel) : MASK_TEXT}
+                      </span>
+                      <span className={badgeClass}>{badgeText}</span>
+                      {(row.src_category || row.category) && (
+                        <span className="badge badge--queued" style={{ height: 22, padding: '0 7px', fontSize: 11 }}>
+                          {row.src_category ? categoryTinyLabel(row.src_category) : '—'}→{row.category ? categoryTinyLabel(row.category) : '—'}
+                        </span>
+                      )}
+                      {row.override_applied && <span className="badge badge--planned">单片覆盖</span>}
+                      {!showDetail && (
+                        <button type="button" className="btn btn--ghost btn--sm" onClick={() => revealItem(row.item_id)}>
+                          显示详情
+                        </button>
+                      )}
+                      {st !== 'NOOP' && (
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          disabled={savingDraft || loadingPreview || executing}
+                          onClick={() => void handleExcludeAndRepreview(row.item_id)}
+                        >
+                          排除并重预览
+                        </button>
+                      )}
+                    </div>
+                    <div className="preview-row-card__paths">
+                      <PathText label="从" value={parentDirFromRel(row.src_rel)} privacyMode={!showDetail} />
+                      <PathText
+                        label="到"
+                        value={row.renamed || fileNameFromRel(row.src_rel) !== fileNameFromRel(row.dst_rel) ? row.dst_rel : parentDirFromRel(row.dst_rel)}
+                        privacyMode={!showDetail}
+                      />
+                    </div>
+                    <div className="muted" style={{ fontSize: 12.5 }}>
+                      {showDetail ? row.reason : safePreviewReason(row)}
+                      {row.companions.length > 0 && <> · 配套文件 {row.companions.length}</>}
+                      {row.shared_companions.length > 0 && <> · 共用配套 {row.shared_companions.length}（不移动）</>}
+                      {row.is_conflict && showDetail && row.conflict_reason && <> · 冲突：{row.conflict_reason}</>}
+                    </div>
+                  </div>
+                )
+              })}
+
+              {previewRowsTotal > PREVIEW_PAGE_SIZE && (
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={loadingPreviewRows || previewRowsOffset <= 0}
+                    onClick={() => void loadPreviewPage(previewResult.preview_id, Math.max(0, previewRowsOffset - PREVIEW_PAGE_SIZE), previewStatusFilter)}
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={loadingPreviewRows || previewRowsOffset + PREVIEW_PAGE_SIZE >= previewRowsTotal}
+                    onClick={() => void loadPreviewPage(previewResult.preview_id, previewRowsOffset + PREVIEW_PAGE_SIZE, previewStatusFilter)}
+                  >
+                    下一页
+                  </button>
+                </div>
+              )}
+            </div>
+          )
+        })()}
       </ConfirmDialog>
 
       {/* 视频只读预览弹窗 */}
