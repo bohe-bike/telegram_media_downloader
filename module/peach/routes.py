@@ -23,6 +23,7 @@ ACTION_BOOL_FIELDS: Tuple[str, ...] = (
     "create_missing_nfo",
     "backup_nfo",
     "force_recheck",
+    "force_full",
     "review_codes",
 )
 
@@ -33,6 +34,7 @@ SCAN_ACTION_METHODS: Dict[str, str] = {
     "cleanup": "clean_media",
     "inbox": "scan_inbox",
     "inbox-execute": "execute_inbox",
+    "library": "scan_library",
 }
 
 _auth_checker: Optional[Callable[[], bool]] = None
@@ -146,6 +148,8 @@ def dispatch_scan_action(svc: PeachService, kind: str, body: Any) -> Tuple[Dict[
         raise ValueError(f"未知任务类型: {kind}")
     if kind == "maintenance" and validated.get("execute"):
         return {"error": "维护检查仅支持只读核对，请在 Peach 内确认清理"}, 400
+    if kind == "library" and validated.get("execute"):
+        return {"error": "库内扫描仅支持只读清单核对"}, 400
 
     action = getattr(svc, method_name)
     if validated.get("background") is True:
@@ -202,7 +206,12 @@ if HAS_FLASK:
 
     @peach_bp.after_request
     def _peach_after_request(response: Any) -> Any:
-        response.headers["Cache-Control"] = "no-store"
+        if not (
+            "Cache-Control" in response.headers
+            and "/library/items/" in request.path
+            and request.path.endswith("/thumbnail")
+        ):
+            response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
@@ -476,6 +485,118 @@ if HAS_FLASK:
         payload_body["execute"] = True
         payload, code = dispatch_scan_action(svc, "inbox-execute", payload_body)
         return jsonify(payload), code
+
+    @peach_bp.route("/library/scan", methods=["POST"])
+    @_json_errors
+    def library_scan() -> Any:
+        body = _read_json_body()
+        if "background" not in body:
+            body["background"] = True
+        elif not isinstance(body["background"], bool):
+            raise ValueError("background 应为布尔值")
+        payload, code = dispatch_scan_action(get_service(), "library", body)
+        return jsonify(payload), code
+
+    @peach_bp.route("/library/batches", methods=["GET"])
+    @_json_errors
+    def library_batches() -> Any:
+        return jsonify(get_service().get_library_batches())
+
+    @peach_bp.route("/library/groups", methods=["GET"])
+    @_json_errors
+    def library_groups() -> Any:
+        offset, limit = parse_pagination_args(
+            request.args.get("offset"),
+            request.args.get("limit") or "50",
+        )
+        try:
+            sample_seed = max(0, int(request.args.get("sample_seed", "0") or 0))
+        except ValueError:
+            sample_seed = 0
+        return jsonify(
+            get_service().get_library_groups(
+                view=request.args.get("view", "dir"),
+                category=request.args.get("category", ""),
+                dir_filter=request.args.get("dir", ""),
+                batch_filter=request.args.get("batch", ""),
+                review_status=request.args.get("review_status", ""),
+                code_status=request.args.get("code_status", ""),
+                manual=request.args.get("manual", ""),
+                preset=request.args.get("preset", ""),
+                sample_seed=sample_seed,
+                offset=offset,
+                limit=limit,
+            )
+        )
+
+    @peach_bp.route("/library/items", methods=["GET"])
+    @_json_errors
+    def library_items() -> Any:
+        offset, limit = parse_pagination_args(
+            request.args.get("offset"),
+            request.args.get("limit") or "50",
+        )
+        return jsonify(
+            get_service().get_library_items(
+                view=request.args.get("view", "dir"),
+                category=request.args.get("category", ""),
+                dir_filter=request.args.get("dir", ""),
+                batch_filter=request.args.get("batch", ""),
+                review_status=request.args.get("review_status", ""),
+                code_status=request.args.get("code_status", ""),
+                manual=request.args.get("manual", ""),
+                preset=request.args.get("preset", ""),
+                group_key=request.args.get("group_key", ""),
+                offset=offset,
+                limit=limit,
+            )
+        )
+
+    @peach_bp.route("/library/items/<item_id>/thumbnail", methods=["GET"])
+    @_json_errors
+    def library_item_thumbnail(item_id: str) -> Any:
+        if not _valid_inbox_id(item_id):
+            return jsonify({"error": "非法条目 ID"}), 400
+        try:
+            slot = max(0, min(int(request.args.get("slot", "0") or 0), 2))
+        except ValueError:
+            slot = 0
+        thumb = get_service().get_library_item_thumbnail(item_id, slot=slot)
+        if thumb is None:
+            return jsonify({"error": "无法生成缩略图"}), 404
+        resp = Response(thumb[0], mimetype=thumb[1])
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "private, max-age=3600"
+        return resp
+
+    @peach_bp.route("/library/items/<item_id>/preview", methods=["GET"])
+    @_json_errors
+    def library_item_preview(item_id: str) -> Any:
+        if not _valid_inbox_id(item_id):
+            return jsonify({"error": "非法条目 ID"}), 400
+        file_path = get_service().get_library_item_video_path(item_id)
+        return send_file(str(file_path), conditional=True)
+
+    @peach_bp.route("/library/draft", methods=["POST"])
+    @_json_errors
+    def library_draft() -> Any:
+        return jsonify(get_service().save_library_draft(_read_json_body()))
+
+    @peach_bp.route("/library/decisions", methods=["POST"])
+    @_json_errors
+    def library_decisions() -> Any:
+        body = _read_json_body()
+        payload: Dict[str, Any] = {
+            "action": "set_decision",
+            "item_ids": body.get("item_ids"),
+            "decision": body.get("decision", ""),
+            "note": body.get("note", ""),
+        }
+        if "version" in body:
+            payload["version"] = body["version"]
+        if "revision" in body:
+            payload["revision"] = body["revision"]
+        return jsonify(get_service().save_library_draft(payload))
 else:  # pragma: no cover - 无 Flask 环境
     peach_bp = None  # type: ignore[assignment]
 

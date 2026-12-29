@@ -48,6 +48,18 @@ from .inbox import (
     scan_inbox as run_inbox_scan,
     suggest_target_rel_path,
 )
+from .library import (
+    LIBRARY_CATEGORIES,
+    LIBRARY_VALID_REVIEW_STATUSES,
+    LIBRARY_VALID_VIEWS,
+    build_library_groups_payload,
+    extract_library_thumbnail,
+    filter_library_items,
+    group_key_for_library_item,
+    resolve_library_group_item_ids,
+    resolve_library_item_file,
+    scan_library as run_library_scan,
+)
 from .maintenance import inspect_library, peach_base_url, read_cache_report
 from .tag_cleaner import (
     load_rules,
@@ -312,6 +324,7 @@ class PeachService:
             "cleanup": self.clean_media,
             "inbox": self.scan_inbox,
             "inbox-execute": self.execute_inbox,
+            "library": self.scan_library,
         }
         self._initialized = True
 
@@ -1611,6 +1624,17 @@ class PeachService:
             "read_only": True,
         }
 
+    @staticmethod
+    def _decorate_inbox_draft(draft: Dict[str, Any]) -> Dict[str, Any]:
+        safe = {k: v for k, v in draft.items() if k != "history"}
+        tc = safe.get("target_choice") if isinstance(safe.get("target_choice"), dict) else {}
+        cat = str(tc.get("category") or "").strip()
+        confirmed = bool(tc.get("confirmed", False)) and bool(cat)
+        safe["target_choice"] = {**tc, "category": cat, "confirmed": confirmed}
+        safe["needs_target_confirm"] = not confirmed
+        safe["can_undo"] = bool(draft.get("history"))
+        return safe
+
     def get_inbox_groups(
         self,
         *,
@@ -1621,8 +1645,7 @@ class PeachService:
     ) -> Dict[str, Any]:
         version, updated_at, stats, items = self.task_store.load_inbox_snapshot()
         draft = self.task_store.get_inbox_draft()
-        safe_draft = {k: v for k, v in draft.items() if k != "history"}
-        safe_draft["can_undo"] = bool(draft.get("history"))
+        safe_draft = self._decorate_inbox_draft(draft)
         return build_inbox_groups_payload(
             items,
             view=view,
@@ -1727,14 +1750,14 @@ class PeachService:
 
         if body.get("action") == "undo":
             if not history:
-                safe = {k: v for k, v in current.items() if k != "history"}
+                safe = self._decorate_inbox_draft(current)
                 safe["can_undo"] = False
                 return {"ok": True, "undone": False, "draft": safe}
             prev = history.pop()
             prev["history"] = history
             saved = self.task_store.save_inbox_draft(prev)
             self.task_store.mark_stale(["inbox"])
-            safe = {k: v for k, v in saved.items() if k != "history"}
+            safe = self._decorate_inbox_draft(saved)
             safe["can_undo"] = bool(history)
             return {"ok": True, "undone": True, "draft": safe}
 
@@ -1752,12 +1775,29 @@ class PeachService:
         dir_filter = "" if raw_dir_filter in ("", "all") else raw_dir_filter
         status_filter = str(body.get("status_filter") or "").strip()
 
-        def _clean_choice(raw_choice: Any, fallback: Dict[str, Any]) -> Dict[str, Any]:
+        def _clean_choice(
+            raw_choice: Any,
+            fallback: Dict[str, Any],
+            *,
+            explicit: bool = False,
+            allow_empty_category: bool = False,
+        ) -> Dict[str, Any]:
             if not isinstance(raw_choice, dict):
-                return dict(fallback)
-            cat = str(raw_choice.get("category") or fallback.get("category") or "02_素人_社媒").strip()
-            if cat not in VIDEO_CATEGORIES:
-                raise ValueError(f"不支持的目标大类: {cat}")
+                out = dict(fallback)
+                if allow_empty_category:
+                    out_cat = str(out.get("category") or "").strip()
+                    out["category"] = out_cat
+                    out["confirmed"] = bool(out.get("confirmed", False)) and bool(out_cat)
+                return out
+            if "category" in raw_choice:
+                cat = str(raw_choice.get("category") or "").strip()
+            else:
+                cat = str(fallback.get("category") or ("" if allow_empty_category else "02_素人_社媒")).strip()
+            if cat:
+                if cat not in VIDEO_CATEGORIES:
+                    raise ValueError(f"不支持的目标大类: {cat}")
+            elif not allow_empty_category:
+                raise ValueError("目标大类不能为空")
             mode = str(raw_choice.get("mode") or fallback.get("mode") or "keep_collection").strip()
             if mode not in VALID_TARGET_MODES:
                 raise ValueError(f"不支持的归档模式: {mode}")
@@ -1766,15 +1806,25 @@ class PeachService:
                 raise ValueError(f"不支持的动漫/3D 子类: {sub}")
             for text_key in ("source", "folder_name"):
                 val = str(raw_choice.get(text_key) or "").strip()
-                if val.startswith(("/", "\\")) or ".." in val or ":" in val:
+                if "\x00" in val or val.startswith(("/", "\\")) or "\\" in val or ".." in val or ":" in val:
                     raise ValueError(f"{text_key} 不能包含绝对路径或越界字符")
-            return {
+            cleaned: Dict[str, Any] = {
                 "category": cat,
                 "mode": mode,
                 "source": str(raw_choice.get("source") or "").strip()[:64],
                 "subcategory": sub,
                 "folder_name": str(raw_choice.get("folder_name") or "").strip()[:96],
             }
+            if allow_empty_category:
+                if "confirmed" in raw_choice:
+                    if not isinstance(raw_choice["confirmed"], bool):
+                        raise ValueError("confirmed 应为布尔值")
+                    cleaned["confirmed"] = bool(raw_choice["confirmed"]) and bool(cat)
+                elif explicit:
+                    cleaned["confirmed"] = bool(cat)
+                else:
+                    cleaned["confirmed"] = bool(fallback.get("confirmed", False)) and bool(cat)
+            return cleaned
 
         snap_prev = {k: v for k, v in current.items() if k != "history"}
         history.append(snap_prev)
@@ -1900,11 +1950,19 @@ class PeachService:
                     continue
                 if raw_ov is None:
                     continue
-                clean_overrides[str(iid)] = _clean_choice(raw_ov, current.get("target_choice") or {})
+                clean_overrides[str(iid)] = _clean_choice(
+                    raw_ov,
+                    current.get("target_choice") or {},
+                    explicit=True,
+                    allow_empty_category=False,
+                )
 
+        has_explicit_target = "target_choice" in body
         new_choice = _clean_choice(
-            body.get("target_choice") if "target_choice" in body else current.get("target_choice"),
-            current.get("target_choice") or {"category": "02_素人_社媒", "mode": "split_by_account"},
+            body.get("target_choice") if has_explicit_target else current.get("target_choice"),
+            current.get("target_choice") or {"category": "", "mode": "split_by_account", "confirmed": False},
+            explicit=has_explicit_target,
+            allow_empty_category=True,
         )
         new_draft = {
             "version": int(body.get("version") or version or 0),
@@ -1918,7 +1976,7 @@ class PeachService:
         }
         saved = self.task_store.save_inbox_draft(new_draft)
         self.task_store.mark_stale(["inbox"])
-        safe = {k: v for k, v in saved.items() if k != "history"}
+        safe = self._decorate_inbox_draft(saved)
         safe["can_undo"] = bool(history)
         return {"ok": True, "draft": safe}
 
@@ -1933,6 +1991,10 @@ class PeachService:
         version, _, _, items = self.task_store.load_inbox_snapshot()
         draft = self.task_store.get_inbox_draft()
         draft_revision = int(draft.get("revision") or 0)
+        tc = draft.get("target_choice") if isinstance(draft.get("target_choice"), dict) else {}
+        tc_cat = str(tc.get("category") or "").strip()
+        if not tc_cat or not bool(tc.get("confirmed", False)):
+            raise ValueError("请先确认本批整理去向后再生成预览")
 
         _, summary, locked_entries = build_inbox_move_plans(
             target_dir,
@@ -1945,6 +2007,8 @@ class PeachService:
         all_preview_rows = summary.pop("_all_preview_rows", list(summary.get("items") or []))
         summary["version"] = version
         summary["draft_revision"] = draft_revision
+        summary["needs_target_confirm"] = False
+        summary["target_choice"] = {**tc, "category": tc_cat, "confirmed": True}
         options = {
             "view": safe_view,
             "conflict_policy": safe_policy,
@@ -2029,6 +2093,9 @@ class PeachService:
             raise PreviewChanged("待整理预览已过期或发生变化，请重新预览")
 
         current_draft = self.task_store.get_inbox_draft()
+        cur_tc = current_draft.get("target_choice") if isinstance(current_draft.get("target_choice"), dict) else {}
+        if not str(cur_tc.get("category") or "").strip() or not bool(cur_tc.get("confirmed", False)):
+            raise PreviewChanged("请先确认本批整理去向并重新生成预览后再执行")
         saved_rev = (saved.get("options") or {}).get("draft_revision")
         if saved_rev is None or int(current_draft.get("revision") or 0) != int(saved_rev):
             raise PreviewChanged("待整理草稿已变更，请重新生成预览后再执行")
@@ -2252,6 +2319,13 @@ class PeachService:
                 self.task_store.remove_inbox_items(moved_item_ids)
                 _, _, _, remaining_items = self.task_store.load_inbox_snapshot()
                 _prune_stale_inbox_draft(self.task_store, moved_set, remaining_items)
+            # 本批完成移动后重置目标确认标记，避免下一批静默沿用上一批去向
+            if moved > 0:
+                cur_draft = self.task_store.get_inbox_draft()
+                next_tc = dict(cur_draft.get("target_choice") or {})
+                next_tc["confirmed"] = False
+                cur_draft["target_choice"] = next_tc
+                self.task_store.save_inbox_draft(cur_draft)
 
             self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "inbox"])
             all_errors = verify_errors + exec_errors
@@ -2311,6 +2385,679 @@ class PeachService:
         return extract_inbox_thumbnail(
             file_path,
             self.data_dir / "inbox_thumbs",
+            dev=str(st.st_dev),
+            ino=str(st.st_ino),
+            size=int(st.st_size),
+            mtime_ns=int(st.st_mtime_ns),
+            slot=slot,
+        )
+
+    # ==================== 库内整理工作台（P0-A 只读复查） ====================
+
+    @staticmethod
+    def _decision_matches_item(item: Dict[str, Any], rec: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(rec, dict):
+            return False
+        dec = str(rec.get("decision") or "").strip()
+        if not dec:
+            return False
+        rec_dev = str(rec.get("dev") or "")
+        rec_ino = str(rec.get("ino") or "")
+        rec_size = int(rec.get("size") or 0)
+        rec_mtime = int(rec.get("mtime_ns") or 0)
+        if not (rec_dev or rec_ino or rec_size or rec_mtime):
+            return True
+        return (
+            rec_dev == str(item.get("dev") or "")
+            and rec_ino == str(item.get("ino") or "")
+            and rec_size == int(item.get("size") or 0)
+            and rec_mtime == int(item.get("mtime_ns") or 0)
+        )
+
+    def _attach_library_decisions(
+        self,
+        items: List[Dict[str, Any]],
+        decisions: Dict[str, Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for it in items:
+            iid = str(it.get("item_id") or "")
+            rec = decisions.get(iid) if decisions else None
+            if self._decision_matches_item(it, rec):
+                copy = dict(it)
+                copy["review_decision"] = str(rec.get("decision") or "")
+                copy["review_note"] = str(rec.get("note") or "")
+                out.append(copy)
+            elif it.get("review_decision") or it.get("review_note"):
+                copy = dict(it)
+                copy["review_decision"] = ""
+                copy["review_note"] = ""
+                out.append(copy)
+            else:
+                out.append(it)
+        return out
+
+    @staticmethod
+    def _decorate_library_draft(draft: Dict[str, Any]) -> Dict[str, Any]:
+        safe = {k: v for k, v in draft.items() if k != "history"}
+        tc = safe.get("target_choice") if isinstance(safe.get("target_choice"), dict) else {}
+        cat = str(tc.get("category") or "").strip()
+        confirmed = bool(tc.get("confirmed", False)) and bool(cat)
+        safe["target_choice"] = {
+            "category": cat,
+            "mode": str(tc.get("mode") or "keep_collection").strip() or "keep_collection",
+            "source": str(tc.get("source") or "").strip(),
+            "subcategory": str(tc.get("subcategory") or "").strip(),
+            "folder_name": str(tc.get("folder_name") or "").strip(),
+            "confirmed": confirmed,
+        }
+        safe["needs_target_confirm"] = not confirmed
+        safe["can_undo"] = bool(draft.get("history"))
+        return safe
+
+    @staticmethod
+    def _clean_library_choice(
+        raw_choice: Any,
+        fallback: Dict[str, Any],
+        *,
+        explicit: bool = False,
+        allow_empty_category: bool = True,
+    ) -> Dict[str, Any]:
+        if not isinstance(raw_choice, dict):
+            cat = str(fallback.get("category") or "").strip()
+            if cat and cat not in LIBRARY_CATEGORIES:
+                cat = ""
+            if not cat and not allow_empty_category:
+                raise ValueError("单片覆盖必须指定有效的目标大类")
+            cleaned = {
+                "category": cat,
+                "mode": str(fallback.get("mode") or "keep_collection").strip() or "keep_collection",
+                "source": str(fallback.get("source") or "").strip()[:64],
+                "subcategory": str(fallback.get("subcategory") or "").strip(),
+                "folder_name": str(fallback.get("folder_name") or "").strip()[:96],
+            }
+            if allow_empty_category:
+                cleaned["confirmed"] = bool(fallback.get("confirmed", False)) and bool(cat)
+            return cleaned
+        if "category" in raw_choice:
+            cat = str(raw_choice.get("category") or "").strip()
+        else:
+            cat = str(fallback.get("category") or "").strip()
+        if cat:
+            if cat not in LIBRARY_CATEGORIES:
+                raise ValueError(f"不支持的库内目标大类: {cat}")
+        elif not allow_empty_category:
+            raise ValueError("单片覆盖必须指定有效的目标大类")
+        mode = str(raw_choice.get("mode") or fallback.get("mode") or "keep_collection").strip()
+        if mode not in VALID_TARGET_MODES:
+            raise ValueError(f"不支持的归档模式: {mode}")
+        sub = str(raw_choice.get("subcategory") or "").strip()
+        if sub and sub not in VALID_ANIME_SUBCATEGORIES:
+            raise ValueError(f"不支持的动漫/3D 子类: {sub}")
+        for text_key in ("source", "folder_name"):
+            val = str(raw_choice.get(text_key) or "").strip()
+            if "\x00" in val or val.startswith(("/", "\\")) or "\\" in val or ".." in val or ":" in val:
+                raise ValueError(f"{text_key} 不能包含绝对路径或越界字符")
+        cleaned = {
+            "category": cat,
+            "mode": mode,
+            "source": str(raw_choice.get("source") or "").strip()[:64],
+            "subcategory": sub,
+            "folder_name": str(raw_choice.get("folder_name") or "").strip()[:96],
+        }
+        if allow_empty_category:
+            if "confirmed" in raw_choice:
+                if not isinstance(raw_choice["confirmed"], bool):
+                    raise ValueError("confirmed 应为布尔值")
+                cleaned["confirmed"] = bool(raw_choice["confirmed"]) and bool(cat)
+            elif explicit:
+                cleaned["confirmed"] = bool(cat)
+            else:
+                cleaned["confirmed"] = bool(fallback.get("confirmed", False)) and bool(cat)
+        return cleaned
+
+    @staticmethod
+    def _validate_library_filters(
+        *,
+        view: str = "dir",
+        category: str = "",
+        dir_filter: str = "",
+        batch_filter: str = "",
+        review_status: str = "",
+    ) -> Tuple[str, str, str, str, str]:
+        safe_view = str(view or "dir").strip()
+        if safe_view not in LIBRARY_VALID_VIEWS:
+            raise ValueError(f"不支持的库内分组视图: {safe_view}")
+        safe_cat = str(category or "").strip()
+        if safe_cat == "all":
+            safe_cat = ""
+        if safe_cat and safe_cat not in LIBRARY_CATEGORIES:
+            raise ValueError(f"不支持的库内大类筛选: {safe_cat}")
+        raw_dir = str(dir_filter or "").strip()
+        safe_dir = "" if raw_dir in ("", "all") else raw_dir
+        raw_batch = str(batch_filter or "").strip()
+        safe_batch = "" if raw_batch in ("", "all") else raw_batch
+        safe_review = str(review_status or "").strip()
+        if safe_review not in LIBRARY_VALID_REVIEW_STATUSES:
+            raise ValueError(f"不支持的复查状态筛选: {safe_review}")
+        return safe_view, safe_cat, safe_dir, safe_batch, safe_review
+
+    def scan_library(
+        self,
+        body: Dict[str, Any],
+        progress: ScanProgress | None = None,
+        *,
+        task_id: str = "",
+    ) -> Dict[str, Any]:
+        del task_id
+        progress = progress or ScanProgress()
+        target_dir = self._require_library_root()
+        force_full = bool((body or {}).get("force_full", False))
+
+        def _on_progress(info: Any = None, **kwargs: Any) -> None:
+            data = info if isinstance(info, dict) else kwargs
+            if isinstance(info, str) and "stage" not in data:
+                progress.stage = info
+            if "stage" in data and data["stage"] is not None:
+                progress.stage = str(data["stage"])
+            if "directories" in data and data["directories"] is not None:
+                progress.directories = int(data["directories"])
+            if "files" in data and data["files"] is not None:
+                progress.files = int(data["files"])
+            if "cache_hits" in data and data["cache_hits"] is not None:
+                progress.cache_hits = int(data["cache_hits"])
+            progress.bytes_read = 0
+
+        res = run_library_scan(
+            target_dir,
+            self.data_dir,
+            self.task_store,
+            force_full=force_full,
+            cancel_check=progress.is_cancelled,
+            progress_cb=_on_progress,
+        )
+        progress.bytes_read = 0
+        if res.get("cancelled"):
+            raise ScanCancelled()
+        stats = dict(res.get("stats") or {})
+        batch_count = int(res.get("batch_count") or 0)
+        self.record_log(
+            f"[库内整理扫描] 共 {stats.get('total_videos', 0)} 部视频，"
+            f"历史批次 {batch_count} 个（版本 {res.get('version', 0)}）"
+        )
+        return {
+            "cancelled": False,
+            "version": int(res.get("version") or 0),
+            "stats": stats,
+            "batch_count": batch_count,
+            "total": int(stats.get("total_videos") or 0),
+            "read_only": True,
+        }
+
+    def get_library_batches(self) -> Dict[str, Any]:
+        version, updated_at, _, _ = self.task_store.load_library_snapshot()
+        batches = list(self.task_store.load_library_batch_summaries() or [])
+        return {
+            "version": int(version or 0),
+            "updated_at": float(updated_at or 0.0),
+            "batches": batches,
+            "total": len(batches),
+            "read_only": True,
+        }
+
+    def get_library_groups(
+        self,
+        *,
+        view: str = "dir",
+        category: str = "",
+        dir_filter: str = "",
+        batch_filter: str = "",
+        review_status: str = "",
+        code_status: str = "",
+        manual: str = "",
+        preset: str = "",
+        sample_seed: int = 0,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        safe_view, safe_cat, safe_dir, safe_batch, safe_review = self._validate_library_filters(
+            view=view,
+            category=category,
+            dir_filter=dir_filter,
+            batch_filter=batch_filter,
+            review_status=review_status,
+        )
+        version, updated_at, stats, raw_items = self.task_store.load_library_snapshot()
+        batches = list(self.task_store.load_library_batch_summaries() or [])
+        draft = self.task_store.get_library_draft()
+        safe_draft = self._decorate_library_draft(draft)
+        decisions = self.task_store.get_library_review_decisions()
+        items = self._attach_library_decisions(raw_items, decisions)
+        payload = build_library_groups_payload(
+            items,
+            safe_draft,
+            batches,
+            version=version,
+            updated_at=updated_at,
+            stats=stats,
+            view=safe_view,
+            category=safe_cat,
+            dir_filter=safe_dir,
+            batch_filter=safe_batch,
+            review_status=safe_review,
+            code_status=str(code_status or "").strip(),
+            manual=str(manual or "").strip(),
+            preset=str(preset or "").strip(),
+            sample_seed=max(0, int(sample_seed or 0)),
+            offset=max(0, int(offset or 0)),
+            limit=max(1, min(int(limit or 50), 500)),
+        )
+        if isinstance(payload.get("draft"), dict):
+            payload["draft"]["can_undo"] = bool(safe_draft.get("can_undo"))
+            payload["draft"]["needs_target_confirm"] = bool(safe_draft.get("needs_target_confirm"))
+        return payload
+
+    def get_library_items(
+        self,
+        *,
+        view: str = "dir",
+        category: str = "",
+        dir_filter: str = "",
+        batch_filter: str = "",
+        review_status: str = "",
+        code_status: str = "",
+        manual: str = "",
+        preset: str = "",
+        group_key: str = "",
+        offset: int = 0,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        safe_view, safe_cat, safe_dir, safe_batch, safe_review = self._validate_library_filters(
+            view=view,
+            category=category,
+            dir_filter=dir_filter,
+            batch_filter=batch_filter,
+            review_status=review_status,
+        )
+        version, _, _, raw_items = self.task_store.load_library_snapshot()
+        draft = self.task_store.get_library_draft()
+        decisions = self.task_store.get_library_review_decisions()
+        items = self._attach_library_decisions(raw_items, decisions)
+        selected_set = {str(x) for x in (draft.get("selected_items") or []) if x}
+        excluded_set = {str(x) for x in (draft.get("excluded_items") or []) if x}
+        item_overrides = dict(draft.get("item_overrides") or {})
+
+        filtered = filter_library_items(
+            items,
+            category=safe_cat,
+            dir_filter=safe_dir,
+            batch_filter=safe_batch,
+            review_status=safe_review,
+            code_status=str(code_status or "").strip(),
+            manual=str(manual or "").strip(),
+            preset=str(preset or "").strip(),
+            selected_items=selected_set,
+            excluded_items=excluded_set,
+        )
+        target_group_key = str(group_key or "").strip()
+        matched: List[Dict[str, Any]] = []
+        for it in filtered:
+            iid = str(it["item_id"])
+            g_key, g_label, _ = group_key_for_library_item(it, safe_view)
+            if target_group_key and g_key != target_group_key:
+                continue
+            enriched = dict(it)
+            dec = str(it.get("review_decision") or "")
+            enriched["group_key"] = g_key
+            enriched["group_label"] = g_label
+            enriched["selected"] = iid in selected_set and iid not in excluded_set and dec not in ("keep", "defer")
+            enriched["excluded"] = iid in excluded_set
+            enriched["override"] = item_overrides.get(iid)
+            enriched["review_decision"] = dec
+            enriched["review_note"] = str(it.get("review_note") or "")
+            matched.append(enriched)
+
+        safe_offset = max(0, int(offset or 0))
+        safe_limit = max(1, min(int(limit or 50), 500))
+        total = len(matched)
+        page = matched[safe_offset : safe_offset + safe_limit]
+        return {
+            "version": int(version or 0),
+            "total": total,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "items": page,
+            "read_only": True,
+        }
+
+    def save_library_draft(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(body, dict):
+            raise ValueError("草稿请求体应为 JSON 对象")
+        current = self.task_store.get_library_draft()
+        history = list(current.get("history") or [])
+        version, _, _, raw_items = self.task_store.load_library_snapshot()
+        decisions = self.task_store.get_library_review_decisions()
+        items = self._attach_library_decisions(raw_items, decisions)
+        items_by_id = {str(it["item_id"]): it for it in items}
+        valid_ids = set(items_by_id.keys())
+
+        if body.get("version") is not None:
+            raw_ver = body.get("version")
+            if isinstance(raw_ver, bool):
+                raise ValueError("清单版本号无效")
+            try:
+                req_ver = int(raw_ver)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("清单版本号无效") from exc
+            if req_ver > 0 and version > 0 and req_ver != version:
+                raise PreviewChanged("库内清单已更新，请刷新后重新选择")
+
+        if body.get("revision") is not None:
+            raw_rev = body.get("revision")
+            if isinstance(raw_rev, bool):
+                raise ValueError("草稿修订号无效")
+            try:
+                req_rev = int(raw_rev)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("草稿修订号无效") from exc
+            cur_rev = int(current.get("revision") or 0)
+            if req_rev > 0 and req_rev != cur_rev:
+                raise PreviewChanged("草稿已被其他操作更新，请刷新后重试")
+
+        action = str(body.get("action") or "").strip()
+        if action == "undo":
+            if not history:
+                safe = self._decorate_library_draft(current)
+                safe["can_undo"] = False
+                return {"ok": True, "undone": False, "draft": safe, "read_only": True}
+            prev = history.pop()
+            prev["history"] = history
+            saved = self.task_store.save_library_draft(prev)
+            safe = self._decorate_library_draft(saved)
+            safe["can_undo"] = bool(history)
+            return {"ok": True, "undone": True, "draft": safe, "read_only": True}
+
+        def _sync_library_groups(
+            candidate_keys: List[str],
+            sel_items: Set[str],
+            excl_items: Set[str],
+        ) -> List[str]:
+            if not valid_ids:
+                return list(dict.fromkeys(candidate_keys))
+            kept: List[str] = []
+            for gk in dict.fromkeys(candidate_keys):
+                full_ids = resolve_library_group_item_ids(items, gk) - excl_items
+                if full_ids and full_ids.issubset(sel_items):
+                    kept.append(gk)
+            return kept
+
+        if action == "set_decision":
+            raw_ids = body.get("item_ids")
+            if not isinstance(raw_ids, (list, set, tuple)):
+                raise ValueError("item_ids 应为列表")
+            unique_ids = list(dict.fromkeys(str(x).strip() for x in raw_ids if str(x).strip()))
+            if not unique_ids:
+                raise ValueError("缺少需要更新复查决定的条目")
+            decision = str(body.get("decision") or "").strip()
+            if decision not in ("", "keep", "defer"):
+                raise ValueError(f"不支持的复查决定: {decision}")
+            note = str(body.get("note") or "").strip()[:200]
+            missing = [iid for iid in unique_ids if iid not in items_by_id]
+            if missing:
+                raise ValueError(f"库内条目不存在或清单已更新: {missing[0]}")
+            for iid in unique_ids:
+                it = items_by_id[iid]
+                self.task_store.set_library_review_decision(
+                    iid,
+                    decision,
+                    dev=str(it.get("dev") or ""),
+                    ino=str(it.get("ino") or ""),
+                    size=int(it.get("size") or 0),
+                    mtime_ns=int(it.get("mtime_ns") or 0),
+                    note=note,
+                )
+            draft_out = current
+            if decision in ("keep", "defer"):
+                cur_sel = {str(x) for x in (current.get("selected_items") or []) if x}
+                cur_excl = {str(x) for x in (current.get("excluded_items") or []) if x}
+                cur_groups = [str(g) for g in (current.get("selected_groups") or []) if isinstance(g, str) and g]
+                next_sel = cur_sel - set(unique_ids)
+                if next_sel != cur_sel:
+                    snap_prev = {k: v for k, v in current.items() if k != "history"}
+                    history.append(snap_prev)
+                    if len(history) > 20:
+                        history = history[-20:]
+                    new_draft = {
+                        "version": int(body.get("version") or version or 0),
+                        "selected_groups": _sync_library_groups(cur_groups, next_sel, cur_excl),
+                        "selected_items": sorted(next_sel),
+                        "excluded_items": sorted(cur_excl),
+                        "item_overrides": dict(current.get("item_overrides") or {}),
+                        "target_choice": self._clean_library_choice(
+                            current.get("target_choice"),
+                            {},
+                            explicit=False,
+                            allow_empty_category=True,
+                        ),
+                        "history": history,
+                    }
+                    draft_out = self.task_store.save_library_draft(new_draft)
+            return {
+                "ok": True,
+                "decision": decision,
+                "updated_count": len(unique_ids),
+                "item_ids": unique_ids,
+                "draft": self._decorate_library_draft(draft_out),
+                "read_only": True,
+            }
+
+        _, safe_cat, safe_dir, safe_batch, safe_review = self._validate_library_filters(
+            view="dir",
+            category=str(body.get("category") or ""),
+            dir_filter=str(body.get("dir_filter") or body.get("dir") or ""),
+            batch_filter=str(body.get("batch_filter") or body.get("batch") or ""),
+            review_status=str(body.get("review_status") or ""),
+        )
+        code_status = str(body.get("code_status") or "").strip()
+        manual = str(body.get("manual") or "").strip()
+        preset = str(body.get("preset") or "").strip()
+
+        prev_selected_items = {
+            str(x) for x in (current.get("selected_items") or []) if x and (not valid_ids or str(x) in valid_ids)
+        }
+        prev_selected_groups = [str(g) for g in (current.get("selected_groups") or []) if isinstance(g, str) and g]
+        next_excluded_set = {
+            str(x) for x in (current.get("excluded_items") or []) if x and (not valid_ids or str(x) in valid_ids)
+        }
+        next_selected_items = set(prev_selected_items)
+        next_selected_groups = list(dict.fromkeys(prev_selected_groups))
+        clean_overrides: Dict[str, Any] = dict(current.get("item_overrides") or {})
+        if valid_ids:
+            clean_overrides = {str(k): v for k, v in clean_overrides.items() if str(k) in valid_ids}
+        next_choice = self._clean_library_choice(
+            current.get("target_choice"),
+            {},
+            explicit=False,
+            allow_empty_category=True,
+        )
+
+        def _strict_selected_flag() -> bool:
+            if "selected" not in body:
+                return True
+            if not isinstance(body["selected"], bool):
+                raise ValueError("selected 应为布尔值")
+            return bool(body["selected"])
+
+        if action == "select_group":
+            target_group_key = str(body.get("group_key") or "").strip()
+            if not target_group_key:
+                raise ValueError("缺少 group_key")
+            want_selected = _strict_selected_flag()
+            matched_ids = resolve_library_group_item_ids(
+                items,
+                target_group_key,
+                category=safe_cat,
+                dir_filter=safe_dir,
+                batch_filter=safe_batch,
+                review_status=safe_review,
+                code_status=code_status,
+                manual=manual,
+                preset=preset,
+                selected_items=prev_selected_items,
+                excluded_items=next_excluded_set,
+            )
+            if want_selected:
+                next_selected_items -= (matched_ids & next_excluded_set)
+                next_selected_items |= (matched_ids - next_excluded_set)
+                candidate_groups = [*next_selected_groups, target_group_key]
+            else:
+                next_selected_items -= matched_ids
+                candidate_groups = [g for g in next_selected_groups if g != target_group_key]
+            next_selected_groups = _sync_library_groups(candidate_groups, next_selected_items, next_excluded_set)
+        elif action == "select_page":
+            raw_ids = body.get("item_ids")
+            if not isinstance(raw_ids, (list, set, tuple)):
+                raise ValueError("item_ids 应为列表")
+            page_ids = {
+                str(x) for x in raw_ids if x and (not valid_ids or str(x) in valid_ids)
+            }
+            want_selected = _strict_selected_flag()
+            if want_selected:
+                next_selected_items |= page_ids
+                next_excluded_set -= page_ids
+            else:
+                next_selected_items -= page_ids
+            next_selected_groups = _sync_library_groups(next_selected_groups, next_selected_items, next_excluded_set)
+        elif action == "select_filtered":
+            want_selected = _strict_selected_flag()
+            matched = filter_library_items(
+                items,
+                category=safe_cat,
+                dir_filter=safe_dir,
+                batch_filter=safe_batch,
+                review_status=safe_review,
+                code_status=code_status,
+                manual=manual,
+                preset=preset,
+                selected_items=prev_selected_items,
+                excluded_items=next_excluded_set,
+            )
+            matched_ids = {str(it["item_id"]) for it in matched}
+            if want_selected:
+                next_selected_items |= (matched_ids - next_excluded_set)
+            else:
+                next_selected_items -= matched_ids
+            next_selected_groups = _sync_library_groups(next_selected_groups, next_selected_items, next_excluded_set)
+        elif action == "clear_selection":
+            next_selected_items = set()
+            next_selected_groups = []
+        elif action == "clear_target":
+            next_choice = {
+                "category": "",
+                "mode": "keep_collection",
+                "source": "",
+                "subcategory": "",
+                "folder_name": "",
+                "confirmed": False,
+            }
+        elif action == "":
+            if "selected_items" in body:
+                if not isinstance(body["selected_items"], (list, set, tuple)):
+                    raise ValueError("selected_items 应为列表")
+                explicit_sel = {
+                    str(x) for x in body["selected_items"] if x and (not valid_ids or str(x) in valid_ids)
+                }
+                newly_selected = explicit_sel - prev_selected_items
+                next_selected_items = explicit_sel
+                if "excluded_items" not in body:
+                    next_excluded_set -= newly_selected
+            if "excluded_items" in body:
+                if not isinstance(body["excluded_items"], (list, set, tuple)):
+                    raise ValueError("excluded_items 应为列表")
+                next_excluded_set = {
+                    str(x) for x in body["excluded_items"] if x and (not valid_ids or str(x) in valid_ids)
+                }
+                next_selected_items -= next_excluded_set
+            else:
+                next_selected_items -= next_excluded_set
+            candidate_groups = (
+                [str(g) for g in body["selected_groups"] if isinstance(g, str) and g]
+                if "selected_groups" in body and isinstance(body.get("selected_groups"), (list, set, tuple))
+                else next_selected_groups
+            )
+            next_selected_groups = _sync_library_groups(candidate_groups, next_selected_items, next_excluded_set)
+            if "item_overrides" in body:
+                overrides_in = body["item_overrides"]
+                if not isinstance(overrides_in, dict):
+                    raise ValueError("item_overrides 应为对象")
+                updated_overrides: Dict[str, Any] = {}
+                for iid, raw_ov in overrides_in.items():
+                    if valid_ids and str(iid) not in valid_ids:
+                        continue
+                    if raw_ov is None:
+                        continue
+                    updated_overrides[str(iid)] = self._clean_library_choice(
+                        raw_ov,
+                        current.get("target_choice") or {},
+                        explicit=True,
+                        allow_empty_category=False,
+                    )
+                clean_overrides = updated_overrides
+            if "target_choice" in body:
+                if body["target_choice"] is None:
+                    next_choice = {
+                        "category": "",
+                        "mode": "keep_collection",
+                        "source": "",
+                        "subcategory": "",
+                        "folder_name": "",
+                        "confirmed": False,
+                    }
+                elif not isinstance(body["target_choice"], dict):
+                    raise ValueError("target_choice 应为对象")
+                else:
+                    next_choice = self._clean_library_choice(
+                        body["target_choice"],
+                        current.get("target_choice") or {},
+                        explicit=True,
+                        allow_empty_category=True,
+                    )
+        else:
+            raise ValueError(f"不支持的草稿操作: {action}")
+
+        snap_prev = {k: v for k, v in current.items() if k != "history"}
+        history.append(snap_prev)
+        if len(history) > 20:
+            history = history[-20:]
+        new_draft = {
+            "version": int(body.get("version") or version or 0),
+            "selected_groups": next_selected_groups,
+            "selected_items": sorted(next_selected_items),
+            "excluded_items": sorted(next_excluded_set),
+            "item_overrides": clean_overrides,
+            "target_choice": next_choice,
+            "history": history,
+        }
+        saved = self.task_store.save_library_draft(new_draft)
+        return {"ok": True, "draft": self._decorate_library_draft(saved), "read_only": True}
+
+    def get_library_item_video_path(self, item_id: str) -> Path:
+        target_dir = self._require_library_root()
+        item = self.task_store.get_library_item(item_id)
+        if item is None:
+            raise ValueError("库内条目不存在或清单已更新")
+        return resolve_library_item_file(target_dir, item)
+
+    def get_library_item_thumbnail(self, item_id: str, slot: int = 0) -> Optional[Tuple[bytes, str]]:
+        target_dir = self._require_library_root()
+        item = self.task_store.get_library_item(item_id)
+        if item is None:
+            return None
+        file_path = resolve_library_item_file(target_dir, item)
+        st = file_path.stat(follow_symlinks=False)
+        return extract_library_thumbnail(
+            file_path,
+            self.data_dir / "library_thumbs",
             dev=str(st.st_dev),
             ino=str(st.st_ino),
             size=int(st.st_size),

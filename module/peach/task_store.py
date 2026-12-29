@@ -18,7 +18,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 
 def preview_slot(kind: str, mode: str = "") -> str:
@@ -333,6 +333,75 @@ class TaskStore:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_archive_metadata_orig ON archive_metadata(original_path)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS library_meta (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS library_items (
+                    item_id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL DEFAULT 0,
+                    category TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    parent_rel TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    dev TEXT NOT NULL DEFAULT '',
+                    ino TEXT NOT NULL DEFAULT '',
+                    size INTEGER NOT NULL DEFAULT 0,
+                    mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_library_items_cat_parent ON library_items(category, parent_rel)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS library_batch_links (
+                    batch_name TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    orig_path TEXT NOT NULL DEFAULT '',
+                    current_path TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (batch_name, item_id)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_library_batch_links_item ON library_batch_links(item_id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS library_review_decisions (
+                    item_id TEXT PRIMARY KEY,
+                    decision TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    dev TEXT NOT NULL DEFAULT '',
+                    ino TEXT NOT NULL DEFAULT '',
+                    size INTEGER NOT NULL DEFAULT 0,
+                    mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS library_draft (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    version INTEGER NOT NULL DEFAULT 0,
+                    draft_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
             )
 
     def recover_on_startup(self) -> int:
@@ -2131,3 +2200,391 @@ class TaskStore:
             except ValueError:
                 data["result"] = None
         return data
+
+    def save_library_snapshot(
+        self,
+        version: int,
+        items: List[Dict[str, Any]],
+        stats: Dict[str, Any],
+        *,
+        batch_links: Optional[List[Dict[str, Any]]] = None,
+        batch_summaries: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        """原子保存库内整理清单、可选的历史批次关联及批次汇总元数据。"""
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM library_items")
+            if items:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO library_items(
+                        item_id, version, category, rel_path, parent_rel, filename,
+                        dev, ino, size, mtime_ns, payload_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            str(it["item_id"]),
+                            int(version),
+                            str(it.get("category") or ""),
+                            str(it["rel_path"]),
+                            str(it.get("parent_rel") or "."),
+                            str(it.get("filename") or ""),
+                            str(it.get("dev") or ""),
+                            str(it.get("ino") or ""),
+                            int(it.get("size") or 0),
+                            int(it.get("mtime_ns") or 0),
+                            json.dumps(it, ensure_ascii=False),
+                            now,
+                        )
+                        for it in items
+                    ],
+                )
+            if batch_links is not None:
+                conn.execute("DELETE FROM library_batch_links")
+                if batch_links:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO library_batch_links(
+                            batch_name, item_id, status, orig_path, current_path
+                        )
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                str(link["batch_name"]),
+                                str(link["item_id"]),
+                                str(link.get("status") or ""),
+                                str(link.get("orig_path") or ""),
+                                str(link.get("current_path") or ""),
+                            )
+                            for link in batch_links
+                        ],
+                    )
+            conn.execute(
+                """
+                INSERT INTO library_meta(key, value_json, updated_at)
+                VALUES ('snapshot', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    json.dumps(
+                        {"version": int(version), "stats": stats, "updated_at": now},
+                        ensure_ascii=False,
+                    ),
+                    now,
+                ),
+            )
+            if batch_summaries is not None:
+                conn.execute(
+                    """
+                    INSERT INTO library_meta(key, value_json, updated_at)
+                    VALUES ('batches', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        json.dumps(
+                            {"batch_summaries": batch_summaries, "updated_at": now},
+                            ensure_ascii=False,
+                        ),
+                        now,
+                    ),
+                )
+
+    def load_library_snapshot(self) -> tuple:
+        """读取已保存的库内整理快照，返回 ``(version, updated_at, stats, items)``。"""
+        with self._lock, closing(self._connect()) as conn:
+            meta_row = conn.execute(
+                "SELECT value_json, updated_at FROM library_meta WHERE key = 'snapshot'"
+            ).fetchone()
+            item_rows = conn.execute(
+                "SELECT payload_json FROM library_items ORDER BY rel_path ASC"
+            ).fetchall()
+        version = 0
+        updated_at = 0.0
+        stats: Dict[str, Any] = {}
+        if meta_row:
+            try:
+                meta = json.loads(meta_row["value_json"] or "{}")
+                version = int(meta.get("version") or 0)
+                updated_at = float(meta.get("updated_at") or meta_row["updated_at"] or 0.0)
+                stats = dict(meta.get("stats") or {})
+            except ValueError:
+                pass
+        items: List[Dict[str, Any]] = []
+        for r in item_rows:
+            try:
+                data = json.loads(r["payload_json"])
+                if isinstance(data, dict):
+                    items.append(data)
+            except ValueError:
+                continue
+        return version, updated_at, stats, items
+
+    def load_library_batch_summaries(self) -> List[Dict[str, Any]]:
+        """读取最近一次核对保存的历史批次汇总列表。"""
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT value_json FROM library_meta WHERE key = 'batches'"
+            ).fetchone()
+        if not row or not row["value_json"]:
+            return []
+        try:
+            parsed = json.loads(row["value_json"])
+            summaries = parsed.get("batch_summaries") if isinstance(parsed, dict) else []
+            return [x for x in summaries if isinstance(x, dict)] if isinstance(summaries, list) else []
+        except ValueError:
+            return []
+
+    def get_library_item(self, item_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM library_items WHERE item_id = ?",
+                (str(item_id),),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row["payload_json"])
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+
+    def get_library_review_decisions(self) -> Dict[str, Dict[str, Any]]:
+        """返回 ``{item_id: decision_row}``。"""
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM library_review_decisions").fetchall()
+        return {str(r["item_id"]): dict(r) for r in rows}
+
+    def set_library_review_decision(
+        self,
+        item_id: str,
+        decision: str,
+        *,
+        dev: str = "",
+        ino: str = "",
+        size: int = 0,
+        mtime_ns: int = 0,
+        note: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """记录或清除单条库内复查决定（仅允许 ``""``、``"keep"``、``"defer"``）。"""
+        norm_dec = str(decision or "").strip().lower()
+        if norm_dec not in ("", "keep", "defer"):
+            raise ValueError(f"非法复查决定: {decision!r}")
+        iid = str(item_id or "").strip()
+        if not iid:
+            raise ValueError("item_id 不能为空")
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            if norm_dec == "":
+                conn.execute("DELETE FROM library_review_decisions WHERE item_id = ?", (iid,))
+                return None
+            record = {
+                "item_id": iid,
+                "decision": norm_dec,
+                "note": str(note or ""),
+                "dev": str(dev or ""),
+                "ino": str(ino or ""),
+                "size": int(size or 0),
+                "mtime_ns": int(mtime_ns or 0),
+                "updated_at": now,
+            }
+            conn.execute(
+                """
+                INSERT INTO library_review_decisions(
+                    item_id, decision, note, dev, ino, size, mtime_ns, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(item_id) DO UPDATE SET
+                    decision = excluded.decision,
+                    note = excluded.note,
+                    dev = excluded.dev,
+                    ino = excluded.ino,
+                    size = excluded.size,
+                    mtime_ns = excluded.mtime_ns,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    record["item_id"],
+                    record["decision"],
+                    record["note"],
+                    record["dev"],
+                    record["ino"],
+                    record["size"],
+                    record["mtime_ns"],
+                    record["updated_at"],
+                ),
+            )
+            return record
+
+    def clear_stale_library_decisions(self, changed_item_ids: List[str]) -> int:
+        """批量清除已消失或文件身份已变更条目的过期复查决定。"""
+        clean_ids = sorted({str(x) for x in changed_item_ids if x})
+        if not clean_ids:
+            return 0
+        deleted = 0
+        chunk_size = 500
+        with self._lock, closing(self._connect()) as conn, conn:
+            for i in range(0, len(clean_ids), chunk_size):
+                chunk = clean_ids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"DELETE FROM library_review_decisions WHERE item_id IN ({placeholders})",
+                    chunk,
+                )
+                deleted += max(0, int(cur.rowcount or 0))
+        return deleted
+
+    def get_library_draft(self) -> Dict[str, Any]:
+        """读取库内整理草稿；默认目标类别为空且未确认，避免静默误选社媒。"""
+        default_target: Dict[str, Any] = {
+            "category": "",
+            "mode": "",
+            "source": "",
+            "subcategory": "",
+            "folder_name": "",
+            "confirmed": False,
+        }
+        default: Dict[str, Any] = {
+            "version": 0,
+            "revision": 0,
+            "selected_items": [],
+            "selected_groups": [],
+            "excluded_items": [],
+            "item_overrides": {},
+            "target_choice": dict(default_target),
+            "history": [],
+            "updated_at": 0.0,
+        }
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT version, draft_json, updated_at FROM library_draft WHERE id = 1"
+            ).fetchone()
+        if not row:
+            return default
+        try:
+            parsed = json.loads(row["draft_json"] or "{}")
+            if isinstance(parsed, dict):
+                raw_target = parsed.get("target_choice")
+                merged_target = dict(default_target)
+                if isinstance(raw_target, dict):
+                    merged_target.update(raw_target)
+                merged_target["confirmed"] = bool(merged_target.get("confirmed"))
+                default.update(parsed)
+                default["target_choice"] = merged_target
+                default["version"] = int(row["version"] or 0)
+                default["revision"] = int(default.get("revision") or 0)
+                default["updated_at"] = float(row["updated_at"] or 0.0)
+        except ValueError:
+            pass
+        return default
+
+    def save_library_draft(self, draft: Dict[str, Any]) -> Dict[str, Any]:
+        """单调递增修订号保存库内整理草稿。"""
+        now = time.time()
+        version = int(draft.get("version") or 0)
+        clean = dict(draft)
+        clean["updated_at"] = now
+        with self._lock, closing(self._connect()) as conn, conn:
+            prev_row = conn.execute("SELECT draft_json FROM library_draft WHERE id = 1").fetchone()
+            prev_rev = 0
+            if prev_row and prev_row["draft_json"]:
+                try:
+                    prev_parsed = json.loads(prev_row["draft_json"])
+                    if isinstance(prev_parsed, dict):
+                        prev_rev = int(prev_parsed.get("revision") or 0)
+                except ValueError:
+                    prev_rev = 0
+            clean["revision"] = max(prev_rev, int(clean.get("revision") or 0)) + 1
+            conn.execute(
+                """
+                INSERT INTO library_draft(id, version, draft_json, updated_at)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    version = excluded.version,
+                    draft_json = excluded.draft_json,
+                    updated_at = excluded.updated_at
+                """,
+                (version, json.dumps(clean, ensure_ascii=False), now),
+            )
+        return clean
+
+    def list_undo_batches_map(self) -> Dict[str, Dict[str, Any]]:
+        """返回所有 ``undo_batches`` 记录的 ``{undo_log_name: row_dict}`` 映射。"""
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM undo_batches").fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            name = str(row["undo_log_name"])
+            out[name] = {
+                "undo_log_name": name,
+                "status": str(row["status"]),
+                "completed": bool(row["completed"]),
+                "restored_rows": json.loads(row["restored_rows_json"] or "[]"),
+                "missing_rows": json.loads(row["missing_rows_json"] or "[]"),
+                "needs_review_rows": json.loads(row["needs_review_rows_json"] or "[]"),
+                "restored": int(row["restored"]),
+                "failed": int(row["failed"]),
+                "origin": str(row["origin"] or "") if "origin" in row.keys() else "",
+                "undone_at": row["undone_at"],
+                "updated_at": row["updated_at"],
+            }
+        return out
+
+    def get_inbox_executions_by_undo_log(self) -> Dict[str, Dict[str, Any]]:
+        """返回所有绑定了回滚日志名的 ``inbox_executions`` 记录映射。"""
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM inbox_executions WHERE undo_log_name != '' ORDER BY updated_at DESC"
+            ).fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            data = dict(row)
+            log_name = str(data.get("undo_log_name") or "")
+            if not log_name or log_name in out:
+                continue
+            if data.get("result_json"):
+                try:
+                    data["result"] = json.loads(data["result_json"])
+                except ValueError:
+                    data["result"] = None
+            out[log_name] = data
+        return out
+
+    def list_committed_move_journal_rows(self) -> List[Dict[str, Any]]:
+        """返回所有已提交的 ``move_journal`` 记录，按时间与序号升序排列以供后续变更链路追踪。"""
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT task_id, seq, src, dst, undo_log, undo_log_name,
+                       src_dev, src_ino, src_size, src_mtime_ns,
+                       dst_dev, dst_ino, dst_size, dst_mtime_ns,
+                       meta_json, updated_at
+                  FROM move_journal
+                 WHERE stage = 'committed'
+                 ORDER BY updated_at ASC, task_id ASC, seq ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_committed_undo_row_keys_map(self) -> Dict[str, Set[str]]:
+        """返回 ``{undo_log_name: set_of_committed_row_keys}``。"""
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT undo_log_name, row_key FROM undo_journal
+                 WHERE stage = 'committed' AND row_key != ''
+                """
+            ).fetchall()
+        out: Dict[str, Set[str]] = {}
+        for r in rows:
+            log_name = str(r["undo_log_name"] or "")
+            rk = str(r["row_key"] or "")
+            if log_name and rk:
+                out.setdefault(log_name, set()).add(rk)
+        return out

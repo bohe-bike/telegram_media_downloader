@@ -586,8 +586,12 @@ class PeachInboxTests(unittest.TestCase):
             self.assertEqual(old_vid.read_bytes(), b"old-video")
 
             # 3) allow_conflicts=True 处理 amb：主视频移出，共用旁车 same.nfo 留在 04 不被抢占
+            # P0-A 要求：上一批执行完毕后必须重新确认去向，否则预览应被拒绝
             svc.scan_inbox({}, ScanProgress())
             svc.save_inbox_draft({"selected_groups": ["dir::amb"]})
+            with self.assertRaises(ValueError):
+                svc.preview_inbox({"view": "dir", "conflict_policy": "skip", "allow_conflicts": True})
+            svc.save_inbox_draft({"target_choice": {"category": SOCIAL, "mode": "keep_collection"}})
             pv_amb = svc.preview_inbox({"view": "dir", "conflict_policy": "skip", "allow_conflicts": True})
             self.assertEqual(pv_amb["planned_video_count"], 2)
             self.assertEqual(pv_amb["companion_count"], 0)
@@ -750,6 +754,7 @@ class PeachInboxTests(unittest.TestCase):
             self.assertTrue(g_all["partial_selected"])
             self.assertEqual(g_all["selected_count"], 1)
 
+            svc.save_inbox_draft({"target_choice": {"category": SOCIAL, "mode": "split_by_account"}})
             pv = svc.preview_inbox({"view": "account"})
             self.assertEqual(pv["planned_video_count"], 1)
             res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="flt-1")
@@ -997,6 +1002,7 @@ class PeachInboxTests(unittest.TestCase):
             svc.save_inbox_draft({"action": "select_group", "group_key": "dir::second", "selected": True})
 
             self.assertEqual(svc.get_inbox_groups()["counts"]["selected"], 1)
+            svc.save_inbox_draft({"target_choice": {"category": SOCIAL, "mode": "split_by_account"}})
             pv = svc.preview_inbox({})
             self.assertEqual(pv["planned_video_count"], 1)
             res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="ov-deselect-1")
@@ -1004,8 +1010,11 @@ class PeachInboxTests(unittest.TestCase):
             self.assertTrue(a.exists())
             self.assertFalse(b.exists())
 
-            # 重新勾选 A 后，此前保存的覆盖草稿仍然生效并归入动漫目录
+            # 重新勾选 A 后，上一批已执行完成故需重新确认去向；此前保存的覆盖草稿仍然生效并归入动漫目录
             svc.save_inbox_draft({"action": "select_group", "group_key": "dir::first", "selected": True})
+            with self.assertRaises(ValueError):
+                svc.preview_inbox({})
+            svc.save_inbox_draft({"target_choice": {"category": SOCIAL, "mode": "split_by_account"}})
             pv2 = svc.preview_inbox({})
             self.assertEqual(pv2["planned_video_count"], 1)
             self.assertTrue(pv2["items"][0]["dst_rel"].startswith(f"{ANIMATION}/"))
@@ -1092,6 +1101,7 @@ class PeachInboxTests(unittest.TestCase):
             self.assertEqual(counts_after_undo["override"], 0)
 
             # 预览与执行仅移动未变的 002.mp4，替换后的 001.mp4 留在 04
+            svc.save_inbox_draft({"target_choice": {"category": SOCIAL, "mode": "keep_collection"}})
             pv = svc.preview_inbox({})
             self.assertEqual(pv["planned_video_count"], 1)
             res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="replace-1")
@@ -1181,6 +1191,9 @@ class PeachInboxTests(unittest.TestCase):
             counts = svc.get_inbox_groups()["counts"]
             self.assertEqual(counts["selected"], 0)
             self.assertEqual(counts["override"], 0)
+            with self.assertRaises(ValueError):
+                svc.preview_inbox({})
+            svc.save_inbox_draft({"target_choice": {"category": SOCIAL, "mode": "keep_collection"}})
             self.assertEqual(svc.preview_inbox({})["planned_video_count"], 0)
             self.assertEqual(svc.preview_inbox({"conflict_policy": "rename"})["planned_video_count"], 0)
 
