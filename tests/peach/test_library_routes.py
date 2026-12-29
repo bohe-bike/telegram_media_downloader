@@ -625,9 +625,9 @@ class LibraryBlueprintRouteTests(unittest.TestCase):
         )
         self.assertEqual(bad_origin.status_code, 403)
 
-        # P0-A 不暴露 preview / execute 写路由
-        self.assertEqual(self.client.post("/api/peach/library/preview", json={}).status_code, 404)
-        self.assertEqual(self.client.post("/api/peach/library/execute", json={}).status_code, 404)
+        # P0-B 已开放 preview / execute 写路由，空请求应返回 400 而非 404
+        self.assertEqual(self.client.post("/api/peach/library/preview", json={}).status_code, 400)
+        self.assertEqual(self.client.post("/api/peach/library/execute", json={}).status_code, 400)
 
     def test_library_endpoints_end_to_end(self) -> None:
         # 同步扫描

@@ -25,6 +25,8 @@ ACTION_BOOL_FIELDS: Tuple[str, ...] = (
     "force_recheck",
     "force_full",
     "review_codes",
+    "exclude_copy",
+    "confirm_scope",
 )
 
 SCAN_ACTION_METHODS: Dict[str, str] = {
@@ -35,6 +37,7 @@ SCAN_ACTION_METHODS: Dict[str, str] = {
     "inbox": "scan_inbox",
     "inbox-execute": "execute_inbox",
     "library": "scan_library",
+    "library-execute": "execute_library",
 }
 
 _auth_checker: Optional[Callable[[], bool]] = None
@@ -333,7 +336,7 @@ if HAS_FLASK:
     def undo_route() -> Any:
         body = _read_json_body()
         result = get_service().run_undo_log(str(body.get("log_name", "")))
-        status_code = 409 if result.get("batch_running") else 200
+        status_code = 409 if (result.get("batch_running") or result.get("blocked_by")) else 200
         return jsonify(result), status_code
 
     @peach_bp.route("/rules", methods=["GET"])
@@ -597,6 +600,69 @@ if HAS_FLASK:
         if "revision" in body:
             payload["revision"] = body["revision"]
         return jsonify(get_service().save_library_draft(payload))
+
+    @peach_bp.route("/library/preview", methods=["POST"])
+    @_json_errors
+    def library_preview() -> Any:
+        return jsonify(get_service().preview_library(_read_json_body()))
+
+    @peach_bp.route("/library/previews/<preview_id>/items", methods=["GET"])
+    @_json_errors
+    def library_preview_items(preview_id: str) -> Any:
+        safe_id = str(preview_id or "").strip()
+        if (
+            not safe_id.startswith("library-")
+            or len(safe_id) > 80
+            or not all(c.isalnum() or c in "-_" for c in safe_id)
+        ):
+            return jsonify({"error": "非法预览 ID"}), 400
+        offset, limit = parse_pagination_args(
+            request.args.get("offset"),
+            request.args.get("limit"),
+        )
+        status_filter = request.args.get("status", "")
+        return jsonify(
+            get_service().get_library_preview_items(
+                safe_id,
+                offset=offset,
+                limit=limit,
+                status_filter=status_filter,
+            )
+        )
+
+    @peach_bp.route("/library/execute", methods=["POST"])
+    @_json_errors
+    def library_execute() -> Any:
+        body = _read_json_body()
+        svc = get_service()
+        preview_id = str(body.get("preview_id") or "").strip()
+        if not preview_id:
+            return jsonify({"error": "请先生成库内整理移动预览后再执行"}), 400
+        existing = svc.task_store.get_library_execution(preview_id)
+        if existing is not None:
+            if existing.get("status") == "running":
+                return jsonify({
+                    "task_id": existing.get("task_id", ""),
+                    "reused": True,
+                    "already_executed": True,
+                }), 202
+            if existing.get("status") == "failed":
+                return jsonify({
+                    "already_executed": True,
+                    "task_id": existing.get("task_id", ""),
+                    "status": "failed",
+                    "error": "该预览上次执行异常中断，请先刷新并检查回滚记录后重新预览",
+                }), 409
+            return jsonify({
+                "already_executed": True,
+                "task_id": existing.get("task_id", ""),
+                "status": existing.get("status", ""),
+                "result": existing.get("result"),
+            }), 200
+        payload_body = dict(body)
+        payload_body["execute"] = True
+        payload, code = dispatch_scan_action(svc, "library-execute", payload_body)
+        return jsonify(payload), code
 else:  # pragma: no cover - 无 Flask 环境
     peach_bp = None  # type: ignore[assignment]
 

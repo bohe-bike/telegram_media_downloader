@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import hashlib
 import json
 import os
 import posixpath
@@ -25,6 +26,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from uuid import uuid4
 
 from .classifier import (
     ANIMATION,
@@ -33,12 +35,17 @@ from .classifier import (
     SCRAPABLE,
     SOCIAL,
     SOCIAL_HINT,
+    VIDEO_CATEGORIES,
     VIDEO_EXTS,
+    _sanitize_segment,
 )
 from .inbox import (
     LOOSE_ROOT_LABEL,
     UNKNOWN_PLATFORM_DIR,
+    VALID_CONFLICT_POLICIES,
+    _companion_suffix,
     _detect_platform_hint,
+    _estimate_move_mode,
     _extract_nickname_prefix,
     _scan_dir_files,
     _select_samples,
@@ -48,9 +55,10 @@ from .inbox import (
     is_generic_filename,
     normalize_collection_name,
     read_nfo_clues,
+    suggest_target_rel_path,
 )
 from .scrape_codes import SERIAL_PREFIXES, identify_code
-from .transfer import UNDO_CSV_FIELDS
+from .transfer import UNDO_CSV_FIELDS, MovePlan, TargetNames
 
 LIBRARY_CATEGORIES: Tuple[str, ...] = (SCRAPABLE, SOCIAL, ANIMATION)
 LIBRARY_VALID_VIEWS: Tuple[str, ...] = ("dir", "batch", "account", "collection", "actor", "loose")
@@ -843,8 +851,7 @@ def _prune_stale_library_draft(
 ) -> int:
     """从库内草稿及其撤销历史中移除已消失或身份变更的旧条目。"""
     if (
-        not stale_ids
-        or task_store is None
+        task_store is None
         or not hasattr(task_store, "get_library_draft")
         or not hasattr(task_store, "save_library_draft")
     ):
@@ -852,18 +859,23 @@ def _prune_stale_library_draft(
     draft = task_store.get_library_draft()
     if not isinstance(draft, dict):
         return 0
+    valid_ids = {str(it["item_id"]) for it in cur_items if it.get("item_id")}
+    drop_ids = {str(x) for x in stale_ids if x}
+
+    def _is_stale(iid: str) -> bool:
+        return iid in drop_ids or iid not in valid_ids
 
     def _clean_snap(snap: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
         out = dict(snap)
         removed = 0
         sel_raw = [str(x) for x in (snap.get("selected_items") or []) if x]
-        sel_clean = [x for x in sel_raw if x not in stale_ids]
+        sel_clean = [x for x in sel_raw if not _is_stale(x)]
         removed += len(sel_raw) - len(sel_clean)
         excl_raw = [str(x) for x in (snap.get("excluded_items") or []) if x]
-        excl_clean = [x for x in excl_raw if x not in stale_ids]
+        excl_clean = [x for x in excl_raw if not _is_stale(x)]
         removed += len(excl_raw) - len(excl_clean)
         ov_raw = dict(snap.get("item_overrides") or {})
-        ov_clean = {str(k): v for k, v in ov_raw.items() if str(k) not in stale_ids}
+        ov_clean = {str(k): v for k, v in ov_raw.items() if not _is_stale(str(k))}
         removed += len(ov_raw) - len(ov_clean)
         sel_set = set(sel_clean)
         excl_set = set(excl_clean)
@@ -896,6 +908,15 @@ def _prune_stale_library_draft(
     cleaned_draft["history"] = cleaned_hist
     task_store.save_library_draft(cleaned_draft)
     return top_removed
+
+
+def prune_stale_library_draft(
+    task_store: Any,
+    removed_ids: Set[str],
+    remaining_items: List[Dict[str, Any]],
+) -> None:
+    """从 ``library_draft`` 及其历史快照中剔除已移除或不再存在的条目，并同步 ``selected_groups``。"""
+    _prune_stale_library_draft(task_store, set(removed_ids or set()), remaining_items)
 
 
 def _evaluate_code_and_clues(
@@ -1924,6 +1945,633 @@ def extract_library_thumbnail(
     )
 
 
+def _resolve_library_rel_file(library_root: Path, rel_path: str) -> Path:
+    """校验库内配套相对路径位于 01～03 内、非符号链接且为普通文件。"""
+    lib_root = library_root.resolve()
+    rel_text = str(rel_path or "").replace("\\", "/")
+    if not rel_text or "\x00" in rel_text or rel_text.startswith("/"):
+        raise ValueError("配套相对路径非法")
+    if len(rel_text) >= 2 and rel_text[1] == ":" and rel_text[0].isalpha():
+        raise ValueError("拒绝访问绝对路径")
+    parts = tuple(p for p in rel_text.split("/") if p != "")
+    if len(parts) < 2:
+        raise ValueError("配套路径缺少大类或文件名")
+    if any(p in (".", "..") or p.startswith(".") or p.lower() in _IGNORE_DIR_NAMES for p in parts):
+        raise ValueError("配套路径含非法或隐藏组件")
+    category = parts[0]
+    if category not in LIBRARY_CATEGORIES:
+        raise ValueError(f"配套大类超出库内整理范围：{category}")
+    cur = lib_root
+    for seg in parts:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise ValueError("拒绝访问符号链接")
+    cat_root = (lib_root / category).resolve(strict=True)
+    resolved = cur.resolve(strict=True)
+    if not resolved.is_relative_to(lib_root) or not resolved.is_relative_to(cat_root):
+        raise ValueError("配套文件超出库内整理目录范围")
+    st = resolved.stat(follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("配套目标不是普通文件")
+    return resolved
+
+
+def _resolve_library_selected_item_ids(items: List[Dict[str, Any]], draft: Dict[str, Any]) -> Set[str]:
+    """解析库内草稿选中的主视频 ID 集合；优先使用冻结的 ``selected_items``，否则展开 ``selected_groups``。"""
+    if "selected_items" in draft and isinstance(draft.get("selected_items"), (list, set, tuple)):
+        return {str(x) for x in draft["selected_items"] if x}
+    selected_groups = [str(x) for x in (draft.get("selected_groups") or []) if x]
+    if not selected_groups:
+        return set()
+    out: Set[str] = set()
+    for gk in selected_groups:
+        out |= resolve_library_group_item_ids(items, gk)
+    return out
+
+
+_CATEGORY_SHORT_LABELS: Dict[str, str] = {
+    SCRAPABLE: "刮削",
+    SOCIAL: "社媒",
+    ANIMATION: "动漫",
+}
+
+
+def build_library_move_plans(
+    library_root: Path,
+    items: List[Dict[str, Any]],
+    draft: Dict[str, Any],
+    *,
+    view: str = "dir",
+    conflict_policy: str = "skip",
+    allow_conflicts: bool = False,
+    exclude_copy: bool = False,
+    frozen_item_ids: Optional[List[str]] = None,
+    locked_dst_rels: Optional[Dict[str, str]] = None,
+    context_held_counts: Optional[Dict[str, int]] = None,
+) -> Tuple[List[MovePlan], Dict[str, Any], List[Dict[str, Any]]]:
+    """根据库内草稿（或已锁定的预览成员）生成安全的 ``MovePlan`` 列表与预览汇总。
+
+    - 支持 ``01/02/03`` 之间直接移动及同类子目录重排，禁止移回 ``04_待整理_Inbox``。
+    - 严格保护 ``review_decision in ("keep", "defer")`` 的条目，绝不加入移动计划。
+    - 若未传入 ``context_held_counts``，则统计涉及选区、逐片覆盖、已选分组或同父目录中的
+      ``keep`` / ``defer`` 数量，否则直接采用调用方传入的计数。
+    - 缺少可靠番号归入 ``01_可刮削影视`` 时默认拦截（即使 ``allow_conflicts=True`` 也不可绕过），
+      仅逐片覆盖且填 ``manual_code`` 或勾选 ``confirm_no_code`` 时放行。
+    """
+    lib_root = library_root.resolve()
+    safe_view = view if view in LIBRARY_VALID_VIEWS else "dir"
+    safe_policy = conflict_policy if conflict_policy in VALID_CONFLICT_POLICIES else "skip"
+
+    selected_item_ids = (
+        {str(x) for x in frozen_item_ids if x}
+        if frozen_item_ids is not None
+        else _resolve_library_selected_item_ids(items, draft)
+    )
+    selected_groups = [str(g) for g in (draft.get("selected_groups") or []) if g]
+    excluded_items = {str(x) for x in (draft.get("excluded_items") or []) if x}
+    item_overrides = dict(draft.get("item_overrides") or {})
+    base_choice = dict(draft.get("target_choice") or {})
+
+    # 计算选区上下文内受保护的 keep / defer 统计
+    if context_held_counts is not None:
+        kept_count = int(context_held_counts.get("kept_count") or 0)
+        deferred_count = int(context_held_counts.get("deferred_count") or 0)
+    else:
+        context_ids: Set[str] = set(selected_item_ids) | {str(k) for k in item_overrides.keys()}
+        for gk in selected_groups:
+            context_ids |= resolve_library_group_item_ids(items, gk)
+        selected_parents = {
+            str(it.get("parent_rel") or "")
+            for it in items
+            if str(it.get("item_id") or "") in selected_item_ids and it.get("parent_rel")
+        }
+        kept_count = 0
+        deferred_count = 0
+        for it in items:
+            iid = str(it.get("item_id") or "")
+            in_ctx = iid in context_ids or str(it.get("parent_rel") or "") in selected_parents
+            if not in_ctx:
+                continue
+            dec = str(it.get("review_decision") or "")
+            if dec == "keep":
+                kept_count += 1
+            elif dec == "defer":
+                deferred_count += 1
+
+    namer = TargetNames()
+    plans: List[MovePlan] = []
+    preview_rows: List[Dict[str, Any]] = []
+    locked_entries: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    digest = hashlib.sha256()
+
+    companion_total = 0
+    conflict_total = 0
+    missing_code_01_total = 0
+    planned_videos = 0
+    skipped_videos = 0
+    noop_videos = 0
+    fast_videos = 0
+    copy_videos = 0
+    copy_files = 0
+    copy_bytes = 0
+    category_counts: Counter[str] = Counter()
+    source_batches_set: Set[str] = set()
+    target_groups_map: Dict[str, Dict[str, Any]] = {}
+    dir_comp_cache: Dict[Path, Tuple[Optional[Dict[str, Tuple[List[str], List[str], Optional[Path]]]], str]] = {}
+
+    for it in items:
+        iid = str(it.get("item_id") or "")
+        if not iid or iid in seen_ids:
+            continue
+        # 严格保护 keep / defer：即使出现在 frozen_item_ids 中也绝不移动
+        if str(it.get("review_decision") or "") in ("keep", "defer"):
+            continue
+        if frozen_item_ids is not None:
+            if iid not in selected_item_ids:
+                continue
+        else:
+            if iid in excluded_items or iid not in selected_item_ids:
+                continue
+        seen_ids.add(iid)
+
+        has_override = iid in item_overrides
+        choice = dict(item_overrides[iid]) if has_override else dict(base_choice)
+        src_category = str(it.get("category") or "")
+        src_rel = str(it.get("rel_path") or "").replace("\\", "/").strip("/")
+        is_conflict = bool(it.get("is_conflict"))
+        conflict_reason = str(it.get("conflict_reason") or "")
+        comps_rel = list(it.get("companions") or [])
+        shared_comps_rel = list(it.get("shared_companions") or [])
+        effective_conflict = is_conflict or bool(shared_comps_rel)
+        if effective_conflict:
+            conflict_total += 1
+
+        # 剥离源大类前缀后复用 suggest_target_rel_path，防止嵌套目录重复带入源大类名
+        suggest_item = dict(it)
+        suggest_item["parent_rel"] = _category_sub_dir(src_category, str(it.get("parent_rel") or ""))
+        suggest_choice = dict(choice)
+        manual_code_clean = ""
+        if has_override and str(choice.get("category") or "") == SCRAPABLE:
+            manual_code_clean = _sanitize_segment(str(choice.get("manual_code") or "").strip())
+            if manual_code_clean:
+                suggest_choice["manual_code"] = manual_code_clean
+            else:
+                suggest_choice.pop("manual_code", None)
+        else:
+            suggest_choice.pop("manual_code", None)
+
+        choice_cat = str(choice.get("category") or "").strip()
+        if locked_dst_rels and iid in locked_dst_rels:
+            dst_rel = str(locked_dst_rels[iid]).replace("\\", "/").strip("/")
+            reason = "已锁定预览目标路径"
+        elif choice_cat == INBOX:
+            dst_rel = f"{INBOX}/{src_rel}"
+            reason = "库内整理不将影片移回 04 待整理"
+        elif choice_cat and choice_cat not in LIBRARY_CATEGORIES:
+            dst_rel = src_rel
+            reason = f"非法目标大类：{choice_cat}"
+        elif not choice_cat:
+            dst_rel = src_rel
+            reason = "请先选择目标大类"
+        else:
+            dst_rel, reason = suggest_target_rel_path(suggest_item, suggest_choice)
+
+        base_row: Dict[str, Any] = {
+            "item_id": iid,
+            "src_rel": src_rel,
+            "dst_rel": dst_rel,
+            "src_category": src_category,
+            "reason": reason,
+            "companions": comps_rel,
+            "shared_companions": shared_comps_rel,
+            "is_conflict": effective_conflict,
+            "conflict_reason": conflict_reason,
+            "move_mode": "fast",
+            "status": "SKIPPED",
+            "size_bytes": int(it.get("size") or 0),
+            "total_bytes": int(it.get("size") or 0),
+            "renamed": False,
+            "override_applied": has_override,
+            "source_batches": sorted({str(b) for b in (it.get("batch_names") or []) if b}),
+        }
+
+        if src_category not in LIBRARY_CATEGORIES:
+            base_row["status"] = "REVIEW"
+            base_row["is_conflict"] = True
+            base_row["reason"] = f"源大类超出库内整理范围：{src_category}"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        # 拒绝移向 04 待整理目录
+        if (not (locked_dst_rels and iid in locked_dst_rels) and choice_cat == INBOX) or dst_rel == INBOX or dst_rel.startswith(f"{INBOX}/"):
+            base_row["status"] = "SKIPPED"
+            base_row["reason"] = "库内整理不将影片移回 04 待整理"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        if not (locked_dst_rels and iid in locked_dst_rels) and not choice_cat:
+            base_row["status"] = "SKIPPED"
+            base_row["reason"] = "请先选择目标大类"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        if not (locked_dst_rels and iid in locked_dst_rels) and choice_cat not in LIBRARY_CATEGORIES:
+            base_row["status"] = "REVIEW"
+            base_row["is_conflict"] = True
+            base_row["reason"] = f"非法目标大类：{choice_cat}"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        # 源 == 目标路径：标 NOOP，不计入 planned 或 skipped
+        if _path_match_key(src_rel) == _path_match_key(dst_rel):
+            base_row["status"] = "NOOP"
+            base_row["dst_rel"] = src_rel
+            base_row["reason"] = "已在目标路径，无需移动"
+            noop_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        # 无可靠番号归入 01 可刮削影视默认拦截，不允许 allow_conflicts 绕过，仅逐片覆盖放行
+        targets_scrapable = dst_rel == SCRAPABLE or dst_rel.startswith(f"{SCRAPABLE}/")
+        has_reliable_code = str(it.get("code_status") or "").lower() == "reliable"
+        manual_01_confirmed = (
+            has_override
+            and choice_cat == SCRAPABLE
+            and (bool(choice.get("confirm_no_code")) or bool(manual_code_clean))
+        )
+        if targets_scrapable and not has_reliable_code and not manual_01_confirmed:
+            msg = "缺少可靠番号，归入 01 可刮削影视前需逐片填编号或人工确认（默认留在原处）"
+            base_row["status"] = "REVIEW"
+            base_row["is_conflict"] = True
+            base_row["conflict_reason"] = msg if not conflict_reason else f"{conflict_reason}；{msg}"
+            base_row["reason"] = base_row["conflict_reason"]
+            if not effective_conflict:
+                conflict_total += 1
+            missing_code_01_total += 1
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        if effective_conflict and not allow_conflicts:
+            base_row["status"] = "REVIEW"
+            base_row["is_conflict"] = True
+            base_row["reason"] = f"存在冲突或共用旁车，已默认原位保留：{conflict_reason or '待人工核对'}"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        try:
+            video_path = resolve_library_item_file(lib_root, it)
+            v_st = video_path.stat(follow_symlinks=False)
+        except (OSError, ValueError) as exc:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = f"源文件不可用或已变化：{exc}"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        # 实时复核父目录旁车归属，防止晚到字幕遗留或新转共用旁车被误抢占
+        parent_dir = video_path.parent
+        cached_dir = dir_comp_cache.get(parent_dir)
+        if cached_dir is None:
+            try:
+                _, _, live_map = _scan_dir_files(parent_dir, lib_root)
+                cached_dir = (live_map, "")
+            except (OSError, ValueError) as exc:
+                cached_dir = (None, f"复核目录旁车失败：{exc}")
+            dir_comp_cache[parent_dir] = cached_dir
+        live_map, live_dir_err = cached_dir
+        if live_dir_err or live_map is None:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = live_dir_err or "复核目录旁车失败，请刷新后重试"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+        live_entry = live_map.get(src_rel)
+        if live_entry is None:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = "文件在复核时已不在原目录，请刷新库内清单后重试"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+        live_excl, live_shared, _ = live_entry
+        if set(live_excl) != set(comps_rel) or set(live_shared) != set(shared_comps_rel):
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = "配套文件自上次扫描后已变化（新增或转为共用），已暂缓该组，请刷新后重新预览"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        # 仅锁定专属配套；共用旁车绝不随主视频移动（即使 allow_conflicts=True）
+        comp_paths: List[Path] = []
+        comp_stats: List[os.stat_result] = []
+        comp_err = ""
+        for cp_rel in comps_rel:
+            try:
+                cp_path = _resolve_library_rel_file(lib_root, cp_rel)
+                cp_st = cp_path.stat(follow_symlinks=False)
+                comp_paths.append(cp_path)
+                comp_stats.append(cp_st)
+            except (OSError, ValueError) as exc:
+                comp_err = f"配套文件不可用（{Path(cp_rel).name}）：{exc}"
+                break
+        if comp_err:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = comp_err
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        raw_dst = lib_root / dst_rel
+        try:
+            dst_resolved_parent = raw_dst.parent.resolve()
+        except OSError as exc:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = f"目标路径异常：{exc}"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+        if not dst_resolved_parent.is_relative_to(lib_root):
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = "目标路径超出媒体库范围"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+        target_cat = dst_rel.split("/", 1)[0]
+        if target_cat not in LIBRARY_CATEGORIES or target_cat not in VIDEO_CATEGORIES:
+            base_row["status"] = "REVIEW"
+            base_row["reason"] = f"非法目标大类：{target_cat}"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        move_mode = _estimate_move_mode(int(v_st.st_dev), raw_dst.parent, lib_root)
+        if exclude_copy and move_mode == "copy":
+            base_row["status"] = "SKIPPED"
+            base_row["move_mode"] = "copy"
+            base_row["reason"] = "已按设置排除跨卷复制项"
+            skipped_videos += 1
+            preview_rows.append(base_row)
+            continue
+
+        comp_suffixes = [_companion_suffix(video_path.stem, cp.name) for cp in comp_paths]
+        cand_video_dst = lib_root / dst_rel
+        cand_comp_dsts = [
+            cand_video_dst.with_name(f"{cand_video_dst.stem}{sfx}") for sfx in comp_suffixes
+        ]
+        group_dsts = [cand_video_dst, *cand_comp_dsts]
+        has_collision = any(
+            g in namer.reserved or (namer._dir_exists(g.parent) and os.path.lexists(g))
+            for g in group_dsts
+        )
+        renamed = False
+        if has_collision:
+            if safe_policy == "rename":
+                final_video_dst, final_comp_dsts = namer.reserve_group(cand_video_dst, comp_suffixes)
+                renamed = final_video_dst != cand_video_dst
+            else:
+                base_row["status"] = "SKIPPED"
+                base_row["move_mode"] = move_mode
+                base_row["reason"] = "目标位置已存在同名文件（已按默认策略整组跳过）"
+                skipped_videos += 1
+                preview_rows.append(base_row)
+                continue
+        else:
+            namer.reserved.update(group_dsts)
+            final_video_dst = cand_video_dst
+            final_comp_dsts = cand_comp_dsts
+
+        final_dst_rel = str(final_video_dst.relative_to(lib_root)).replace("\\", "/")
+        group_total_bytes = int(v_st.st_size) + sum(int(s.st_size) for s in comp_stats)
+        if move_mode == "copy":
+            copy_videos += 1
+            copy_files += 1 + len(comp_paths)
+            copy_bytes += group_total_bytes
+        else:
+            fast_videos += 1
+        planned_videos += 1
+        companion_total += len(comp_paths)
+        category_counts[target_cat] += 1
+        item_batches = sorted({str(b) for b in (it.get("batch_names") or []) if b})
+        source_batches_set.update(item_batches)
+
+        src_hint_clean = {
+            "source_tag": str(it.get("source_tag") or ""),
+            "channel_folder": str(it.get("channel_folder") or ""),
+            "source_name": str(it.get("source_name") or ""),
+            "extra_hint": str(it.get("extra_hint") or ""),
+        }
+        detected_code = manual_code_clean or str(it.get("detected_code") or "")
+        group_key = str(video_path)
+        plan_reason = f"{reason}（重名已整组加后缀保留）" if renamed else reason
+
+        plans.append(MovePlan(
+            src=video_path,
+            dst=final_video_dst,
+            category=target_cat,
+            reason=plan_reason,
+            detected_code=detected_code,
+            status="PLANNED",
+            size=int(v_st.st_size),
+            mtime_ns=int(v_st.st_mtime_ns),
+            video_group=group_key,
+            manual_override=True,
+            source_origin="library",
+            source_hint=src_hint_clean,
+        ))
+        for cp_path, cp_st, cp_dst in zip(comp_paths, comp_stats, final_comp_dsts):
+            plans.append(MovePlan(
+                src=cp_path,
+                dst=cp_dst,
+                category=target_cat,
+                reason="随主视频整组移动" + ("（同后缀改名）" if renamed else ""),
+                detected_code=detected_code,
+                status="PLANNED",
+                size=int(cp_st.st_size),
+                mtime_ns=int(cp_st.st_mtime_ns),
+                video_group=group_key,
+                manual_override=True,
+                source_origin="library",
+                source_hint=src_hint_clean,
+            ))
+
+        comp_sig = "|".join(
+            f"{str(cp.relative_to(lib_root)).replace(os.sep, '/')}:{s.st_dev}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}"
+            for cp, s in zip(comp_paths, comp_stats)
+        )
+        digest.update(
+            f"{iid}\0{v_st.st_dev}\0{v_st.st_ino}\0{v_st.st_size}\0{v_st.st_mtime_ns}\0"
+            f"{comp_sig}\0{final_dst_rel}\0{safe_policy}\0".encode("utf-8")
+        )
+        base_row.update({
+            "dst_rel": final_dst_rel,
+            "reason": plan_reason,
+            "move_mode": move_mode,
+            "status": "PLANNED",
+            "total_bytes": group_total_bytes,
+            "renamed": renamed,
+        })
+        preview_rows.append(base_row)
+
+        target_dir = final_dst_rel.rsplit("/", 1)[0] if "/" in final_dst_rel else target_cat
+        tg = target_groups_map.get(target_dir)
+        if tg is None:
+            tg = {
+                "category": target_cat,
+                "target_dir": target_dir,
+                "count": 0,
+                "companion_count": 0,
+                "copy_videos": 0,
+                "copy_bytes": 0,
+                "samples": [],
+            }
+            target_groups_map[target_dir] = tg
+        tg["count"] += 1
+        tg["companion_count"] += len(comp_paths)
+        if move_mode == "copy":
+            tg["copy_videos"] += 1
+            tg["copy_bytes"] += group_total_bytes
+        if len(tg["samples"]) < 3:
+            tg["samples"].append({
+                "item_id": iid,
+                "src_rel": src_rel,
+                "dst_rel": final_dst_rel,
+                "renamed": renamed,
+                "move_mode": move_mode,
+            })
+
+        locked_entries.append({
+            "item_id": iid,
+            "rel_path": src_rel,
+            "category": target_cat,
+            "src_category": src_category,
+            "dst_rel": final_dst_rel,
+            "dev": str(v_st.st_dev),
+            "ino": str(v_st.st_ino),
+            "size": int(v_st.st_size),
+            "mtime_ns": int(v_st.st_mtime_ns),
+            "shared_companions": list(shared_comps_rel),
+            "companions": [
+                {
+                    "rel_path": str(cp.relative_to(lib_root)).replace("\\", "/"),
+                    "dst_rel": str(cp_dst.relative_to(lib_root)).replace("\\", "/"),
+                    "dev": str(s.st_dev),
+                    "ino": str(s.st_ino),
+                    "size": int(s.st_size),
+                    "mtime_ns": int(s.st_mtime_ns),
+                }
+                for cp, s, cp_dst in zip(comp_paths, comp_stats, final_comp_dsts)
+            ],
+            "reason": plan_reason,
+            "detected_code": detected_code,
+            "source_hint": src_hint_clean,
+            "source_batches": item_batches,
+        })
+
+    # 排序优先级：REVIEW/conflict → renamed → copy → skipped → noop → planned
+    def _preview_sort_key(row: Dict[str, Any]) -> Tuple[int, str]:
+        st = str(row.get("status") or "")
+        if st == "REVIEW" or row.get("is_conflict"):
+            rank = 0
+        elif row.get("renamed"):
+            rank = 1
+        elif row.get("move_mode") == "copy" and st == "PLANNED":
+            rank = 2
+        elif st == "SKIPPED":
+            rank = 3
+        elif st == "NOOP":
+            rank = 4
+        else:
+            rank = 5
+        return (rank, str(row.get("src_rel") or ""))
+
+    preview_rows.sort(key=_preview_sort_key)
+
+    target_groups = sorted(
+        target_groups_map.values(),
+        key=lambda g: (-int(g["count"]), str(g["target_dir"])),
+    )
+    source_batches = sorted(source_batches_set)
+    requires_scope_confirm = len(source_batches) > 1 or planned_videos > 100
+    scope_reasons: List[str] = []
+    if len(source_batches) > 1:
+        scope_reasons.append(f"本次涉及 {len(source_batches)} 个历史批次，请额外核对移动范围")
+    if planned_videos > 100:
+        scope_reasons.append(f"本次移动超过 100 部（{planned_videos} 部），请额外核对移动范围")
+    scope_confirm_reason = "；".join(scope_reasons)
+
+    digest.update(
+        f"policy={safe_policy};allow_conflicts={int(bool(allow_conflicts))};"
+        f"exclude_copy={int(bool(exclude_copy))};n={len(locked_entries)}".encode("utf-8")
+    )
+    plan_digest = f"library-plan-{digest.hexdigest()}"
+    preview_id = f"library-{uuid4().hex}"
+
+    cat_summary_parts = [
+        f"{_CATEGORY_SHORT_LABELS.get(cat, cat)} {category_counts[cat]}"
+        for cat in LIBRARY_CATEGORIES
+        if category_counts.get(cat, 0) > 0
+    ]
+    cat_summary = f"（{'、'.join(cat_summary_parts)}）" if cat_summary_parts else ""
+    if planned_videos > 0:
+        notice = (
+            f"移动 {planned_videos} 部{cat_summary}，配套 {companion_total} 个；"
+            + (f"已在目标位置 {noop_videos} 部；" if noop_videos > 0 else "")
+            + (f"缺少可靠番号拦截 {missing_code_01_total} 部；" if missing_code_01_total > 0 else "")
+            + (f"预计跨卷复制 {copy_files} 个文件。" if copy_files > 0 else "预计全部同卷快速移动。")
+            + (f"{scope_confirm_reason}。" if scope_confirm_reason else "")
+            + "确认后执行移动，可在「回滚记录」中整批恢复。"
+        )
+    elif missing_code_01_total > 0:
+        notice = f"当前没有可直接移动的视频（{missing_code_01_total} 部因缺少可靠番号归入 01 已默认拦截）。"
+    elif noop_videos > 0:
+        notice = f"所选 {noop_videos} 部视频均已在目标路径，无需移动。"
+    else:
+        notice = "当前没有可直接移动的视频（请检查冲突项、目标大类、重名策略或筛选范围）。"
+
+    summary: Dict[str, Any] = {
+        "preview_id": preview_id,
+        "plan_digest": plan_digest,
+        "view": safe_view,
+        "conflict_policy": safe_policy,
+        "allow_conflicts": bool(allow_conflicts),
+        "exclude_copy": bool(exclude_copy),
+        "video_count": len(preview_rows),
+        "total_items": len(preview_rows),
+        "page_size": 100,
+        "planned_video_count": planned_videos,
+        "skipped_video_count": skipped_videos,
+        "noop_video_count": noop_videos,
+        "conflict_count": conflict_total,
+        "missing_code_01_count": missing_code_01_total,
+        "companion_count": companion_total,
+        "excluded_count": len(excluded_items),
+        "kept_count": kept_count,
+        "deferred_count": deferred_count,
+        "fast_videos": fast_videos,
+        "copy_videos": copy_videos,
+        "copy_files": copy_files,
+        "copy_bytes": copy_bytes,
+        "category_counts": {k: int(v) for k, v in category_counts.items()},
+        "target_groups": target_groups,
+        "source_batches": source_batches,
+        "requires_scope_confirm": requires_scope_confirm,
+        "scope_confirm_reason": scope_confirm_reason,
+        "read_only": False,
+        "execution_enabled": planned_videos > 0,
+        "notice": notice,
+        "items": preview_rows[:300],
+        "truncated": len(preview_rows) > 300,
+        "_all_preview_rows": preview_rows,
+    }
+    return plans, summary, locked_entries
+
+
 __all__ = [
     "LIBRARY_CATEGORIES",
     "LIBRARY_RULES_VERSION",
@@ -1931,9 +2579,11 @@ __all__ = [
     "LIBRARY_VALID_VIEWS",
     "UNKNOWN_PLATFORM_DIR",
     "build_library_groups_payload",
+    "build_library_move_plans",
     "extract_library_thumbnail",
     "filter_library_items",
     "group_key_for_library_item",
+    "prune_stale_library_draft",
     "reconcile_history_batches",
     "resolve_library_group_item_ids",
     "resolve_library_item_file",

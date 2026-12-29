@@ -403,6 +403,28 @@ class TaskStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS library_preview_rows (
+                    preview_id TEXT PRIMARY KEY,
+                    rows_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS library_executions (
+                    preview_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    undo_log_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    result_json TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
 
     def recover_on_startup(self) -> int:
         now = time.time()
@@ -2424,9 +2446,9 @@ class TaskStore:
             )
             return record
 
-    def clear_stale_library_decisions(self, changed_item_ids: List[str]) -> int:
-        """批量清除已消失或文件身份已变更条目的过期复查决定。"""
-        clean_ids = sorted({str(x) for x in changed_item_ids if x})
+    def delete_library_review_decisions(self, item_ids: List[str]) -> int:
+        """批量删除指定条目的库内复查决定（如撤回批次后重开），返回实际删除条数。"""
+        clean_ids = sorted({str(x) for x in item_ids if x})
         if not clean_ids:
             return 0
         deleted = 0
@@ -2441,6 +2463,10 @@ class TaskStore:
                 )
                 deleted += max(0, int(cur.rowcount or 0))
         return deleted
+
+    def clear_stale_library_decisions(self, changed_item_ids: List[str]) -> int:
+        """批量清除已消失或文件身份已变更条目的过期复查决定。"""
+        return self.delete_library_review_decisions(changed_item_ids)
 
     def get_library_draft(self) -> Dict[str, Any]:
         """读取库内整理草稿；默认目标类别为空且未确认，避免静默误选社媒。"""
@@ -2603,3 +2629,256 @@ class TaskStore:
             if log_name and rk:
                 out.setdefault(log_name, set()).add(rk)
         return out
+
+    def save_library_preview_rows(
+        self,
+        preview_id: str,
+        rows: List[Dict[str, Any]],
+        *,
+        keep_latest: int = 10,
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO library_preview_rows(preview_id, rows_json, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(preview_id) DO UPDATE SET
+                    rows_json = excluded.rows_json,
+                    created_at = excluded.created_at
+                """,
+                (str(preview_id), json.dumps(rows, ensure_ascii=False), now),
+            )
+            if keep_latest > 0:
+                old_ids = conn.execute(
+                    "SELECT preview_id FROM library_preview_rows ORDER BY created_at DESC LIMIT -1 OFFSET ?",
+                    (int(keep_latest),),
+                ).fetchall()
+                for r in old_ids:
+                    conn.execute("DELETE FROM library_preview_rows WHERE preview_id = ?", (r["preview_id"],))
+
+    def get_library_preview_items(
+        self,
+        preview_id: str,
+        offset: int = 0,
+        limit: int = 100,
+        *,
+        status_filter: str = "",
+    ) -> Dict[str, Any]:
+        safe_offset = max(0, int(offset))
+        safe_limit = max(1, min(int(limit), 500))
+        sf = str(status_filter or "").strip().lower()
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT rows_json, created_at FROM library_preview_rows WHERE preview_id = ?",
+                (str(preview_id),),
+            ).fetchone()
+        if not row:
+            return {
+                "preview_id": str(preview_id),
+                "found": False,
+                "status": sf,
+                "total": 0,
+                "offset": safe_offset,
+                "limit": safe_limit,
+                "created_at": 0.0,
+                "items": [],
+            }
+        try:
+            all_rows = json.loads(row["rows_json"] or "[]")
+            if not isinstance(all_rows, list):
+                all_rows = []
+        except ValueError:
+            all_rows = []
+        if sf in ("", "all"):
+            filtered = all_rows
+        elif sf in ("conflict", "review"):
+            filtered = [r for r in all_rows if r.get("status") == "REVIEW" or r.get("is_conflict")]
+        elif sf == "renamed":
+            filtered = [r for r in all_rows if r.get("renamed")]
+        elif sf == "copy":
+            filtered = [r for r in all_rows if r.get("status") == "PLANNED" and r.get("move_mode") == "copy"]
+        elif sf == "skipped":
+            filtered = [r for r in all_rows if r.get("status") == "SKIPPED"]
+        elif sf in ("noop", "same"):
+            filtered = [r for r in all_rows if r.get("status") == "NOOP"]
+        elif sf == "planned":
+            filtered = [r for r in all_rows if r.get("status") == "PLANNED"]
+        else:
+            filtered = all_rows
+        return {
+            "preview_id": str(preview_id),
+            "found": True,
+            "status": sf,
+            "total": len(filtered),
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "created_at": float(row["created_at"] or 0.0),
+            "items": filtered[safe_offset : safe_offset + safe_limit],
+        }
+
+    def claim_library_execution(self, preview_id: str, task_id: str) -> tuple:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO library_executions(
+                    preview_id, task_id, undo_log_name, status, result_json, created_at, updated_at
+                )
+                VALUES (?, ?, '', 'running', '', ?, ?)
+                """,
+                (str(preview_id), str(task_id), now, now),
+            )
+            if cur.rowcount == 1:
+                return True, None
+            row = conn.execute(
+                "SELECT * FROM library_executions WHERE preview_id = ?",
+                (str(preview_id),),
+            ).fetchone()
+            if not row:
+                return False, None
+            data = dict(row)
+            if data.get("result_json"):
+                try:
+                    data["result"] = json.loads(data["result_json"])
+                except ValueError:
+                    data["result"] = None
+            return False, data
+
+    def update_library_execution(
+        self,
+        preview_id: str,
+        *,
+        status: str,
+        undo_log_name: str = "",
+        result: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                UPDATE library_executions
+                   SET status = ?,
+                       undo_log_name = CASE WHEN ? != '' THEN ? ELSE undo_log_name END,
+                       result_json = CASE WHEN ? IS NOT NULL THEN ? ELSE result_json END,
+                       updated_at = ?
+                 WHERE preview_id = ?
+                """,
+                (
+                    str(status),
+                    str(undo_log_name),
+                    str(undo_log_name),
+                    "" if result is None else "1",
+                    json.dumps(result, ensure_ascii=False) if result is not None else "",
+                    now,
+                    str(preview_id),
+                ),
+            )
+
+    def get_library_execution(self, preview_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM library_executions WHERE preview_id = ?",
+                (str(preview_id),),
+            ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        if data.get("result_json"):
+            try:
+                data["result"] = json.loads(data["result_json"])
+            except ValueError:
+                data["result"] = None
+        return data
+
+    def get_library_executions_by_undo_log(self) -> Dict[str, Dict[str, Any]]:
+        """返回所有绑定了回滚日志名的 ``library_executions`` 记录映射。"""
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM library_executions WHERE undo_log_name != '' ORDER BY updated_at DESC"
+            ).fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            data = dict(row)
+            log_name = str(data.get("undo_log_name") or "")
+            if not log_name or log_name in out:
+                continue
+            if data.get("result_json"):
+                try:
+                    data["result"] = json.loads(data["result_json"])
+                except ValueError:
+                    data["result"] = None
+            out[log_name] = data
+        return out
+
+    def remove_library_items(self, item_ids: List[str]) -> None:
+        """按分块删除 ``library_items`` 中的旧路径条目，并同步更新快照 stats 计数。"""
+        clean_ids = sorted({str(x) for x in item_ids if x})
+        if not clean_ids:
+            return
+        now = time.time()
+        chunk_size = 500
+        with self._lock, closing(self._connect()) as conn, conn:
+            for i in range(0, len(clean_ids), chunk_size):
+                chunk = clean_ids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"DELETE FROM library_items WHERE item_id IN ({placeholders})",
+                    chunk,
+                )
+            meta_row = conn.execute(
+                "SELECT value_json FROM library_meta WHERE key = 'snapshot'"
+            ).fetchone()
+            if meta_row:
+                try:
+                    meta = json.loads(meta_row["value_json"] or "{}")
+                    if not isinstance(meta, dict):
+                        meta = {}
+                    stats = dict(meta.get("stats") or {})
+                    total_now = conn.execute("SELECT COUNT(*) FROM library_items").fetchone()[0]
+                    cat_rows = conn.execute(
+                        "SELECT category, COUNT(*) AS cnt FROM library_items GROUP BY category"
+                    ).fetchall()
+                    cat_counts = {str(r["category"]): int(r["cnt"]) for r in cat_rows}
+                    stats["total_videos"] = int(total_now)
+                    stats["in_01"] = int(cat_counts.get("01_可刮削影视", 0))
+                    stats["in_02"] = int(cat_counts.get("02_素人_社媒", 0))
+                    stats["in_03"] = int(cat_counts.get("03_动漫_3D", 0))
+                    meta["stats"] = stats
+                    meta["updated_at"] = now
+                    conn.execute(
+                        "UPDATE library_meta SET value_json = ?, updated_at = ? WHERE key = 'snapshot'",
+                        (json.dumps(meta, ensure_ascii=False), now),
+                    )
+                except ValueError:
+                    pass
+
+    def set_library_needs_rescan(self, flag: bool = True) -> None:
+        """更新 ``library_meta`` 快照 stats 中的 ``needs_rescan`` 标记。"""
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn, conn:
+            meta_row = conn.execute(
+                "SELECT value_json FROM library_meta WHERE key = 'snapshot'"
+            ).fetchone()
+            meta: Dict[str, Any] = {"version": 0, "stats": {}, "updated_at": now}
+            if meta_row and meta_row["value_json"]:
+                try:
+                    parsed = json.loads(meta_row["value_json"])
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except ValueError:
+                    pass
+            stats = dict(meta.get("stats") or {})
+            stats["needs_rescan"] = bool(flag)
+            meta["stats"] = stats
+            meta["updated_at"] = now
+            conn.execute(
+                """
+                INSERT INTO library_meta(key, value_json, updated_at)
+                VALUES ('snapshot', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (json.dumps(meta, ensure_ascii=False), now),
+            )

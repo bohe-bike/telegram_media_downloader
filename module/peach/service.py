@@ -38,6 +38,7 @@ from .inbox import (
     _group_key_for_item,
     _prune_stale_inbox_draft,
     _scan_dir_files,
+    anonymous_item_id,
     build_inbox_groups_payload,
     build_inbox_move_plans,
     extract_inbox_thumbnail,
@@ -52,10 +53,13 @@ from .library import (
     LIBRARY_CATEGORIES,
     LIBRARY_VALID_REVIEW_STATUSES,
     LIBRARY_VALID_VIEWS,
+    _extract_rel_under_root,
     build_library_groups_payload,
+    build_library_move_plans,
     extract_library_thumbnail,
     filter_library_items,
     group_key_for_library_item,
+    prune_stale_library_draft,
     resolve_library_group_item_ids,
     resolve_library_item_file,
     scan_library as run_library_scan,
@@ -74,6 +78,7 @@ from .transfer import (
     ScanCancelled,
     ScanProgress,
     execute_plans,
+    find_undo_dependent_batches,
     probe_move_capability,
     read_undo_batch_status,
     reconcile_interrupted_moves,
@@ -325,6 +330,7 @@ class PeachService:
             "inbox": self.scan_inbox,
             "inbox-execute": self.execute_inbox,
             "library": self.scan_library,
+            "library-execute": self.execute_library,
         }
         self._initialized = True
 
@@ -707,6 +713,8 @@ class PeachService:
             keep_ov = body.get("keep_overrides") if isinstance(body.get("keep_overrides"), dict) else {}
             skip_g = sorted(body.get("skip_groups")) if isinstance(body.get("skip_groups"), list) else []
             payload = {"mode": str(body.get("mode", "")), "keep_overrides": keep_ov, "skip_groups": skip_g}
+        elif kind == "library-execute":
+            payload = {"preview_id": str(body.get("preview_id") or "")}
         else:
             payload = {
                 "create_missing_nfo": bool(body.get("create_missing_nfo", True)),
@@ -1514,7 +1522,6 @@ class PeachService:
             raise ValueError("非法日志文件名")
         target_dir = self._require_library_root()
         with self.task_lock:
-            self.latest_preview_path.unlink(missing_ok=True)
             log_path = self.data_dir / safe_name
             before_state = read_undo_batch_status(log_path, task_store=self.task_store)
             before_status = str(before_state.get("status") or "")
@@ -1526,6 +1533,27 @@ class PeachService:
                     "status": "running",
                     "errors": ["该整理批次仍在执行中，请等待批次结束后再回滚"],
                 }
+            if before_status != "completed" and log_path.exists():
+                dependents = find_undo_dependent_batches(
+                    log_path,
+                    target_dir,
+                    self.task_store,
+                    legacy_target_root=self.legacy_target_dir,
+                )
+                if dependents:
+                    total_cnt = sum(int(d["count"]) for d in dependents) or 1
+                    names = "、".join(str(d["batch_name"]) for d in dependents)
+                    return {
+                        "restored": 0,
+                        "failed": total_cnt,
+                        "status": before_status,
+                        "blocked_by": [str(d["batch_name"]) for d in dependents],
+                        "blocked_by_details": dependents,
+                        "errors": [
+                            f"无法直接整批回滚 {safe_name}：其中 {total_cnt} 个文件已被后续批次移动（请先撤回：{names}），再重试回滚本批"
+                        ],
+                    }
+            self.latest_preview_path.unlink(missing_ok=True)
             was_completed = bool(before_state.get("completed")) or before_status == "completed"
             restored, failed, errors = run_undo(
                 log_path,
@@ -1542,8 +1570,13 @@ class PeachService:
                 str(before_state.get("origin") or "") == "inbox"
                 or str(after_state.get("origin") or "") == "inbox"
             )
+            is_library_batch = (
+                str(before_state.get("origin") or "") == "library"
+                or str(after_state.get("origin") or "") == "library"
+            )
             inbox_refreshed = False
             inbox_needs_rescan = False
+            library_needs_rescan = False
             if restored > 0 and log_path.is_file():
                 affected_parents: Set[str] = set()
                 inbox_root = (target_dir / INBOX).resolve()
@@ -1576,7 +1609,53 @@ class PeachService:
                         inbox_needs_rescan = True
                         if hasattr(self.task_store, "set_inbox_needs_rescan"):
                             self.task_store.set_inbox_needs_rescan(True)
-            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "inbox"])
+            if restored > 0 and is_library_batch:
+                library_needs_rescan = True
+                before_rows = {str(x) for x in (before_state.get("restored_rows") or [])}
+                after_rows = {str(x) for x in (after_state.get("restored_rows") or [])}
+                newly_restored = after_rows - before_rows
+                # 若 mock/旧状态未填充 restored_rows，则回退解析全部 CSV 行
+                target_row_keys: Optional[Set[str]] = (
+                    newly_restored if newly_restored else (None if not after_rows else set())
+                )
+                reopen_ids: List[str] = []
+                moved_back_cur_ids: List[str] = []
+                lib_roots = [target_dir.resolve()]
+                if self.legacy_target_dir is not None:
+                    lib_roots.append(self.legacy_target_dir.resolve())
+
+                def _lib_item_id(raw_path: str) -> str:
+                    for root in lib_roots:
+                        rel = _extract_rel_under_root(raw_path, root)
+                        if rel and rel.split("/", 1)[0] in LIBRARY_CATEGORIES:
+                            return anonymous_item_id(rel)
+                    return ""
+
+                if log_path.is_file():
+                    try:
+                        with log_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                            for idx, row in enumerate(csv.DictReader(fh)):
+                                if target_row_keys is not None and str(idx) not in target_row_keys:
+                                    continue
+                                src_val = str(row.get("original_path") or row.get("src") or "").strip()
+                                cur_val = str(row.get("current_path") or row.get("dst") or "").strip()
+                                orig_id = _lib_item_id(src_val)
+                                cur_id = _lib_item_id(cur_val)
+                                if orig_id:
+                                    reopen_ids.append(orig_id)
+                                if cur_id:
+                                    moved_back_cur_ids.append(cur_id)
+                                    reopen_ids.append(cur_id)
+                    except Exception as exc:
+                        LOGGER.warning("回滚库内批次后解析恢复清单失败: %s", exc)
+                reopen_ids = list(dict.fromkeys(reopen_ids))
+                moved_back_cur_ids = list(dict.fromkeys(moved_back_cur_ids))
+                if reopen_ids:
+                    self.task_store.delete_library_review_decisions(reopen_ids)
+                if moved_back_cur_ids:
+                    self.task_store.remove_library_items(moved_back_cur_ids)
+                self.task_store.set_library_needs_rescan(True)
+            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "inbox", "library"])
             self.record_log(f"[撤销回滚] {safe_name}: 恢复 {restored} 个，失败 {failed} 个")
             out: Dict[str, Any] = {
                 "restored": restored,
@@ -1588,6 +1667,8 @@ class PeachService:
                 out["inbox_refreshed"] = True
             if inbox_needs_rescan:
                 out["inbox_needs_rescan"] = True
+            if library_needs_rescan:
+                out["library_needs_rescan"] = True
             if was_completed and after_state.get("status") == "completed":
                 out["already_undone"] = True
             return out
@@ -2884,7 +2965,12 @@ class PeachService:
                         ),
                         "history": history,
                     }
-                    draft_out = self.task_store.save_library_draft(new_draft)
+                    try:
+                        draft_out = self.task_store.save_library_draft(new_draft, expected_revision=expected_rev)
+                    except ValueError as exc:
+                        if "已被其他操作更新" in str(exc):
+                            raise PreviewChanged(str(exc)) from exc
+                        raise
             return {
                 "ok": True,
                 "decision": decision,
@@ -3106,6 +3192,528 @@ class PeachService:
                 raise PreviewChanged(str(exc)) from exc
             raise
         return {"ok": True, "draft": self._decorate_library_draft(saved), "read_only": True}
+
+    @staticmethod
+    def _safe_library_dst(lib_root: Path, dst_rel: str, expected_cat: str) -> Optional[Path]:
+        raw_text = str(dst_rel or "").replace("\\", "/")
+        if not raw_text or "\x00" in raw_text or raw_text.startswith("/"):
+            return None
+        if len(raw_text) >= 2 and raw_text[1] == ":" and raw_text[0].isalpha():
+            return None
+        rel_text = raw_text.rstrip("/")
+        if not rel_text:
+            return None
+        parts = tuple(p for p in rel_text.split("/") if p != "")
+        if len(parts) < 2:
+            return None
+        ignored = {"@eadir", ".peach-tidy-trash", "$recycle.bin", "system volume information"}
+        if any(p in (".", "..") or p.startswith(".") or p.lower() in ignored for p in parts):
+            return None
+        if parts[0] not in LIBRARY_CATEGORIES or parts[0] != expected_cat:
+            return None
+        cur = lib_root
+        for seg in parts:
+            cur = cur / seg
+            try:
+                if cur.is_symlink():
+                    return None
+            except OSError:
+                return None
+        cat_root = (lib_root / expected_cat).resolve()
+        cand = lib_root.joinpath(*parts)
+        try:
+            parent_res = cand.parent.resolve()
+            cand_res = cand.resolve()
+        except OSError:
+            return None
+        if not parent_res.is_relative_to(cat_root) or not cand_res.is_relative_to(cat_root):
+            return None
+        if not cand_res.is_relative_to(lib_root):
+            return None
+        return cand
+
+    def preview_library(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        target_dir = self._require_library_root()
+        req = body if isinstance(body, dict) else {}
+        raw_view = req.get("view", "dir")
+        safe_view = "dir" if raw_view is None or str(raw_view).strip() == "" else str(raw_view).strip()
+        if safe_view not in LIBRARY_VALID_VIEWS:
+            raise ValueError(f"不支持的库内分组视图: {safe_view}")
+        raw_policy = req.get("conflict_policy", "skip")
+        safe_policy = (
+            "skip"
+            if raw_policy is None or str(raw_policy).strip() == ""
+            else str(raw_policy).strip().lower()
+        )
+        if safe_policy not in VALID_CONFLICT_POLICIES:
+            raise ValueError(f"不支持的重名冲突策略: {safe_policy}")
+        if "allow_conflicts" in req and not isinstance(req["allow_conflicts"], bool):
+            raise ValueError("allow_conflicts 应为布尔值")
+        if "exclude_copy" in req and not isinstance(req["exclude_copy"], bool):
+            raise ValueError("exclude_copy 应为布尔值")
+        allow_conflicts = bool(req.get("allow_conflicts", False))
+        exclude_copy = bool(req.get("exclude_copy", False))
+
+        version, _, _, raw_items = self.task_store.load_library_snapshot()
+        decisions = self.task_store.get_library_review_decisions()
+        items = self._attach_library_decisions(raw_items, decisions)
+        draft = self.task_store.get_library_draft()
+        draft_revision = int(draft.get("revision") or 0)
+
+        if req.get("version") is not None:
+            raw_ver = req.get("version")
+            if isinstance(raw_ver, bool):
+                raise ValueError("清单版本号无效")
+            try:
+                req_ver = int(raw_ver)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("清单版本号无效") from exc
+            if req_ver > 0 and version > 0 and req_ver != version:
+                raise PreviewChanged("库内清单已更新，请刷新后重新预览")
+
+        if req.get("revision") is not None:
+            raw_rev = req.get("revision")
+            if isinstance(raw_rev, bool):
+                raise ValueError("草稿修订号无效")
+            try:
+                req_rev = int(raw_rev)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("草稿修订号无效") from exc
+            if req_rev < 0:
+                raise ValueError("草稿修订号无效")
+            if req_rev != draft_revision:
+                raise PreviewChanged("草稿已被其他操作更新，请刷新后重新预览")
+
+        items_by_id = {str(it["item_id"]): it for it in items if it.get("item_id")}
+        selected_raw = {str(x) for x in (draft.get("selected_items") or []) if x}
+        excluded_set = {str(x) for x in (draft.get("excluded_items") or []) if x}
+        effective_selected = [
+            iid
+            for iid in sorted(selected_raw)
+            if iid in items_by_id
+            and iid not in excluded_set
+            and str(items_by_id[iid].get("review_decision") or "") not in ("keep", "defer")
+        ]
+        if not effective_selected:
+            raise ValueError("请先选择要调整的影片")
+
+        item_overrides = draft.get("item_overrides") if isinstance(draft.get("item_overrides"), dict) else {}
+        tc = draft.get("target_choice") if isinstance(draft.get("target_choice"), dict) else {}
+        tc_cat = str(tc.get("category") or "").strip()
+        tc_confirmed = bool(tc.get("confirmed", False)) and tc_cat in LIBRARY_CATEGORIES
+        has_uncovered = False
+        for iid in effective_selected:
+            ov = item_overrides.get(iid)
+            ov_cat = str(ov.get("category") or "").strip() if isinstance(ov, dict) else ""
+            if not ov_cat or ov_cat not in LIBRARY_CATEGORIES:
+                has_uncovered = True
+                break
+        if has_uncovered and not tc_confirmed:
+            raise ValueError("请先确认本批整理去向后再生成预览")
+
+        _, summary, locked_entries = build_library_move_plans(
+            target_dir,
+            items,
+            draft,
+            view=safe_view,
+            conflict_policy=safe_policy,
+            allow_conflicts=allow_conflicts,
+            exclude_copy=exclude_copy,
+        )
+        all_preview_rows = summary.pop("_all_preview_rows", list(summary.get("items") or []))
+        summary["version"] = int(version or 0)
+        summary["draft_revision"] = draft_revision
+        summary["needs_target_confirm"] = False
+        summary["target_choice"] = {**tc, "category": tc_cat, "confirmed": tc_confirmed}
+        options = {
+            "view": safe_view,
+            "conflict_policy": safe_policy,
+            "allow_conflicts": allow_conflicts,
+            "exclude_copy": exclude_copy,
+            "draft_revision": draft_revision,
+            "plan_digest": summary.get("plan_digest", ""),
+        }
+        self.task_store.save_library_preview_rows(summary["preview_id"], all_preview_rows)
+        self.task_store.save_preview(
+            slot="library",
+            task_id="",
+            preview_id=summary["preview_id"],
+            scope_key=json.dumps(options, ensure_ascii=False, sort_keys=True),
+            options=options,
+            index_versions=self.file_index.get_root_versions(),
+            rules_version="",
+            summary=summary,
+            items=locked_entries,
+        )
+        return summary
+
+    def get_library_preview_items(
+        self,
+        preview_id: str,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+        status_filter: str = "",
+    ) -> Dict[str, Any]:
+        safe_id = str(preview_id or "").strip()
+        if not safe_id:
+            raise ValueError("缺少预览 ID")
+        res = self.task_store.get_library_preview_items(
+            safe_id,
+            offset=offset,
+            limit=limit,
+            status_filter=status_filter,
+        )
+        if not res.get("found"):
+            raise ValueError("未找到对应预览明细，请重新生成预览")
+        saved = self.task_store.get_preview("library")
+        res["stale"] = bool(
+            saved is None or saved.get("stale") or saved.get("preview_id") != safe_id
+        )
+        return res
+
+    def execute_library(
+        self,
+        body: Dict[str, Any],
+        progress: ScanProgress | None = None,
+        *,
+        task_id: str = "",
+    ) -> Dict[str, Any]:
+        progress = progress or ScanProgress()
+        target_dir = self._require_library_root()
+        lib_root = target_dir.resolve()
+        req = body if isinstance(body, dict) else {}
+        preview_id = str(req.get("preview_id") or "").strip()
+        if not preview_id:
+            raise ValueError("请先生成库内整理移动预览后再执行")
+
+        existing_exec = self.task_store.get_library_execution(preview_id)
+        if existing_exec is not None:
+            if existing_exec.get("status") == "failed":
+                return {
+                    "already_executed": True,
+                    "preview_id": preview_id,
+                    "task_id": existing_exec.get("task_id", ""),
+                    "status": "failed",
+                    "error": "该预览上次执行异常中断，请先刷新并检查回滚记录后重新预览",
+                }
+            return {
+                "already_executed": True,
+                "reused": existing_exec.get("status") == "running",
+                "preview_id": preview_id,
+                "task_id": existing_exec.get("task_id", ""),
+                "status": existing_exec.get("status", ""),
+                "result": existing_exec.get("result"),
+            }
+
+        saved = self.task_store.get_preview("library", include_items=True)
+        if saved is None or saved.get("stale") or saved.get("preview_id") != preview_id:
+            raise PreviewChanged("库内整理预览已过期或发生变化，请重新预览")
+
+        current_draft = self.task_store.get_library_draft()
+        saved_rev = (saved.get("options") or {}).get("draft_revision")
+        if saved_rev is None or int(current_draft.get("revision") or 0) != int(saved_rev):
+            raise PreviewChanged("库内草稿已变更，请重新生成预览后再执行")
+
+        locked_entries = list(saved.get("items") or [])
+        if not locked_entries:
+            raise ValueError("当前预览没有可执行的视频")
+
+        cur_tc = current_draft.get("target_choice") if isinstance(current_draft.get("target_choice"), dict) else {}
+        cur_tc_cat = str(cur_tc.get("category") or "").strip()
+        cur_tc_confirmed = bool(cur_tc.get("confirmed", False)) and cur_tc_cat in LIBRARY_CATEGORIES
+        cur_overrides = current_draft.get("item_overrides") if isinstance(current_draft.get("item_overrides"), dict) else {}
+        cur_excluded = {str(x) for x in (current_draft.get("excluded_items") or []) if x}
+        cur_selected = [str(x) for x in (current_draft.get("selected_items") or []) if x and str(x) not in cur_excluded]
+        check_ids = list(
+            dict.fromkeys([str(e.get("item_id") or "") for e in locked_entries if e.get("item_id")] + cur_selected)
+        )
+        has_uncovered = False
+        for iid in check_ids:
+            ov = cur_overrides.get(iid)
+            ov_cat = str(ov.get("category") or "").strip() if isinstance(ov, dict) else ""
+            if not ov_cat or ov_cat not in LIBRARY_CATEGORIES:
+                has_uncovered = True
+                break
+        if has_uncovered and not cur_tc_confirmed:
+            raise PreviewChanged("请先确认本批整理去向并重新生成预览后再执行")
+
+        saved_summary = saved.get("summary") if isinstance(saved.get("summary"), dict) else {}
+        if bool(saved_summary.get("requires_scope_confirm")) and req.get("confirm_scope") is not True:
+            raise ValueError("跨批次或超过 100 部需要额外确认操作范围")
+
+        claimed, race_exec = self.task_store.claim_library_execution(preview_id, task_id)
+        if not claimed:
+            return {
+                "already_executed": True,
+                "reused": bool(race_exec and race_exec.get("status") == "running"),
+                "preview_id": preview_id,
+                "task_id": race_exec.get("task_id", "") if race_exec else "",
+                "status": race_exec.get("status", "") if race_exec else "",
+                "result": race_exec.get("result") if race_exec else None,
+            }
+
+        try:
+            plans: List[MovePlan] = []
+            group_records: List[Dict[str, Any]] = []
+            reserved_dsts: Set[Path] = set()
+            dir_comp_cache: Dict[Path, Tuple[Optional[Dict[str, Tuple[List[str], List[str], Optional[Path]]]], str]] = {}
+            skipped_groups = 0
+            verify_errors: List[str] = []
+
+            for entry in locked_entries:
+                iid = str(entry.get("item_id") or "")
+                rel_path = str(entry.get("rel_path") or "").replace("\\", "/")
+                dst_rel = str(entry.get("dst_rel") or "")
+                category = str(entry.get("category") or "")
+                src_category = str(entry.get("src_category") or (rel_path.split("/", 1)[0] if "/" in rel_path else ""))
+                if not iid or not rel_path or not dst_rel or category not in LIBRARY_CATEGORIES:
+                    skipped_groups += 1
+                    group_records.append({"item_id": iid, "status": "skipped", "reason": "锁定条目路径非法"})
+                    continue
+                try:
+                    video_src = resolve_library_item_file(lib_root, entry)
+                    v_st = video_src.stat(follow_symlinks=False)
+                except (OSError, ValueError) as exc:
+                    skipped_groups += 1
+                    msg = f"{rel_path}: 源文件不可用或身份变化（{exc}）"
+                    verify_errors.append(msg)
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": msg})
+                    continue
+
+                video_dst = self._safe_library_dst(lib_root, dst_rel, category)
+                if video_dst is None:
+                    skipped_groups += 1
+                    msg = f"{rel_path}: 目标路径非法或超出 01～03 范围"
+                    verify_errors.append(msg)
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": msg})
+                    continue
+                if video_dst.resolve() == video_src.resolve():
+                    skipped_groups += 1
+                    group_records.append({"item_id": iid, "status": "skipped", "reason": "目标与源位置相同"})
+                    continue
+
+                # 按父目录缓存复核实时专属/共用旁车集合，防止预览后新增或新转共用旁车被遗漏/误动
+                parent_dir = video_src.parent
+                cached_dir = dir_comp_cache.get(parent_dir)
+                if cached_dir is None:
+                    try:
+                        _, _, live_map = _scan_dir_files(parent_dir, lib_root)
+                        cached_dir = (live_map, "")
+                    except (OSError, ValueError) as exc:
+                        cached_dir = (None, f"复核目录旁车失败：{exc}")
+                    dir_comp_cache[parent_dir] = cached_dir
+                live_map, live_dir_err = cached_dir
+                if live_dir_err or live_map is None:
+                    skipped_groups += 1
+                    msg = f"{rel_path}: {live_dir_err or '复核目录旁车失败'}"
+                    verify_errors.append(msg)
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": msg})
+                    continue
+                live_entry = live_map.get(rel_path)
+                expected_excl = {
+                    str(cp_entry.get("rel_path") or "").replace("\\", "/")
+                    for cp_entry in (entry.get("companions") or [])
+                    if cp_entry.get("rel_path")
+                }
+                expected_shared = {
+                    str(x).replace("\\", "/") for x in (entry.get("shared_companions") or []) if x
+                }
+                if (
+                    live_entry is None
+                    or set(live_entry[0]) != expected_excl
+                    or set(live_entry[1]) != expected_shared
+                ):
+                    skipped_groups += 1
+                    msg = f"{rel_path}: 配套文件自预览后已变化（新增或转为共用），已整组暂缓，请刷新后重新预览"
+                    verify_errors.append(msg)
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": msg})
+                    continue
+
+                comp_tuples: List[Tuple[Path, Path, int, int]] = []
+                comp_err = ""
+                for cp_entry in (entry.get("companions") or []):
+                    cp_rel = str(cp_entry.get("rel_path") or "").replace("\\", "/")
+                    cp_dst_rel = str(cp_entry.get("dst_rel") or "")
+                    cp_check = {
+                        "rel_path": cp_rel,
+                        "dev": cp_entry.get("dev"),
+                        "ino": cp_entry.get("ino"),
+                        "size": cp_entry.get("size"),
+                        "mtime_ns": cp_entry.get("mtime_ns"),
+                    }
+                    try:
+                        cp_src = resolve_library_item_file(lib_root, cp_check)
+                        cp_st = cp_src.stat(follow_symlinks=False)
+                    except (OSError, ValueError) as exc:
+                        comp_err = f"配套文件不可用或身份变化（{cp_rel}）: {exc}"
+                        break
+                    cp_dst = self._safe_library_dst(lib_root, cp_dst_rel, category)
+                    if cp_dst is None:
+                        comp_err = f"配套目标路径非法或越界（{cp_dst_rel}）"
+                        break
+                    comp_tuples.append((cp_src, cp_dst, int(cp_st.st_size), int(cp_st.st_mtime_ns)))
+
+                if comp_err:
+                    skipped_groups += 1
+                    verify_errors.append(f"{rel_path}: {comp_err}")
+                    group_records.append({"item_id": iid, "status": "needs_review", "reason": comp_err})
+                    continue
+
+                group_dsts = [video_dst, *(d for _, d, _, _ in comp_tuples)]
+                if any(d in reserved_dsts or os.path.lexists(d) for d in group_dsts):
+                    skipped_groups += 1
+                    msg = f"{rel_path}: 执行前目标出现同名文件，已整组跳过"
+                    verify_errors.append(msg)
+                    group_records.append({"item_id": iid, "status": "skipped", "reason": msg})
+                    continue
+
+                reserved_dsts.update(group_dsts)
+                src_hint = entry.get("source_hint") if isinstance(entry.get("source_hint"), dict) else {}
+                reason = str(entry.get("reason") or "库内整理工作台人工调整")
+                detected_code = str(entry.get("detected_code") or "")
+                g_key = str(video_src)
+                plans.append(MovePlan(
+                    src=video_src,
+                    dst=video_dst,
+                    category=category,
+                    reason=reason,
+                    detected_code=detected_code,
+                    status="PLANNED",
+                    size=int(v_st.st_size),
+                    mtime_ns=int(v_st.st_mtime_ns),
+                    video_group=g_key,
+                    manual_override=True,
+                    source_origin="library",
+                    source_hint=src_hint,
+                ))
+                for cp_src, cp_dst, cp_size, cp_mtime in comp_tuples:
+                    plans.append(MovePlan(
+                        src=cp_src,
+                        dst=cp_dst,
+                        category=category,
+                        reason="随主视频整组移动",
+                        detected_code=detected_code,
+                        status="PLANNED",
+                        size=cp_size,
+                        mtime_ns=cp_mtime,
+                        video_group=g_key,
+                        manual_override=True,
+                        source_origin="library",
+                        source_hint=src_hint,
+                    ))
+                group_records.append({
+                    "item_id": iid,
+                    "src": str(video_src),
+                    "dst": str(video_dst),
+                    "dst_rel": dst_rel.replace("\\", "/").strip("/"),
+                    "src_category": src_category,
+                    "category": category,
+                    "status": "pending",
+                })
+
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            undo_path = self.data_dir / f"undo_log_codes_{ts}.csv"
+            progress.stage = "移动库内文件"
+            moved = 0
+            failed = 0
+            exec_errors: List[str] = []
+            if plans:
+                moved, failed, exec_errors, _ = execute_plans(
+                    plans,
+                    undo_path,
+                    cleanup_empty_subdirs=False,
+                    protected_roots=[lib_root / c for c in LIBRARY_CATEGORIES],
+                    progress=progress,
+                    file_index=self.file_index,
+                    task_store=self.task_store,
+                    task_id=task_id,
+                    batch_origin="library",
+                )
+            stopped_early = progress.is_cancelled()
+
+            moved_item_ids: List[str] = []
+            succeeded_groups = 0
+            failed_groups = 0
+            for gr in group_records:
+                if gr["status"] != "pending":
+                    continue
+                src_p = Path(gr["src"])
+                dst_p = Path(gr["dst"])
+                if not src_p.exists() and dst_p.exists():
+                    gr["status"] = "succeeded"
+                    moved_item_ids.append(str(gr["item_id"]))
+                    succeeded_groups += 1
+                elif stopped_early and src_p.exists():
+                    gr["status"] = "skipped"
+                    gr["reason"] = "已按取消请求安全停止，保留在原位置"
+                    skipped_groups += 1
+                else:
+                    gr["status"] = "failed"
+                    failed_groups += 1
+
+            if moved_item_ids:
+                moved_set = set(moved_item_ids)
+                self.task_store.remove_library_items(moved_item_ids)
+                self.task_store.set_library_needs_rescan(True)
+                _, _, _, remaining_items = self.task_store.load_library_snapshot()
+                prune_stale_library_draft(self.task_store, moved_set, remaining_items)
+            if moved > 0:
+                cur_draft = self.task_store.get_library_draft()
+                next_tc = dict(cur_draft.get("target_choice") or {})
+                next_tc["confirmed"] = False
+                cur_draft["target_choice"] = next_tc
+                self.task_store.save_library_draft(cur_draft)
+                self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "library"])
+
+            affected_categories = sorted({
+                str(c)
+                for gr in group_records
+                if gr.get("status") == "succeeded"
+                for c in (gr.get("src_category"), gr.get("category"))
+                if c in LIBRARY_CATEGORIES
+            })
+            all_errors = verify_errors + exec_errors
+            resp: Dict[str, Any] = {
+                "mode": "EXECUTE",
+                "preview_id": preview_id,
+                "origin": "library",
+                "moved": moved,
+                "failed": failed,
+                "succeeded_groups": succeeded_groups,
+                "skipped_groups": skipped_groups,
+                "failed_groups": failed_groups,
+                "planned": len(plans),
+                "undo_log": str(undo_path) if moved > 0 else "",
+                "undo_log_name": undo_path.name if moved > 0 else "",
+                "fast_moves": progress.fast_moves,
+                "copy_moves": progress.copy_moves,
+                "archived_bytes": progress.archived_bytes,
+                "copied_bytes": progress.copied_bytes,
+                "affected_categories": affected_categories,
+                "needs_rescan": moved > 0,
+                "errors": all_errors[:50],
+                "groups": group_records[:300],
+            }
+            if stopped_early:
+                resp["stopped_early"] = True
+                resp["unprocessed"] = max(0, len(group_records) - succeeded_groups - failed_groups)
+
+            final_status = "cancelled" if stopped_early else "completed"
+            self.task_store.update_library_execution(
+                preview_id,
+                status=final_status,
+                undo_log_name=undo_path.name if moved > 0 else "",
+                result=resp,
+            )
+            self.record_log(
+                f"[库内整理执行] 成功 {succeeded_groups} 组（{moved} 个文件），跳过 {skipped_groups} 组，失败 {failed_groups} 组"
+                + ("（已按请求提前停止）" if stopped_early else "")
+            )
+            return resp
+        except Exception:
+            self.task_store.update_library_execution(preview_id, status="failed")
+            raise
 
     def get_library_item_video_path(self, item_id: str) -> Path:
         target_dir = self._require_library_root()

@@ -9,6 +9,7 @@ import errno
 import hashlib
 import json
 import os
+import posixpath
 import shutil
 import stat
 import threading
@@ -1001,7 +1002,8 @@ def execute_plans(
             plan_groups.append([p])
 
     effective_origin = batch_origin or (
-        "inbox" if any(p.source_origin == "inbox" for p in planned_list) else ""
+        "library" if any(p.source_origin == "library" for p in planned_list)
+        else ("inbox" if any(p.source_origin == "inbox" for p in planned_list) else "")
     )
     if not undo_append:
         mark_undo_batch_status(
@@ -1053,7 +1055,7 @@ def execute_plans(
                                     "is_code_review": is_code_review,
                                     "manual_override": bool(p.manual_override),
                                     "source_origin": p.source_origin,
-                                    "create_if_missing": bool(p.manual_override or p.source_origin == "inbox"),
+                                    "create_if_missing": bool(p.manual_override or p.source_origin in ("inbox", "library")),
                                     "source_tag": str(src_hint.get("source_tag") or ""),
                                     "channel_folder": str(src_hint.get("channel_folder") or ""),
                                     "source_name": str(src_hint.get("source_name") or ""),
@@ -1240,7 +1242,7 @@ def execute_plans(
                                         "category": p.category,
                                         "reason": p.reason,
                                     }
-                                    if p.manual_override or p.source_origin == "inbox":
+                                    if p.manual_override or p.source_origin in ("inbox", "library"):
                                         src_hint = p.source_hint if isinstance(p.source_hint, dict) else {}
                                         meta_payload.update({
                                             "manual_override": bool(p.manual_override),
@@ -1600,7 +1602,7 @@ def reconcile_interrupted_moves(task_store: Any, file_index: Any = None) -> Dict
                                 "category": meta_data.get("category"),
                                 "reason": meta_data.get("reason"),
                             }
-                            if meta_data.get("create_if_missing") or meta_data.get("manual_override") or meta_data.get("source_origin") == "inbox":
+                            if meta_data.get("create_if_missing") or meta_data.get("manual_override") or meta_data.get("source_origin") in ("inbox", "library"):
                                 rec_meta.update({
                                     "create_if_missing": True,
                                     "manual_override": bool(meta_data.get("manual_override")),
@@ -2251,6 +2253,285 @@ def _owning_allowed_root(path: Path, allowed_roots: List[Path]) -> Optional[Path
     return max(matched, key=lambda r: len(r.parts))
 
 
+def _read_undo_state_readonly(csv_path: Path) -> Dict[str, Any]:
+    state_path = _undo_state_path(csv_path)
+    try:
+        if state_path.is_symlink() or not state_path.is_file():
+            return {}
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _undo_ident_tuple(
+    dev: Any,
+    ino: Any,
+    size: Any,
+    mtime_ns: Any,
+) -> Optional[Tuple[str, str, int, int]]:
+    d = str(dev if dev is not None else "").strip()
+    i = str(ino if ino is not None else "").strip()
+    s = _parse_optional_int(size)
+    m = _parse_optional_int(mtime_ns)
+    if not d or not i or s is None or m is None or s < 0 or m <= 0:
+        return None
+    return (d, i, s, m)
+
+
+def find_undo_dependent_batches(
+    undo_log_path: Path,
+    target_root: Path,
+    task_store: Any = None,
+    *,
+    legacy_target_root: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """核查是否存在尚未回滚的后续批次依赖于当前批次 ``undo_log_path`` 的目标文件。
+
+    若批次 A 的未回滚 ``current_path`` 被批次 B 的未回滚 ``move_journal.src`` 移动走，
+    且文件身份一致（或任一方缺失身份时路径键一致且另一方无冲突记录），则返回依赖批次列表，
+    防止直接逆序回滚 A 破坏批次依赖链。
+    """
+    if (
+        task_store is None
+        or not hasattr(task_store, "list_committed_move_journal_rows")
+        or not undo_log_path.exists()
+    ):
+        return []
+
+    def _cmp_key(raw_path: str) -> str:
+        raw = str(raw_path or "").strip()
+        if not raw:
+            return ""
+        remapped = remap_legacy_path(Path(raw), legacy_target_root, target_root)
+        norm = str(remapped).replace("\\", "/")
+        if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+            drive, rest = norm[:2].lower(), norm[2:]
+            rest = rest if rest.startswith("/") else "/" + rest
+            norm = drive + posixpath.normpath(rest)
+        elif norm.startswith("//"):
+            norm = "/" + posixpath.normpath(norm[1:])
+        else:
+            norm = posixpath.normpath(norm)
+        return norm.lower() if os.name == "nt" else norm
+
+    a_name = undo_log_path.name
+    try:
+        with undo_log_path.open("r", newline="", encoding="utf-8-sig") as f:
+            a_rows = list(csv.DictReader(f))
+    except (OSError, csv.Error, UnicodeError):
+        return []
+    if not a_rows:
+        return []
+
+    try:
+        committed_rows = list(task_store.list_committed_move_journal_rows() or [])
+    except Exception:
+        return []
+    if not committed_rows:
+        return []
+
+    undo_batches_map: Dict[str, Dict[str, Any]] = {}
+    if hasattr(task_store, "list_undo_batches_map"):
+        try:
+            undo_batches_map = dict(task_store.list_undo_batches_map() or {})
+        except Exception:
+            undo_batches_map = {}
+
+    uj_committed_map: Dict[str, Set[str]] = {}
+    if hasattr(task_store, "list_committed_undo_row_keys_map"):
+        try:
+            uj_committed_map = {
+                str(k): {str(rk) for rk in (v or set())}
+                for k, v in (task_store.list_committed_undo_row_keys_map() or {}).items()
+            }
+        except Exception:
+            uj_committed_map = {}
+
+    # 合并批次 A 的已回滚行索引
+    a_state = derive_undo_batch_status(undo_log_path, task_store)
+    a_restored_set: Set[str] = {str(x) for x in (a_state.get("restored_rows") or []) if str(x) != ""}
+
+    # 从 committed move_journal 补充批次 A 缺失的目标身份
+    a_mj_ident: Dict[Tuple[str, str], Tuple[str, str, int, int]] = {}
+    for row in committed_rows:
+        b_name = str(
+            row.get("undo_log_name")
+            or (Path(str(row.get("undo_log") or "")).name if row.get("undo_log") else "")
+        )
+        if b_name != a_name:
+            continue
+        dst_k = _cmp_key(str(row.get("dst") or ""))
+        src_k = _cmp_key(str(row.get("src") or ""))
+        d_sz = row.get("dst_size") if _parse_optional_int(row.get("dst_size")) not in (None, 0) else row.get("src_size")
+        d_mt = row.get("dst_mtime_ns") if _parse_optional_int(row.get("dst_mtime_ns")) not in (None, 0) else row.get("src_mtime_ns")
+        ident = _undo_ident_tuple(row.get("dst_dev"), row.get("dst_ino"), d_sz, d_mt)
+        if dst_k and src_k and ident is not None:
+            a_mj_ident[(dst_k, src_k)] = ident
+
+    a_active_by_dst: Dict[str, List[Optional[Tuple[str, str, int, int]]]] = {}
+    for idx, row in enumerate(a_rows):
+        if str(idx) in a_restored_set:
+            continue
+        raw_cur = str(row.get("current_path") or "").strip()
+        raw_orig = str(row.get("original_path") or "").strip()
+        if not raw_cur:
+            continue
+        dst_k = _cmp_key(raw_cur)
+        src_k = _cmp_key(raw_orig)
+        ident = _undo_ident_tuple(
+            row.get("dst_dev"),
+            row.get("dst_ino"),
+            row.get("dst_size"),
+            row.get("dst_mtime_ns"),
+        )
+        if ident is None:
+            ident = a_mj_ident.get((dst_k, src_k))
+        a_active_by_dst.setdefault(dst_k, []).append(ident)
+
+    if not a_active_by_dst:
+        return []
+
+    # 按需缓存每个候选后续批次 B 的状态与已回滚 (dst, src) 边集合
+    b_info_cache: Dict[str, Tuple[bool, str, Set[Tuple[str, str]]]] = {}
+
+    def _get_b_info(b_name: str) -> Tuple[bool, str, Set[Tuple[str, str]]]:
+        cached = b_info_cache.get(b_name)
+        if cached is not None:
+            return cached
+        db_batch = undo_batches_map.get(b_name)
+        if db_batch is None and hasattr(task_store, "get_undo_batch"):
+            try:
+                db_batch = task_store.get_undo_batch(b_name)
+            except Exception:
+                db_batch = None
+        db_batch = db_batch or {}
+
+        b_csv_path = undo_log_path.parent / b_name
+        b_state = _read_undo_state_readonly(b_csv_path) if b_csv_path.parent.is_dir() else {}
+
+        restored_set: Set[str] = set()
+        for src_list in (
+            db_batch.get("restored_rows") or [],
+            b_state.get("restored_rows") or [],
+        ):
+            if isinstance(src_list, (list, set, tuple)):
+                restored_set.update(str(x) for x in src_list if str(x) != "")
+        if b_name in uj_committed_map:
+            restored_set.update(uj_committed_map[b_name])
+        elif hasattr(task_store, "get_committed_undo_row_keys"):
+            try:
+                restored_set.update(str(x) for x in (task_store.get_committed_undo_row_keys(b_name) or []) if str(x) != "")
+            except Exception:
+                pass
+
+        reverted_edges: Set[Tuple[str, str]] = set()
+        b_rows: List[Dict[str, str]] = []
+        try:
+            if b_csv_path.is_file() and not b_csv_path.is_symlink():
+                with b_csv_path.open("r", newline="", encoding="utf-8-sig") as bf:
+                    b_rows = list(csv.DictReader(bf))
+        except (OSError, csv.Error, UnicodeError):
+            b_rows = []
+
+        for idx, br in enumerate(b_rows):
+            if str(idx) in restored_set:
+                reverted_edges.add((
+                    _cmp_key(str(br.get("current_path") or "")),
+                    _cmp_key(str(br.get("original_path") or "")),
+                ))
+
+        fully_reverted = bool(db_batch.get("completed")) or (
+            bool(b_rows) and all(str(idx) in restored_set for idx in range(len(b_rows)))
+        )
+        if not db_batch and not b_rows and bool(b_state.get("completed")):
+            fully_reverted = True
+        b_origin = str(db_batch.get("origin") or b_state.get("origin") or "").strip()
+        info = (fully_reverted, b_origin, reverted_edges)
+        b_info_cache[b_name] = info
+        return info
+
+    # 预先收集每个 b_src_key 在活跃批次中的所有身份记录，用于缺失身份时的冲突判定
+    active_b_rows: List[Tuple[str, str, str, str, Optional[Tuple[str, str, int, int]]]] = []
+    b_src_ident_counts: Dict[str, Set[Optional[Tuple[str, str, int, int]]]] = {}
+    for row in committed_rows:
+        b_name = str(
+            row.get("undo_log_name")
+            or (Path(str(row.get("undo_log") or "")).name if row.get("undo_log") else "")
+        )
+        if not b_name or b_name == a_name:
+            continue
+        fully_reverted, _b_origin, reverted_edges = _get_b_info(b_name)
+        if fully_reverted:
+            continue
+        raw_src = str(row.get("src") or "").strip()
+        raw_dst = str(row.get("dst") or "").strip()
+        b_src_k = _cmp_key(raw_src)
+        b_dst_k = _cmp_key(raw_dst)
+        if not b_src_k or b_src_k not in a_active_by_dst:
+            continue
+        if (b_dst_k, b_src_k) in reverted_edges:
+            continue
+        b_src_ident = _undo_ident_tuple(
+            row.get("src_dev"),
+            row.get("src_ino"),
+            row.get("src_size"),
+            row.get("src_mtime_ns"),
+        )
+        active_b_rows.append((b_name, b_src_k, raw_src, b_dst_k, b_src_ident))
+        b_src_ident_counts.setdefault(b_src_k, set()).add(b_src_ident)
+
+    deps_by_batch: Dict[str, Dict[str, Any]] = {}
+    for b_name, b_src_k, raw_src, _b_dst_k, b_src_ident in active_b_rows:
+        a_idents = a_active_by_dst.get(b_src_k, [])
+        if not a_idents:
+            continue
+        matched = False
+        if b_src_ident is not None:
+            if any(aid == b_src_ident for aid in a_idents if aid is not None):
+                matched = True
+            elif all(aid is None for aid in a_idents) and len(a_idents) == 1:
+                # A 侧缺身份且路径唯一无冲突时提示依赖，避免静默漏拦
+                known_b_idents = {x for x in b_src_ident_counts.get(b_src_k, set()) if x is not None}
+                if len(known_b_idents) <= 1:
+                    matched = True
+        else:
+            # B 侧缺身份时，仅在路径唯一且 A 侧无冲突身份记录时提示依赖
+            distinct_a_idents = {aid for aid in a_idents if aid is not None}
+            if len(a_idents) == 1 and len(distinct_a_idents) <= 1:
+                known_b_idents = {x for x in b_src_ident_counts.get(b_src_k, set()) if x is not None}
+                if not known_b_idents:
+                    matched = True
+
+        if not matched:
+            continue
+        _, b_origin, _ = _get_b_info(b_name)
+        entry = deps_by_batch.get(b_name)
+        if entry is None:
+            entry = {
+                "batch_name": b_name,
+                "origin": b_origin,
+                "keys": set(),
+                "sample_paths": [],
+            }
+            deps_by_batch[b_name] = entry
+        if b_src_k not in entry["keys"]:
+            entry["keys"].add(b_src_k)
+            if len(entry["sample_paths"]) < 3:
+                entry["sample_paths"].append(raw_src)
+
+    out: List[Dict[str, Any]] = []
+    for b_name in sorted(deps_by_batch.keys()):
+        entry = deps_by_batch[b_name]
+        out.append({
+            "batch_name": b_name,
+            "origin": entry["origin"],
+            "count": len(entry["keys"]),
+            "sample_paths": entry["sample_paths"],
+        })
+    return out
+
+
 def run_undo(
     undo_log_path: Path,
     source_root: Path,
@@ -2295,15 +2576,31 @@ def run_undo(
     if csv_check.get("repaired"):
         state = derive_undo_batch_status(undo_log_path, task_store)
 
+    source_root = source_root.resolve()
+    target_root = target_root.resolve()
+
+    # 逆序回滚依赖守卫：在移动任何文件或改动批次状态之前阻断已被后续批次移动的回滚请求
+    dependents = find_undo_dependent_batches(
+        undo_log_path,
+        target_root,
+        task_store,
+        legacy_target_root=legacy_target_root,
+    )
+    if dependents:
+        names = "、".join(str(d["batch_name"]) for d in dependents[:5])
+        total_cnt = sum(int(d["count"]) for d in dependents)
+        msg = (
+            f"无法直接整批回滚 {undo_log_path.name}：其中 {total_cnt} 个文件已被后续批次移动"
+            f"（请先撤回：{names}），再重试回滚本批"
+        )
+        return 0, total_cnt or 1, [msg]
+
     restored = 0
     failed = 0
     errors: List[str] = []
 
     with undo_log_path.open("r", newline="", encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
-
-    source_root = source_root.resolve()
-    target_root = target_root.resolve()
     allowed_roots: List[Path] = []
     for candidate in (allowed_source_roots or []):
         try:
