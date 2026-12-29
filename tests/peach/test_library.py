@@ -346,14 +346,16 @@ class PeachLibraryStoreAndCoreTests(unittest.TestCase):
             self.assertEqual(by_name["SSIS-101.mp4"]["detected_code"], "SSIS-101")
             self.assertFalse(by_name["SSIS-101.mp4"]["is_suspicious_01"])
 
-            # 人工确认但不在自动系列内的 MIDA-849 -> manual（仍命中 review_01 供主动复核）
+            # 人工确认但不在自动系列内的 MIDA-849 -> manual（默认排除在 review_01 误归档复查之外，仍可按 code_status="manual" 检索）
             self.assertEqual(by_name["MIDA-849.mp4"]["code_status"], "manual")
             self.assertEqual(by_name["MIDA-849.mp4"]["detected_code"], "MIDA-849")
-            self.assertTrue(by_name["MIDA-849.mp4"]["is_suspicious_01"])
+            self.assertFalse(by_name["MIDA-849.mp4"]["is_suspicious_01"])
 
-            # 验证 review_01 预设过滤与 payload 计数
+            # 验证 review_01 预设过滤、code_status="manual" 检索与 payload 计数
             susp = filter_library_items(items, preset="review_01")
-            self.assertEqual(len(susp), 5)
+            self.assertEqual(len(susp), 4)
+            manual_hits = filter_library_items(items, code_status="manual")
+            self.assertEqual([it["filename"] for it in manual_hits], ["MIDA-849.mp4"])
             batches = store.load_library_batch_summaries()
             payload = build_library_groups_payload(
                 items,
@@ -365,8 +367,8 @@ class PeachLibraryStoreAndCoreTests(unittest.TestCase):
                 view="batch",
                 preset="review_01",
             )
-            self.assertEqual(payload["counts"]["suspicious_01"], 5)
-            self.assertEqual(payload["counts"]["manual_other_01"], 1)
+            self.assertEqual(payload["counts"]["suspicious_01"], 4)
+            self.assertEqual(payload["counts"]["manual_other_01"], 2)
             self.assertTrue(payload["read_only"])
             self.assertFalse(payload["execution_enabled"])
             self.assertNotIn("history", payload["draft"])

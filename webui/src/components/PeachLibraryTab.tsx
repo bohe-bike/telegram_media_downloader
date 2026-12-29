@@ -1064,18 +1064,22 @@ export function PeachLibraryTab({
         ? mobileTargetBtnRef.current
         : activeEl
     }
+    activePreviewIdRef.current = ''
     setLoadingPreview(true)
     setShowTargetSheet(false)
+    setScopeConfirmed(false)
     setOnlyPlannedHint(false)
     try {
       await saveChainRef.current
       if (previewSeq !== previewReqSeqRef.current) return
       const pendingErr = lastSaveErrorRef.current
       if (pendingErr?.isConflict) {
+        clearPreviewState(false)
         onNoticeRef.current('warning', '草稿或清单版本已更新，请点击右上角「检查变化」刷新后再预览')
         return
       }
       if (pendingErr?.kind === 'other' || failedOtherOpsRef.current.size > 0) {
+        clearPreviewState(false)
         const failedLabels = Array.from(failedOtherOpsRef.current.values()).map((it) => it.label)
         const detail = !privacyModeRef.current && failedLabels.length > 0
           ? `（${failedLabels.join('、')}）`
@@ -1106,7 +1110,10 @@ export function PeachLibraryTab({
         targetDirtyRef.current = true
         latestChoiceRef.current = merged
         const ok = await persistDraft({ target_choice: merged }, { preservePreviewRequest: true })
-        if (!ok || previewSeq !== previewReqSeqRef.current) return
+        if (!ok || previewSeq !== previewReqSeqRef.current) {
+          if (previewSeq === previewReqSeqRef.current) clearPreviewState(false)
+          return
+        }
       }
       const res = await api.previewPeachLibrary({
         view: reqView,
@@ -1118,6 +1125,7 @@ export function PeachLibraryTab({
       })
       if (previewSeq !== previewReqSeqRef.current) return
       if (res.needs_target_confirm) {
+        clearPreviewState(false)
         onNoticeRef.current('warning', res.notice || '请先确认本批目标去向后再预览移动')
         void loadGroupsRef.current()
         return
@@ -1162,7 +1170,12 @@ export function PeachLibraryTab({
   }
 
   const handleExecute = async () => {
+    if (loadingPreview || executing) return
     if (!previewResult || !previewResult.execution_enabled) return
+    if (activePreviewIdRef.current !== previewResult.preview_id) {
+      onNoticeRef.current('warning', '预览正在更新或已失效，请等待新预览生成后再确认')
+      return
+    }
     const planned = previewResult.planned_video_count ?? 0
     if (planned <= 0) return
     if (previewResult.requires_scope_confirm && !scopeConfirmed) {
@@ -3003,16 +3016,22 @@ export function PeachLibraryTab({
                   type="button"
                   className="btn btn--primary btn--sm"
                   disabled={
-                    executing
+                    loadingPreview
+                    || executing
                     || savingDraft
                     || busy
                     || !previewResult.execution_enabled
                     || previewResult.planned_video_count <= 0
+                    || activePreviewIdRef.current !== previewResult.preview_id
                     || (previewResult.requires_scope_confirm && !scopeConfirmed)
                   }
                   onClick={() => void handleExecute()}
                 >
-                  {executing ? '提交中…' : `确认移动 ${previewResult.planned_video_count} 部`}
+                  {loadingPreview
+                    ? '正在更新预览…'
+                    : executing
+                      ? '提交中…'
+                      : `确认移动 ${previewResult.planned_video_count} 部`}
                 </button>
               </div>
             </>
@@ -3035,6 +3054,11 @@ export function PeachLibraryTab({
           const hasConflictBar = conflictsIncluded || pendingReviewCount > 0 || previewResult.missing_code_01_count > 0
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {loadingPreview && (
+                <div className="lib-warn-callout" role="status" style={{ fontSize: 12.5 }}>
+                  正在按最新选项重新生成预览，旧预览已失效，请稍候…
+                </div>
+              )}
               {/* §1.4 顶部汇总与细项计数 */}
               <div className="card" style={{ padding: '12px 14px', background: 'var(--surface-2)', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div style={{ fontSize: 14, fontWeight: 700 }}>
@@ -3148,7 +3172,7 @@ export function PeachLibraryTab({
                       <button
                         type="button"
                         className="btn btn--primary btn--sm"
-                        disabled={executing || busy || !previewResult.execution_enabled}
+                        disabled={loadingPreview || executing || busy || !previewResult.execution_enabled}
                         onClick={() => {
                           if (previewResult.requires_scope_confirm && !scopeConfirmed) {
                             setOnlyPlannedHint(true)

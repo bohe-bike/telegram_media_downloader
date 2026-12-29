@@ -917,6 +917,47 @@ class PeachLibraryP0BCoreTests(unittest.TestCase):
             self.assertIn(f"{SCRAPABLE}/未动/stay_0.mp4", rels)
             self.assertEqual(len(items0), 5)
 
+    def test_unrelated_dirs_held_counts_do_not_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            data_dir = base / "data"
+            store = TaskStore(data_dir / "tasks.sqlite3")
+
+            _touch(lib / SCRAPABLE / "dirA" / "pick.mp4", b"va")
+            _touch(lib / SCRAPABLE / "dirB" / "kept.mp4", b"vb")
+            _touch(lib / SCRAPABLE / "dirC" / "deferred.mp4", b"vc")
+
+            items = _scan_items(lib, data_dir, store)
+            by_name = {it["filename"]: it for it in items}
+            for fname, dec in (("kept.mp4", "keep"), ("deferred.mp4", "defer")):
+                it = by_name[fname]
+                store.set_library_review_decision(
+                    it["item_id"],
+                    dec,
+                    dev=it["dev"],
+                    ino=it["ino"],
+                    size=it["size"],
+                    mtime_ns=it["mtime_ns"],
+                )
+            items = _scan_items(lib, data_dir, store)
+            by_name = {it["filename"]: it for it in items}
+
+            # 含一段已清空且与 dirA 无交集的旧历史快照，不应泄露 keep/defer 统计
+            draft = {
+                "selected_items": [by_name["pick.mp4"]["item_id"]],
+                "excluded_items": [],
+                "item_overrides": {},
+                "target_choice": {"category": SOCIAL, "mode": "keep_collection", "source": "糖心"},
+                "history": [
+                    {"selected_items": [by_name["kept.mp4"]["item_id"], by_name["deferred.mp4"]["item_id"]]},
+                ],
+            }
+            _, summary, _ = build_library_move_plans(lib, items, draft, view="dir")
+            self.assertEqual(summary["planned_video_count"], 1)
+            self.assertEqual(summary["kept_count"], 0)
+            self.assertEqual(summary["deferred_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

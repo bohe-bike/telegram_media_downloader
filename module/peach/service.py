@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from uuid import uuid4
 
 from .classifier import (
@@ -573,7 +573,12 @@ class PeachService:
                                     task_store=self.task_store,
                                     task_id=f"auto-organize-{ts}",
                                 )
-                                self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance"])
+                                if moved > 0 and self.library_root is not None:
+                                    self._refresh_library_paths(
+                                        self.library_root,
+                                        [p for plan in plans if plan.status == "PLANNED" for p in (plan.src, plan.dst)],
+                                    )
+                                self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "library"])
                                 self.record_log(
                                     f"[定时整理] 移动 {moved} 个文件，清理空子目录 {removed_dirs} 个，失败 {failed} 个"
                                 )
@@ -860,7 +865,12 @@ class PeachService:
             if stopped_early:
                 resp["stopped_early"] = True
                 resp["unprocessed"] = max(0, resp["planned"] - moved - failed)
-            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance"])
+            if moved > 0:
+                self._refresh_library_paths(
+                    target_dir,
+                    [p for plan in plans if plan.status == "PLANNED" for p in (plan.src, plan.dst)],
+                )
+            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "library"])
             self.record_log(
                 f"[手动整理] 移动 {moved} 个，清理空子目录 {removed_dirs} 个，失败 {failed} 个"
                 + ("（已按请求提前停止）" if stopped_early else "")
@@ -1012,11 +1022,10 @@ class PeachService:
         if execute:
             self.latest_preview_path.unlink(missing_ok=True)
             if self.library_root is not None and result.get("removed", 0) > 0:
-                self._refresh_inbox_paths(
-                    self.library_root,
-                    [Path(i.path) for i in items if getattr(i, "path", None) is not None],
-                )
-            self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance", "inbox"])
+                removed_paths = [Path(i.path) for i in items if getattr(i, "path", None) is not None]
+                self._refresh_inbox_paths(self.library_root, removed_paths)
+                self._refresh_library_paths(self.library_root, removed_paths)
+            self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance", "inbox", "library"])
             self.record_log(
                 f"[媒体清理] 已移入回收站 {result['removed']} 个，失败 {result['failed']} 个"
                 + ("（已按请求提前停止）" if result.get("stopped_early") else "")
@@ -1457,6 +1466,38 @@ class PeachService:
                 self.task_store.set_inbox_needs_rescan(True)
             return False
 
+    def _refresh_library_paths(self, target_dir: Path, paths: Iterable[Path]) -> Tuple[bool, bool]:
+        """对位于 ``01``～``03`` 内的受影响路径执行局部增量库内刷新，返回 ``(refreshed, needs_rescan)``。"""
+        lib_root = target_dir.resolve()
+        roots = [lib_root]
+        if self.legacy_target_dir is not None:
+            roots.append(self.legacy_target_dir.resolve())
+        affected_dirs: Set[Path] = set()
+        for raw_p in paths:
+            if raw_p is None:
+                continue
+            p_str = str(raw_p)
+            for root in roots:
+                rel = _extract_rel_under_root(p_str, root)
+                if rel and rel.split("/", 1)[0] in LIBRARY_CATEGORIES:
+                    affected_dirs.add((lib_root / rel).parent)
+                    break
+        if not affected_dirs:
+            return False, False
+        try:
+            rescan_library_dirs(
+                lib_root,
+                self.data_dir,
+                self.task_store,
+                affected_dirs,
+            )
+            return True, False
+        except Exception as exc:
+            LOGGER.warning("局部刷新库内清单失败: %s", exc)
+            if hasattr(self.task_store, "set_library_needs_rescan"):
+                self.task_store.set_library_needs_rescan(True)
+            return False, True
+
     def restore_trash(self, token: str) -> Dict[str, Any]:
         with self.task_lock:
             self.latest_preview_path.unlink(missing_ok=True)
@@ -1473,7 +1514,8 @@ class PeachService:
             self.cleanup.restore(str(token))
             if self.library_root is not None and orig_path is not None:
                 self._refresh_inbox_paths(self.library_root, [orig_path])
-            self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance", "inbox"])
+                self._refresh_library_paths(self.library_root, [orig_path])
+            self.task_store.mark_stale(["cleanup:duplicate", "cleanup:dislike", "organize", "clean-tags", "maintenance", "inbox", "library"])
         return {"ok": True}
 
     def _record_batch_roots(self, undo_log_name: str, src_paths: List[Path]) -> None:
@@ -1611,7 +1653,7 @@ class PeachService:
                         inbox_needs_rescan = True
                         if hasattr(self.task_store, "set_inbox_needs_rescan"):
                             self.task_store.set_inbox_needs_rescan(True)
-            if restored > 0 and is_library_batch:
+            if restored > 0 and log_path.is_file():
                 before_rows = {str(x) for x in (before_state.get("restored_rows") or [])}
                 after_rows = {str(x) for x in (after_state.get("restored_rows") or [])}
                 newly_restored = after_rows - before_rows
@@ -1633,51 +1675,53 @@ class PeachService:
                             return rel
                     return ""
 
-                if log_path.is_file():
-                    try:
-                        with log_path.open("r", encoding="utf-8-sig", newline="") as fh:
-                            for idx, row in enumerate(csv.DictReader(fh)):
-                                if target_row_keys is not None and str(idx) not in target_row_keys:
-                                    continue
-                                src_val = str(row.get("original_path") or row.get("src") or "").strip()
-                                cur_val = str(row.get("current_path") or row.get("dst") or "").strip()
-                                orig_rel = _lib_rel_path(src_val)
-                                cur_rel = _lib_rel_path(cur_val)
-                                if orig_rel:
-                                    reopen_ids.append(anonymous_item_id(orig_rel))
-                                    affected_lib_dirs.add((target_dir / orig_rel).parent)
-                                if cur_rel:
-                                    cur_id = anonymous_item_id(cur_rel)
-                                    moved_back_cur_ids.append(cur_id)
-                                    reopen_ids.append(cur_id)
-                                    affected_lib_dirs.add((target_dir / cur_rel).parent)
-                    except Exception as exc:
-                        LOGGER.warning("回滚库内批次后解析恢复清单失败: %s", exc)
-                reopen_ids = list(dict.fromkeys(reopen_ids))
-                moved_back_cur_ids = list(dict.fromkeys(moved_back_cur_ids))
-                if reopen_ids:
-                    self.task_store.delete_library_review_decisions(reopen_ids)
-                if affected_lib_dirs:
-                    try:
-                        rescan_library_dirs(
-                            target_dir,
-                            self.data_dir,
-                            self.task_store,
-                            affected_lib_dirs,
-                        )
-                        library_refreshed = True
-                        library_needs_rescan = False
-                    except Exception as exc:
-                        LOGGER.warning("回滚库内批次后局部刷新清单失败: %s", exc)
+                try:
+                    with log_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                        for idx, row in enumerate(csv.DictReader(fh)):
+                            if target_row_keys is not None and str(idx) not in target_row_keys:
+                                continue
+                            src_val = str(row.get("original_path") or row.get("src") or "").strip()
+                            cur_val = str(row.get("current_path") or row.get("dst") or "").strip()
+                            orig_rel = _lib_rel_path(src_val)
+                            cur_rel = _lib_rel_path(cur_val)
+                            if orig_rel:
+                                reopen_ids.append(anonymous_item_id(orig_rel))
+                                affected_lib_dirs.add((target_dir / orig_rel).parent)
+                            if cur_rel:
+                                cur_id = anonymous_item_id(cur_rel)
+                                moved_back_cur_ids.append(cur_id)
+                                reopen_ids.append(cur_id)
+                                affected_lib_dirs.add((target_dir / cur_rel).parent)
+                except Exception as exc:
+                    LOGGER.warning("回滚后解析库内恢复清单失败: %s", exc)
+                if is_library_batch or affected_lib_dirs or moved_back_cur_ids:
+                    reopen_ids = list(dict.fromkeys(reopen_ids))
+                    moved_back_cur_ids = list(dict.fromkeys(moved_back_cur_ids))
+                    if is_library_batch and reopen_ids:
+                        self.task_store.delete_library_review_decisions(reopen_ids)
+                    elif moved_back_cur_ids:
+                        self.task_store.delete_library_review_decisions(moved_back_cur_ids)
+                    if affected_lib_dirs:
+                        try:
+                            rescan_library_dirs(
+                                target_dir,
+                                self.data_dir,
+                                self.task_store,
+                                affected_lib_dirs,
+                            )
+                            library_refreshed = True
+                            library_needs_rescan = False
+                        except Exception as exc:
+                            LOGGER.warning("回滚后局部刷新库内清单失败: %s", exc)
+                            if moved_back_cur_ids:
+                                self.task_store.remove_library_items(moved_back_cur_ids)
+                            self.task_store.set_library_needs_rescan(True)
+                            library_needs_rescan = True
+                    elif is_library_batch:
                         if moved_back_cur_ids:
                             self.task_store.remove_library_items(moved_back_cur_ids)
                         self.task_store.set_library_needs_rescan(True)
                         library_needs_rescan = True
-                else:
-                    if moved_back_cur_ids:
-                        self.task_store.remove_library_items(moved_back_cur_ids)
-                    self.task_store.set_library_needs_rescan(True)
-                    library_needs_rescan = True
             self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "inbox", "library"])
             self.record_log(f"[撤销回滚] {safe_name}: 恢复 {restored} 个，失败 {failed} 个")
             out: Dict[str, Any] = {
@@ -1692,8 +1736,6 @@ class PeachService:
                 out["inbox_needs_rescan"] = True
             if library_refreshed:
                 out["library_refreshed"] = True
-            if library_needs_rescan:
-                out["library_needs_rescan"] = True
             if library_needs_rescan:
                 out["library_needs_rescan"] = True
             if was_completed and after_state.get("status") == "completed":
@@ -2448,7 +2490,16 @@ class PeachService:
                 cur_draft["target_choice"] = next_tc
                 self.task_store.save_inbox_draft(cur_draft)
 
-            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "inbox"])
+            library_refreshed = False
+            library_needs_rescan = False
+            if moved > 0:
+                dst_paths = [
+                    Path(str(gr["dst"]))
+                    for gr in group_records
+                    if gr.get("status") == "succeeded" and gr.get("dst")
+                ]
+                library_refreshed, library_needs_rescan = self._refresh_library_paths(lib_root, dst_paths)
+            self.task_store.mark_stale(["organize", "cleanup:duplicate", "clean-tags", "maintenance", "inbox", "library"])
             all_errors = verify_errors + exec_errors
             resp: Dict[str, Any] = {
                 "mode": "EXECUTE",
@@ -2466,6 +2517,8 @@ class PeachService:
                 "copy_moves": progress.copy_moves,
                 "archived_bytes": progress.archived_bytes,
                 "copied_bytes": progress.copied_bytes,
+                "library_refreshed": library_refreshed,
+                "library_needs_rescan": library_needs_rescan,
                 "errors": all_errors[:50],
                 "groups": group_records[:300],
             }

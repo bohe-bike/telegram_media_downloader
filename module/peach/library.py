@@ -769,7 +769,7 @@ def reconcile_history_batches(
                 iid = str(linked_item["item_id"])
                 if linked_item.get("category") == SCRAPABLE:
                     in_01_count += 1
-                    if linked_item.get("manual_override") and linked_item.get("code_status") != "reliable":
+                    if linked_item.get("manual_override") and linked_item.get("code_status") not in ("reliable", "manual"):
                         in_01_no_code_manual_count += 1
 
                 lk = (batch_name, iid)
@@ -1366,7 +1366,7 @@ def scan_library(
             it["category"] == SCRAPABLE
             and from_inbox
             and it.get("manual_override")
-            and it.get("code_status") != "reliable"
+            and it.get("code_status") not in ("reliable", "manual")
         )
         it["is_suspicious_01"] = is_susp_01
         if is_susp_01:
@@ -1505,7 +1505,7 @@ def rescan_library_dirs(
         "batch_count": 0,
         "elapsed_ms": 0,
         "rules_version": LIBRARY_RULES_VERSION,
-        "needs_rescan": False,
+        "needs_rescan": prev_version <= 0,
     }
 
     # 保留未受影响目录中的既有条目原样不变
@@ -1599,7 +1599,7 @@ def rescan_library_dirs(
             cat == SCRAPABLE
             and from_inbox
             and it.get("manual_override")
-            and it.get("code_status") != "reliable"
+            and it.get("code_status") not in ("reliable", "manual")
         )
         it["is_suspicious_01"] = is_susp_01
         if is_susp_01:
@@ -1643,7 +1643,7 @@ def _is_suspicious_01_item(item: Dict[str, Any]) -> bool:
         item.get("category") == SCRAPABLE
         and item.get("from_inbox")
         and item.get("manual_override")
-        and item.get("code_status") != "reliable"
+        and item.get("code_status") not in ("reliable", "manual")
     )
 
 
@@ -2293,20 +2293,19 @@ def build_library_move_plans(
             context_ids |= resolve_library_group_item_ids(items, gk)
         for hist_snap in (draft.get("history") or []):
             if isinstance(hist_snap, dict):
-                context_ids |= {str(x) for x in (hist_snap.get("selected_items") or []) if x}
+                hist_sel = {str(x) for x in (hist_snap.get("selected_items") or []) if x}
+                if hist_sel & selected_item_ids:
+                    context_ids |= hist_sel
         selected_parents: Set[str] = set()
         selected_view_groups: Set[str] = set()
         selected_top_dirs: Set[str] = set()
         selected_batch_names: Set[str] = set()
-        selected_categories: Set[str] = set()
         for it in items:
             iid = str(it.get("item_id") or "")
             if iid not in selected_item_ids:
                 continue
             cat = str(it.get("category") or "")
             p_rel = str(it.get("parent_rel") or "")
-            if cat:
-                selected_categories.add(cat)
             if p_rel:
                 selected_parents.add(p_rel)
                 if cat and _category_sub_dir(cat, p_rel) != ".":
@@ -2340,15 +2339,6 @@ def build_library_move_plans(
                 kept_count += 1
             elif dec == "defer":
                 deferred_count += 1
-        if kept_count == 0 and deferred_count == 0 and selected_categories:
-            for it in items:
-                if str(it.get("category") or "") not in selected_categories:
-                    continue
-                dec = str(it.get("review_decision") or "")
-                if dec == "keep":
-                    kept_count += 1
-                elif dec == "defer":
-                    deferred_count += 1
 
     namer = TargetNames()
     plans: List[MovePlan] = []
@@ -2498,7 +2488,7 @@ def build_library_move_plans(
 
         # 无可靠番号归入 01 可刮削影视默认拦截，不允许 allow_conflicts 绕过，仅逐片覆盖放行
         targets_scrapable = dst_rel == SCRAPABLE or dst_rel.startswith(f"{SCRAPABLE}/")
-        has_reliable_code = str(it.get("code_status") or "").lower() == "reliable"
+        has_reliable_code = str(it.get("code_status") or "").lower() in ("reliable", "manual")
         manual_01_confirmed = (
             has_override
             and choice_cat == SCRAPABLE

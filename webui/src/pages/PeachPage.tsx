@@ -779,6 +779,7 @@ export function PeachPage({ onAuthRequired }: Props) {
         } else if (kind === 'inbox-execute') {
           markAllPreviewsStale()
           setInboxRefreshTick((t) => t + 1)
+          setLibraryRefreshTick((t) => t + 1)
           void loadUndoLogs()
           const okG = asNum(resData.succeeded_groups)
           const skG = asNum(resData.skipped_groups)
@@ -818,10 +819,12 @@ export function PeachPage({ onAuthRequired }: Props) {
             }
           }
           if (kind === 'organize' && isExec) {
+            setLibraryRefreshTick((t) => t + 1)
             void loadUndoLogs()
           }
           if (kind === 'cleanup' && isExec) {
             setInboxRefreshTick((t) => t + 1)
+            setLibraryRefreshTick((t) => t + 1)
             void loadTrash()
           }
           setNotice({
@@ -832,6 +835,7 @@ export function PeachPage({ onAuthRequired }: Props) {
       } else if (snap.status === 'cancelled') {
         if (kind === 'inbox-execute') {
           setInboxRefreshTick((t) => t + 1)
+          setLibraryRefreshTick((t) => t + 1)
           void loadUndoLogs()
         } else if (kind === 'library-execute') {
           setLibraryRefreshTick((t) => t + 1)

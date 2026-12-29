@@ -474,6 +474,54 @@ class LibraryP0BServiceTests(unittest.TestCase):
             self.assertEqual(after_undo["counts"]["in_01"], 5)
             self.assertEqual(after_undo["counts"]["in_02"], 0)
 
+    def test_inbox_manual_code_syncs_library_and_excludes_review_01_and_undo_syncs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            data_dir = base / "data"
+            inbox_file = _touch(lib / INBOX / "pending_pack" / "mystery.mp4", b"mida-849-bytes")
+            svc = _make_service(lib, data_dir)
+
+            # 1) 待整理扫描并人工确认番号 MIDA-849 -> 归入 01_可刮削影视/MIDA-849/
+            svc.scan_inbox({}, ScanProgress())
+            inbox_items = svc.get_inbox_items(offset=0, limit=10)["items"]
+            self.assertEqual(len(inbox_items), 1)
+            iid = inbox_items[0]["item_id"]
+            svc.save_inbox_draft({
+                "selected_items": [iid],
+                "target_choice": {"category": SCRAPABLE, "mode": "keep_collection"},
+                "item_overrides": {
+                    iid: {"category": SCRAPABLE, "mode": "keep_collection", "manual_code": "MIDA-849"},
+                },
+            })
+            pv = svc.preview_inbox({"view": "dir"})
+            exec_res = svc.execute_inbox({"preview_id": pv["preview_id"]}, ScanProgress(), task_id="inbox-mida-1")
+            self.assertEqual(exec_res["succeeded_groups"], 1)
+            self.assertTrue(exec_res["library_refreshed"])
+            self.assertFalse(inbox_file.exists())
+            moved_dst = lib / SCRAPABLE / "MIDA-849" / "mystery.mp4"
+            self.assertTrue(moved_dst.exists())
+
+            # 2) 不手动调用 scan_library，库内清单立即可见且排除在 review_01 误归档复查之外
+            all_lib = svc.get_library_items(offset=0, limit=10)
+            self.assertEqual(all_lib["total"], 1)
+            mida_row = all_lib["items"][0]
+            self.assertEqual(mida_row["code_status"], "manual")
+            self.assertEqual(mida_row["detected_code"], "MIDA-849")
+            self.assertFalse(mida_row["is_suspicious_01"])
+            rev01 = svc.get_library_items(preset="review_01", offset=0, limit=10)
+            self.assertEqual(rev01["total"], 0)
+            self.assertEqual(svc.get_library_groups(preset="review_01")["counts"]["suspicious_01"], 0)
+            self.assertEqual(svc.get_library_groups(preset="review_01")["counts"]["manual_other_01"], 1)
+
+            # 3) 回滚该待整理批次后无需手动扫描，库内清单总数归零且文件回到 04
+            undo_res = svc.run_undo_log(exec_res["undo_log_name"])
+            self.assertEqual(undo_res["restored"], 1)
+            self.assertTrue(undo_res.get("library_refreshed"))
+            self.assertTrue(inbox_file.exists())
+            self.assertFalse(moved_dst.exists())
+            self.assertEqual(svc.get_library_items(offset=0, limit=10)["total"], 0)
+
 
 @unittest.skipUnless(HAS_FLASK, "Flask not installed")
 class LibraryP0BBlueprintRouteTests(unittest.TestCase):
