@@ -39,6 +39,7 @@ function pageTitleForLocation(pathname: string, tab: string | null): string {
   if (pathname === '/settings') return '系统设置'
   if (pathname === '/peach') {
     if (tab === 'inbox') return '待整理'
+    if (tab === 'library') return '库内整理'
     if (tab === 'organize') return '归档复核'
     if (tab === 'cleanup') return '媒体清理'
     if (tab === 'tags') return '标签清洗'
@@ -81,6 +82,7 @@ export function AppShell({ theme, setTheme, counts, systemStatus, onLogout, conf
       items: [
         { to: '/organize', label: '下载后入库', icon: 'folder-plus', badge: counts.organize, match: (p) => p === '/organize' },
         { to: '/peach?tab=inbox', label: '待整理', icon: 'inbox', match: (p, t) => p === '/peach' && t === 'inbox' },
+        { to: '/peach?tab=library', label: '库内整理', icon: 'grid', match: (p, t) => p === '/peach' && t === 'library' },
         { to: '/peach?tab=organize', label: '归档复核', icon: 'folder', match: (p, t) => p === '/peach' && t === 'organize' },
       ],
     },

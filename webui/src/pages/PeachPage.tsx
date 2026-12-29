@@ -15,11 +15,13 @@ import type {
 } from '../api/types'
 import { Icon } from '../components/Icon'
 import { PeachInboxTab } from '../components/PeachInboxTab'
+import { PeachLibraryTab } from '../components/PeachLibraryTab'
 import { usePrivacy } from '../lib/usePrivacy'
 
 const VALID_PEACH_TABS: readonly PeachTab[] = [
   'workbench',
   'inbox',
+  'library',
   'organize',
   'cleanup',
   'tags',
@@ -38,7 +40,7 @@ interface Props {
   onAuthRequired: () => void
 }
 
-type PeachTab = 'workbench' | 'inbox' | 'organize' | 'cleanup' | 'tags' | 'maintenance' | 'undo'
+type PeachTab = 'workbench' | 'inbox' | 'library' | 'organize' | 'cleanup' | 'tags' | 'maintenance' | 'undo'
 type PreviewSlot = 'organize' | 'cleanup:duplicate' | 'cleanup:dislike' | 'clean-tags'
 type CleanupMode = 'duplicate' | 'dislike'
 type TagFilter = 'ALL' | 'UPDATE_NFO' | 'CREATE_NFO' | 'ERROR'
@@ -90,6 +92,7 @@ const ORGANIZE_CATEGORIES: Array<{ key: string; label: string; desc: string }> =
 const KIND_LABELS: Record<string, string> = {
   inbox: '待整理分组',
   'inbox-execute': '待整理执行',
+  library: '库内整理',
   organize: '归档整理',
   cleanup: '媒体清理',
   'clean-tags': '标签清洗',
@@ -107,6 +110,7 @@ const CACHE_STATUS_MESSAGES: Record<string, string> = {
 
 function kindToTab(kind?: string): PeachTab {
   if (kind === 'inbox' || kind === 'inbox-execute') return 'inbox'
+  if (kind === 'library') return 'library'
   if (kind === 'organize') return 'organize'
   if (kind === 'cleanup') return 'cleanup'
   if (kind === 'clean-tags') return 'tags'
@@ -115,7 +119,7 @@ function kindToTab(kind?: string): PeachTab {
 }
 
 function mapTargetPage(target?: string): PeachTab {
-  if (target === 'workbench' || target === 'inbox' || target === 'organize' || target === 'cleanup' || target === 'tags' || target === 'maintenance' || target === 'undo') {
+  if (target === 'workbench' || target === 'inbox' || target === 'library' || target === 'organize' || target === 'cleanup' || target === 'tags' || target === 'maintenance' || target === 'undo') {
     return target
   }
   if (target === 'rules') return 'tags'
@@ -278,6 +282,7 @@ export function PeachPage({ onAuthRequired }: Props) {
   const [activeTask, setActiveTask] = useState<PeachTaskSnapshot | null>(null)
   const [cancelRequested, setCancelRequested] = useState(false)
   const [inboxRefreshTick, setInboxRefreshTick] = useState(0)
+  const [libraryRefreshTick, setLibraryRefreshTick] = useState(0)
   const [results, setResults] = useState<Partial<Record<PreviewSlot, ResultEntry>>>({})
   const [pagedData, setPagedData] = useState<Partial<Record<PreviewSlot, PeachPreviewItemsResponse>>>({})
   const [loadingPage, setLoadingPage] = useState<PreviewSlot | null>(null)
@@ -422,6 +427,28 @@ export function PeachPage({ onAuthRequired }: Props) {
         : (isExecKind ? '已启动待整理批量移动任务' : '已启动待整理只读分组扫描'),
     })
   }, [markAllPreviewsStale])
+
+  const handleLibraryScanStarted = useCallback((taskId: string, reused?: boolean) => {
+    setCancelRequested(false)
+    setActiveTask({
+      id: taskId,
+      kind: 'library',
+      execute: false,
+      status: 'running',
+      progress: {
+        stage: '扫描已入库媒体清单',
+        directories: 0,
+        files: 0,
+        bytes_read: 0,
+        cache_hits: 0,
+      },
+      elapsed: 0,
+    })
+    setNotice({
+      kind: 'info',
+      message: reused ? '已有相同库内扫描任务正在运行，已接管进度' : '已启动库内只读清单扫描',
+    })
+  }, [])
 
   const markSinglePreviewStale = useCallback((slot: PreviewSlot) => {
     setResults((prev) => {
@@ -621,6 +648,7 @@ export function PeachPage({ onAuthRequired }: Props) {
       await Promise.all([loadStatus(), loadWorkbench(), restoreTasksAndPreviews()])
       const curTab = tabRef.current
       if (curTab === 'inbox') setInboxRefreshTick((t) => t + 1)
+      else if (curTab === 'library') setLibraryRefreshTick((t) => t + 1)
       else if (curTab === 'cleanup') await loadTrash()
       else if (curTab === 'maintenance') await loadMaintenance()
       else if (curTab === 'undo') await loadUndoLogs()
@@ -701,6 +729,9 @@ export function PeachPage({ onAuthRequired }: Props) {
         } else if (kind === 'inbox') {
           setInboxRefreshTick((t) => t + 1)
           setNotice({ kind: 'success', message: '待整理分组扫描完成' })
+        } else if (kind === 'library') {
+          setLibraryRefreshTick((t) => t + 1)
+          setNotice({ kind: 'success', message: '库内清单扫描完成' })
         } else if (kind === 'inbox-execute') {
           markAllPreviewsStale()
           setInboxRefreshTick((t) => t + 1)
@@ -1101,9 +1132,10 @@ export function PeachPage({ onAuthRequired }: Props) {
   const handleUndoLog = useCallback(
     async (logName: string) => {
       if (rollingBackLog) return
+      const isLibraryBatch = undoStatuses[logName]?.origin === 'library'
       const isInboxBatch = undoStatuses[logName]?.origin === 'inbox'
       const isCodeReview = logName.startsWith('undo_log_codes_')
-      const typeLabel = isInboxBatch ? '待整理工作台' : isCodeReview ? '归档复核' : '普通整理'
+      const typeLabel = isLibraryBatch ? '库内整理' : isInboxBatch ? '待整理工作台' : isCodeReview ? '归档复核' : '普通整理'
       const ok = window.confirm(
         `确认回滚批次「${logName}」吗？\n类型：${typeLabel}。遇到同名文件时将跳过并保留现有文件。`,
       )
@@ -3227,16 +3259,17 @@ export function PeachPage({ onAuthRequired }: Props) {
           <table className="tbl">
             <thead>
               <tr>
-                <th style={{ width: 110 }}>类型</th>
+                <th style={{ width: 118 }}>类型</th>
                 <th style={{ width: 110 }}>状态</th>
                 <th>批次日志文件</th>
-                <th style={{ width: 140 }}>操作</th>
+                <th style={{ width: 224 }}>操作</th>
               </tr>
             </thead>
             <tbody>
               {undoLogs.map((name) => {
                 const isCodeReview = name.startsWith('undo_log_codes_')
                 const batchInfo = undoStatuses[name]
+                const isLibraryBatch = batchInfo?.origin === 'library'
                 const isInboxBatch = batchInfo?.origin === 'inbox'
                 const batchStatus = batchInfo?.status || (batchInfo?.completed ? 'completed' : 'ready')
                 const statusLabelMap: Record<string, string> = {
@@ -3269,8 +3302,8 @@ export function PeachPage({ onAuthRequired }: Props) {
                 return (
                   <tr key={name}>
                     <td>
-                      <span className={isInboxBatch ? 'badge badge--downloading' : isCodeReview ? 'badge badge--planned' : 'badge badge--queued'}>
-                        {isInboxBatch ? '待整理工作台' : isCodeReview ? '归档复核' : '普通整理'}
+                      <span className={isLibraryBatch ? 'badge badge--success' : isInboxBatch ? 'badge badge--downloading' : isCodeReview ? 'badge badge--planned' : 'badge badge--queued'}>
+                        {isLibraryBatch ? '库内整理' : isInboxBatch ? '待整理工作台' : isCodeReview ? '归档复核' : '普通整理'}
                       </span>
                     </td>
                     <td>
@@ -3280,15 +3313,24 @@ export function PeachPage({ onAuthRequired }: Props) {
                     </td>
                     <td className="mono" style={{ fontSize: 13 }}>{name}</td>
                     <td>
-                      <button
-                        type="button"
-                        className="btn btn--sm"
-                        disabled={busy || rollingBackLog !== null || disabledByState}
-                        onClick={() => void handleUndoLog(name)}
-                      >
-                        <Icon name="rotate-ccw" size={13} />
-                        {btnLabel}
-                      </button>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <Link
+                          to={`/peach?tab=library&batch=${encodeURIComponent(name)}`}
+                          className="btn btn--ghost btn--sm"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          查看本批
+                        </Link>
+                        <button
+                          type="button"
+                          className="btn btn--sm"
+                          disabled={busy || rollingBackLog !== null || disabledByState}
+                          onClick={() => void handleUndoLog(name)}
+                        >
+                          <Icon name="rotate-ccw" size={13} />
+                          {btnLabel}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 )
@@ -3303,6 +3345,7 @@ export function PeachPage({ onAuthRequired }: Props) {
   const tabHeadingMap: Record<PeachTab, { title: string; desc: string }> = {
     workbench: { title: '媒体库概览', desc: '查看运行中任务、待处理项与最近批次' },
     inbox: { title: '待整理', desc: '仅处理 04_待整理_Inbox' },
+    library: { title: '库内整理', desc: '只读核对 01～03 已归档内容与历史批次' },
     organize: { title: '归档复核', desc: '核对已归档分类或导入外部源目录' },
     cleanup: { title: '媒体清理', desc: '重复文件、不合口味与回收站管理' },
     tags: { title: '标签清洗', desc: '清洗 NFO 标签与维护规则' },
@@ -3310,11 +3353,12 @@ export function PeachPage({ onAuthRequired }: Props) {
     undo: { title: '操作记录', desc: '查看历史移动批次并整批回滚' },
   }
   const heading = tabHeadingMap[tab]
+  const hideGenericHead = tab === 'inbox' || tab === 'library'
 
   return (
     <div>
-      {/* 精简页头：待整理页让出首屏空间给样图与分组 */}
-      {tab !== 'inbox' && (
+      {/* 精简页头：待整理与库内整理页让出首屏空间给样图与分组 */}
+      {!hideGenericHead && (
         <header className="topbar" style={{ marginBottom: 14 }}>
           <div className="topbar__title">
             <h1 style={{ margin: 0 }}>{heading.title}</h1>
@@ -3339,7 +3383,7 @@ export function PeachPage({ onAuthRequired }: Props) {
         </header>
       )}
 
-      {tab !== 'inbox' && showStorageDetail && (
+      {!hideGenericHead && showStorageDetail && (
         <div className="card" style={{ padding: '10px 14px', marginBottom: 14, fontSize: 13, display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
           <span className="muted">目标库路径：</span>
           <span className="path-wrap" style={{ fontSize: 12.5 }}>
@@ -3389,6 +3433,16 @@ export function PeachPage({ onAuthRequired }: Props) {
           busy={activeTask?.status === 'running' || startingAction}
           refreshTick={inboxRefreshTick}
           onScanStarted={handleInboxScanStarted}
+          onNotice={handleInboxNotice}
+          onAuthRequired={onAuthRequired}
+        />
+      )}
+      {tab === 'library' && (
+        <PeachLibraryTab
+          privacyMode={privacyMode}
+          busy={activeTask?.status === 'running' || startingAction}
+          refreshTick={libraryRefreshTick}
+          onScanStarted={handleLibraryScanStarted}
           onNotice={handleInboxNotice}
           onAuthRequired={onAuthRequired}
         />

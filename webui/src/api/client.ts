@@ -42,6 +42,14 @@ import type {
   PeachInboxPreviewItemsResponse,
   PeachInboxPreviewResponse,
   PeachInboxView,
+  PeachLibraryBatchesResponse,
+  PeachLibraryDraft,
+  PeachLibraryDraftPayload,
+  PeachLibraryGroupsResponse,
+  PeachLibraryItemsResponse,
+  PeachLibraryPreset,
+  PeachLibraryReviewStatus,
+  PeachLibraryView,
   PeachMaintenancePayload,
   PeachPreviewItemsResponse,
   PeachStatusPayload,
@@ -697,6 +705,99 @@ export const api = {
   },
   peachInboxPreviewUrl(itemId: string): string {
     return `/api/peach/inbox/items/${encodeURIComponent(itemId)}/preview`
+  },
+  // ---- Peach 库内整理工作台（P0-A 只读复查） ----
+  async scanPeachLibrary(force_full = false): Promise<PeachTaskStarted> {
+    const res = await fetch('/api/peach/library/scan', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ background: true, force_full }),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json()
+    if (!res.ok) throw new Error(data?.error || '启动库内清单扫描失败')
+    return data as PeachTaskStarted
+  },
+  getPeachLibraryBatches(): Promise<PeachLibraryBatchesResponse> {
+    return request<PeachLibraryBatchesResponse>('/api/peach/library/batches')
+  },
+  getPeachLibraryGroups(params: {
+    view: PeachLibraryView
+    category?: string
+    dir?: string
+    batch?: string
+    review_status?: PeachLibraryReviewStatus
+    code_status?: string
+    manual?: string
+    preset?: PeachLibraryPreset
+    sample_seed?: number
+    offset?: number
+    limit?: number
+  }): Promise<PeachLibraryGroupsResponse> {
+    const qs = new URLSearchParams({ view: params.view })
+    if (params.category) qs.set('category', params.category)
+    if (params.dir) qs.set('dir', params.dir)
+    if (params.batch) qs.set('batch', params.batch)
+    if (params.review_status) qs.set('review_status', params.review_status)
+    if (params.code_status) qs.set('code_status', params.code_status)
+    if (params.manual) qs.set('manual', params.manual)
+    if (params.preset) qs.set('preset', params.preset)
+    if (params.sample_seed) qs.set('sample_seed', String(params.sample_seed))
+    if (params.offset !== undefined) qs.set('offset', String(params.offset))
+    if (params.limit !== undefined) qs.set('limit', String(params.limit))
+    return request<PeachLibraryGroupsResponse>(`/api/peach/library/groups?${qs.toString()}`)
+  },
+  getPeachLibraryItems(params: {
+    view?: PeachLibraryView
+    category?: string
+    dir?: string
+    batch?: string
+    group_key?: string
+    review_status?: PeachLibraryReviewStatus
+    code_status?: string
+    manual?: string
+    preset?: PeachLibraryPreset
+    offset?: number
+    limit?: number
+  }): Promise<PeachLibraryItemsResponse> {
+    const qs = new URLSearchParams()
+    if (params.view) qs.set('view', params.view)
+    if (params.category) qs.set('category', params.category)
+    if (params.dir) qs.set('dir', params.dir)
+    if (params.batch) qs.set('batch', params.batch)
+    if (params.group_key) qs.set('group_key', params.group_key)
+    if (params.review_status) qs.set('review_status', params.review_status)
+    if (params.code_status) qs.set('code_status', params.code_status)
+    if (params.manual) qs.set('manual', params.manual)
+    if (params.preset) qs.set('preset', params.preset)
+    qs.set('offset', String(params.offset ?? 0))
+    qs.set('limit', String(params.limit ?? 50))
+    return request<PeachLibraryItemsResponse>(`/api/peach/library/items?${qs.toString()}`)
+  },
+  async savePeachLibraryDraft(payload: PeachLibraryDraftPayload): Promise<{ ok: boolean; undone?: boolean; draft: PeachLibraryDraft }> {
+    const res = await fetch('/api/peach/library/draft', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) throw new AuthRequiredError()
+    const data = await res.json()
+    if (!res.ok) {
+      const err = new Error(data?.error || '保存库内整理草稿失败') as Error & { status?: number }
+      err.status = res.status
+      throw err
+    }
+    return data
+  },
+  peachLibraryThumbnailUrl(itemId: string, slot = 0): string {
+    return `/api/peach/library/items/${encodeURIComponent(itemId)}/thumbnail?slot=${slot}`
+  },
+  peachLibraryPreviewUrl(itemId: string): string {
+    return `/api/peach/library/items/${encodeURIComponent(itemId)}/preview`
   },
   // ---- X 点赞自动下载 ----
   getXLikesStatus(): Promise<XLikesSyncStatus> {

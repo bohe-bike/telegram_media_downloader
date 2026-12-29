@@ -1047,10 +1047,11 @@ export type PeachInboxTargetMode = 'keep_collection' | 'split_by_account' | 'dir
 
 export interface PeachInboxTargetChoice {
   category: string
-  mode: PeachInboxTargetMode
+  mode: PeachInboxTargetMode | ''
   source: string
   subcategory: string
   folder_name: string
+  confirmed?: boolean
 }
 
 export interface PeachInboxDraft {
@@ -1062,6 +1063,7 @@ export interface PeachInboxDraft {
   deferred_items: string[]
   item_overrides: Record<string, PeachInboxTargetChoice>
   target_choice: PeachInboxTargetChoice
+  needs_target_confirm?: boolean
   can_undo?: boolean
   updated_at?: number
 }
@@ -1244,4 +1246,234 @@ export interface PeachInboxExecuteResponse {
   status?: string
   result?: Record<string, any>
   error?: string
+}
+
+// ---- Peach 库内整理工作台（P0-A 只读复查与防误选） ----
+export type PeachLibraryView = 'dir' | 'batch' | 'account' | 'collection' | 'actor' | 'loose'
+export type PeachLibraryBatchOrigin = 'inbox' | 'library' | 'inbox_legacy' | 'code_review' | 'unknown'
+export type PeachLibraryCodeStatus = 'reliable' | 'manual' | 'none' | 'conflict'
+export type PeachLibraryReviewStatus =
+  | ''
+  | 'pending'
+  | 'keep'
+  | 'defer'
+  | 'suspicious_01'
+  | 'conflict'
+  | 'selected'
+  | 'excluded'
+export type PeachLibraryDecision = '' | 'keep' | 'defer'
+export type PeachLibraryPreset = '' | 'review_01'
+
+export interface PeachLibraryBatch {
+  batch_name: string
+  origin: PeachLibraryBatchOrigin
+  origin_label: string
+  status: string
+  created_at: number | string | null
+  total_videos: number
+  verified_count: number
+  in_01_count: number
+  in_01_no_code_manual_count: number
+  reverted_count: number
+  moved_later_count: number
+  replaced_count: number
+  missing_count: number
+  incomplete_count: number
+  has_later_changes: boolean
+  later_batches: string[]
+  csv_has_identity: boolean
+}
+
+export interface PeachLibraryBatchesResponse {
+  version: number
+  updated_at: number
+  batches: PeachLibraryBatch[]
+  total: number
+  read_only: boolean
+}
+
+export interface PeachLibraryDirNode {
+  key: string
+  label: string
+  category: string
+  count: number
+  is_loose: boolean
+}
+
+export interface PeachLibrarySourceBatch {
+  batch_name: string
+  origin: PeachLibraryBatchOrigin
+  origin_label: string
+  status: string
+  orig_path: string
+  original_rel: string
+  in_04: boolean
+}
+
+export interface PeachLibraryClues {
+  filename?: string[]
+  dir?: string[]
+  nfo?: string[]
+  caption?: string[]
+  history?: string[]
+  platform_candidate?: string
+}
+
+export interface PeachLibraryDraft {
+  version: number
+  revision?: number
+  selected_items: string[]
+  excluded_items: string[]
+  item_overrides: Record<string, PeachInboxTargetChoice>
+  target_choice: PeachInboxTargetChoice
+  needs_target_confirm?: boolean
+  can_undo?: boolean
+  updated_at?: number
+}
+
+export interface PeachLibraryDraftPayload {
+  version?: number
+  revision?: number
+  action?:
+    | 'undo'
+    | 'select_group'
+    | 'select_page'
+    | 'select_filtered'
+    | 'clear_selection'
+    | 'clear_target'
+    | 'set_decision'
+  group_key?: string
+  selected?: boolean
+  item_ids?: string[]
+  decision?: PeachLibraryDecision
+  note?: string
+  category?: string
+  dir_filter?: string
+  batch_filter?: string
+  review_status?: PeachLibraryReviewStatus
+  code_status?: PeachLibraryCodeStatus | ''
+  manual?: string
+  preset?: PeachLibraryPreset
+  view?: PeachLibraryView
+  selected_items?: string[]
+  excluded_items?: string[]
+  item_overrides?: Record<string, PeachInboxTargetChoice | null>
+  target_choice?: PeachInboxTargetChoice
+}
+
+export interface PeachLibraryGroup {
+  group_key: string
+  label: string
+  reason: string
+  category_counts: Record<string, number>
+  video_count: number
+  selectable_count: number
+  total_video_count: number
+  companion_count: number
+  conflict_count: number
+  suspicious_01_count: number
+  deferred_count: number
+  kept_count: number
+  excluded_count: number
+  selected_count: number
+  partial_selected: boolean
+  selected: boolean
+  dirs: string[]
+  top_tags: string[]
+  platform_candidates: string[]
+  clues_summary: string[]
+  sample_ids: string[]
+  notes: string[]
+}
+
+export interface PeachLibraryCounts {
+  total: number
+  in_01: number
+  in_02: number
+  in_03: number
+  suspicious_01: number
+  manual_other_01: number
+  unverified_01: number
+  conflict: number
+  selected: number
+  hidden_selected: number
+  excluded: number
+  deferred: number
+  kept: number
+  pending: number
+}
+
+export interface PeachLibraryGroupsResponse {
+  version: number
+  updated_at: number
+  view: PeachLibraryView
+  category: string
+  dir_filter: string
+  batch_filter: string
+  review_status: PeachLibraryReviewStatus
+  code_status: string
+  manual: string
+  preset: PeachLibraryPreset
+  stats: Record<string, any>
+  counts: PeachLibraryCounts
+  dir_tree: PeachLibraryDirNode[]
+  batches: PeachLibraryBatch[]
+  total_groups: number
+  offset: number
+  limit: number
+  groups: PeachLibraryGroup[]
+  draft: PeachLibraryDraft
+  read_only: boolean
+  execution_enabled: boolean
+}
+
+export interface PeachLibraryItem {
+  item_id: string
+  category: string
+  rel_path: string
+  parent_rel: string
+  filename: string
+  size: number
+  companions: string[]
+  shared_companions: string[]
+  accounts: string[]
+  platform_hint: string
+  account_notes: string[]
+  actors: string[]
+  nfo: {
+    title?: string
+    actors?: string[]
+    tags?: string[]
+    num?: string
+    error?: string
+  } | null
+  collection: string
+  is_loose: boolean
+  detected_code: string
+  code_status: PeachLibraryCodeStatus
+  manual_override: boolean
+  original_path: string
+  source_tag: string
+  channel_folder: string
+  source_name: string
+  extra_hint: string
+  clues: PeachLibraryClues
+  conflict_reason: string
+  is_conflict: boolean
+  source_batches: PeachLibrarySourceBatch[]
+  from_inbox: boolean
+  is_suspicious_01: boolean
+  review_decision: PeachLibraryDecision
+  review_note: string
+  selected: boolean
+  excluded: boolean
+  override?: PeachInboxTargetChoice | null
+}
+
+export interface PeachLibraryItemsResponse {
+  version: number
+  total: number
+  offset: number
+  limit: number
+  items: PeachLibraryItem[]
 }

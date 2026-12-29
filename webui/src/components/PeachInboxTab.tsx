@@ -53,11 +53,12 @@ const ALL_MODE_OPTIONS: Array<{ key: PeachInboxTargetMode; label: string }> = [
 const ANIME_SUBCATEGORIES = ['', 'MMD', '3D', '2D', '游戏动画']
 
 const EMPTY_TARGET_CHOICE: PeachInboxTargetChoice = {
-  category: '02_素人_社媒',
-  mode: 'split_by_account',
+  category: '',
+  mode: '',
   source: '',
   subcategory: '',
   folder_name: '',
+  confirmed: false,
 }
 
 const PREVIEW_STATUS_TABS: Array<{ key: string; label: string }> = [
@@ -84,7 +85,7 @@ function categoryShortLabel(category: string): string {
   if (category === '01_可刮削影视') return '可刮削影视'
   if (category === '02_素人_社媒') return '素人 / 社媒'
   if (category === '03_动漫_3D') return '动漫 / 3D'
-  return '待归类'
+  return '未选择去向'
 }
 
 function fileNameFromRel(rel: string): string {
@@ -105,6 +106,7 @@ function modeOptionsForCategory(category: string): Array<{ key: PeachInboxTarget
 
 function exampleTargetPath(choice: PeachInboxTargetChoice, unknownDir: string): string {
   const cat = choice.category
+  if (!cat) return '请选择目标分类后查看路径示例'
   const source = choice.source.trim() || unknownDir || '其他来源'
   const folder = choice.folder_name.trim() || '示例合集'
   if (cat === '01_可刮削影视') {
@@ -606,14 +608,15 @@ export function PeachInboxTab({
       const base = item.override || draft.target_choice
       const nextMode: PeachInboxTargetMode =
         nextCategory === '02_素人_社媒'
-          ? base.mode
-          : (base.mode === 'split_by_account' ? 'keep_collection' : base.mode)
+          ? (base.mode === 'keep_collection' || base.mode === 'direct' || base.mode === 'split_by_account' ? base.mode : 'split_by_account')
+          : (base.mode === 'direct' ? 'direct' : 'keep_collection')
       nextOverrides[item.item_id] = {
         category: nextCategory,
         mode: nextMode,
         source: nextCategory === '02_素人_社媒' ? base.source : '',
         subcategory: nextCategory === '03_动漫_3D' ? base.subcategory : '',
         folder_name: base.folder_name || '',
+        confirmed: true,
       }
     }
     void persistDraft({ item_overrides: nextOverrides })
@@ -696,6 +699,11 @@ export function PeachInboxTab({
   }, [handleErr])
 
   const handlePreview = async () => {
+    const curCat = latestChoiceRef.current.category || ''
+    if (!curCat || (Boolean(draft.needs_target_confirm) && latestChoiceRef.current.confirmed !== true)) {
+      onNoticeRef.current('warning', '请先选择并确认本批整理去向后再预览移动')
+      return
+    }
     const previewSeq = ++previewReqSeqRef.current
     const reqView = view
     const reqConflictPolicy = conflictPolicy
@@ -811,19 +819,35 @@ export function PeachInboxTab({
       folder_name: folderInputRef.current,
     }
     const nextCategory = patch.category ?? base.category
-    let nextMode = patch.mode ?? base.mode
-    if (nextCategory !== '02_素人_社媒' && nextMode === 'split_by_account') {
+    let nextMode: PeachInboxTargetMode | '' = patch.mode ?? base.mode
+    if (!nextCategory) {
+      nextMode = ''
+    } else if (nextCategory === '02_素人_社媒') {
+      if (!nextMode) nextMode = 'split_by_account'
+    } else if (!nextMode || nextMode === 'split_by_account') {
       nextMode = 'keep_collection'
     }
+    const explicitConfirm = patch.confirmed === true || (patch.category !== undefined && Boolean(nextCategory))
+    const nextConfirmed = nextCategory
+      ? (explicitConfirm ? true : (patch.confirmed !== undefined ? patch.confirmed : Boolean((base.confirmed ?? true) && !draft.needs_target_confirm)))
+      : false
     const next: PeachInboxTargetChoice = {
       ...base,
       ...patch,
       category: nextCategory,
       mode: nextMode,
+      confirmed: nextConfirmed,
     }
     targetDirtyRef.current = true
     latestChoiceRef.current = next
-    setData((prev) => (prev ? { ...prev, draft: { ...prev.draft, target_choice: next } } : prev))
+    setData((prev) => (prev ? {
+      ...prev,
+      draft: {
+        ...prev.draft,
+        target_choice: next,
+        ...(explicitConfirm ? { needs_target_confirm: false } : {}),
+      },
+    } : prev))
     void persistDraft({ target_choice: next })
   }
 
@@ -834,7 +858,9 @@ export function PeachInboxTab({
   const groups: PeachInboxGroup[] = data?.groups || []
   const stats = data?.stats || {}
   const hasSnapshot = Boolean(data && data.version > 0)
-  const supportedModes = modeOptionsForCategory(draft.target_choice.category)
+  const targetCategory = draft.target_choice.category || ''
+  const needsTargetConfirm = !targetCategory || Boolean(draft.needs_target_confirm)
+  const supportedModes = modeOptionsForCategory(targetCategory)
   const activeDirNode = dirFilter === 'all'
     ? null
     : (data?.dir_tree || []).find((d) => d.key === dirFilter) || null
@@ -846,9 +872,38 @@ export function PeachInboxTab({
         <span className="badge badge--success">已选 {counts.selected} 部</span>
       </div>
 
+      {needsTargetConfirm && (
+        <div
+          className="lib-warn-callout"
+          role="status"
+          style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+        >
+          <div style={{ fontWeight: 600 }}>请选择并确认本批整理去向</div>
+          {targetCategory ? (
+            <>
+              <div style={{ fontSize: 12.5 }}>
+                上次选择：<b>{categoryShortLabel(targetCategory)}</b>（执行前请重新确认）
+              </div>
+              <button
+                type="button"
+                className="btn btn--sm"
+                style={{ alignSelf: 'flex-start', borderColor: 'var(--warning-border)', color: 'var(--warning)', background: 'var(--surface)' }}
+                disabled={savingDraft}
+                onClick={() => updateChoice({ confirmed: true })}
+              >
+                <Icon name="check-circle" size={14} />
+                确认沿用此去向
+              </button>
+            </>
+          ) : (
+            <div style={{ fontSize: 12.5 }}>新批次不会默认预选分类，请先选择目标分类。</div>
+          )}
+        </div>
+      )}
+
       <div className="inbox-cat-list" role="radiogroup" aria-label="目标分类">
         {CATEGORY_OPTIONS.map((c) => {
-          const isActive = draft.target_choice.category === c.key
+          const isActive = targetCategory === c.key
           return (
             <button
               key={c.key}
@@ -856,7 +911,7 @@ export function PeachInboxTab({
               role="radio"
               aria-checked={isActive}
               className={isActive ? 'inbox-cat-card is-active' : 'inbox-cat-card'}
-              onClick={() => updateChoice({ category: c.key })}
+              onClick={() => updateChoice({ category: c.key, confirmed: true })}
             >
               <Icon name={c.icon} size={16} />
               <span>{c.label}</span>
@@ -870,9 +925,11 @@ export function PeachInboxTab({
         <span className="muted">子目录规则</span>
         <select
           className="field"
-          value={supportedModes.some((m) => m.key === draft.target_choice.mode) ? draft.target_choice.mode : supportedModes[0].key}
+          disabled={!targetCategory}
+          value={targetCategory && supportedModes.some((m) => m.key === draft.target_choice.mode) ? draft.target_choice.mode : (targetCategory ? supportedModes[0].key : '')}
           onChange={(e) => updateChoice({ mode: e.target.value as PeachInboxTargetMode })}
         >
+          {!targetCategory && <option value="">请先选择目标分类</option>}
           {supportedModes.map((m) => (
             <option key={m.key} value={m.key}>{m.label}</option>
           ))}
@@ -1026,7 +1083,7 @@ export function PeachInboxTab({
         type="button"
         className="btn btn--primary"
         style={{ width: '100%', justifyContent: 'center' }}
-        disabled={busy || loadingPreview || counts.selected === 0}
+        disabled={busy || loadingPreview || counts.selected === 0 || needsTargetConfirm}
         aria-busy={savingDraft || loadingPreview}
         onClick={() => void handlePreview()}
       >
@@ -1036,7 +1093,11 @@ export function PeachInboxTab({
 
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
         <span className="muted" style={{ fontSize: 12 }}>
-          {counts.selected === 0 ? '请先勾选左侧分组' : '确认前不会移动文件'}
+          {counts.selected === 0
+            ? '请先勾选左侧分组'
+            : needsTargetConfirm
+              ? '请先选择并确认去向'
+              : '确认前不会移动文件'}
         </span>
         <button
           type="button"
@@ -1539,7 +1600,11 @@ export function PeachInboxTab({
       <div className="inbox-mobile-bar">
         <div style={{ minWidth: 0 }}>
           <div style={{ fontWeight: 700, fontSize: 14 }}>已选 <span className="num">{counts.selected}</span> 部</div>
-          <div className="muted" style={{ fontSize: 12 }}>{categoryShortLabel(draft.target_choice.category)}</div>
+          <div className="muted" style={{ fontSize: 12 }}>
+            {needsTargetConfirm
+              ? (targetCategory ? `${categoryShortLabel(targetCategory)} · 待确认` : '请选择去向')
+              : categoryShortLabel(targetCategory)}
+          </div>
         </div>
         <button
           ref={mobileTargetBtnRef}

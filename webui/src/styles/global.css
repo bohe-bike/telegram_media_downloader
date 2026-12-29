@@ -1295,6 +1295,187 @@ select.field {
   font-size: 12.5px;
 }
 
+/* ---------- 库内整理工作台辅助样式 ---------- */
+.lib-entry-banner {
+  padding: 14px 16px;
+  border-radius: 14px;
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.lib-entry-banner__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.lib-entry-banner__title {
+  font-weight: 700;
+  font-size: 14.5px;
+  color: var(--text);
+}
+.lib-entry-banner__meta {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.lib-entry-banner__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lib-warn-callout {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.lib-readonly-note {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--info-soft);
+  color: var(--info);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.lib-scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.lib-batch-card {
+  overflow: hidden;
+  border-radius: 14px;
+}
+.lib-batch-card__head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  flex-wrap: wrap;
+}
+.lib-batch-card__head:hover {
+  background: var(--surface-hover);
+}
+.lib-batch-table-wrap {
+  border-top: 1px solid var(--line-soft);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  max-width: 100%;
+}
+.lib-batch-table-wrap .tbl {
+  min-width: 780px;
+}
+.lib-batch-row {
+  cursor: pointer;
+}
+.lib-batch-row.is-active {
+  background: var(--primary-soft);
+}
+.lib-batch-row.is-active:hover {
+  background: var(--primary-soft);
+}
+.lib-clues-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+}
+.lib-clue-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lib-clue-cell__label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-faint);
+}
+.lib-item-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  min-width: 0;
+}
+.lib-item-row.is-muted {
+  opacity: 0.72;
+}
+.lib-item-row__top {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.lib-item-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lib-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lib-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary-on);
+  font-size: 12px;
+  font-weight: 500;
+  max-width: 100%;
+}
+.lib-filter-chip button {
+  display: inline-flex;
+  align-items: center;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+
 /* ---------- 下载首页紧凑摘要条 ---------- */
 .dash-summary {
   display: flex;
@@ -1407,6 +1588,10 @@ select.field {
     padding: 14px 12px 96px;
   }
   .inbox-head__title { font-size: 22px; }
+  .lib-clues-grid { grid-template-columns: 1fr; }
+  .lib-entry-banner__actions { width: 100%; }
+  .lib-entry-banner__actions .btn { flex: 1 1 auto; justify-content: center; }
+  .lib-scope-bar { gap: 6px; }
 }
 @media (max-width: 560px) {
   .kpis { grid-template-columns: 1fr; }
