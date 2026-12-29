@@ -1745,7 +1745,6 @@ export function PeachLibraryTab({
                     batch_filter: batchFilter,
                     review_status: reviewStatus,
                     code_status: codeStatus,
-                    manual: manualFilter,
                     preset,
                   })}
                 >

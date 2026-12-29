@@ -2766,6 +2766,7 @@ class PeachService:
             if req_ver > 0 and version > 0 and req_ver != version:
                 raise PreviewChanged("库内清单已更新，请刷新后重新选择")
 
+        expected_rev: Optional[int] = None
         if body.get("revision") is not None:
             raw_rev = body.get("revision")
             if isinstance(raw_rev, bool):
@@ -2777,22 +2778,10 @@ class PeachService:
             cur_rev = int(current.get("revision") or 0)
             if req_rev < 0:
                 raise ValueError("草稿修订号无效")
-            # 包含 revision=0 在内的所有显式修订号均严格校验，防止双标签页在初始状态下相互覆盖
+            # 包含 revision=0 在内的所有显式修订号均严格校验，并传入事务内做原子比较
             if req_rev != cur_rev:
                 raise PreviewChanged("草稿已被其他操作更新，请刷新后重试")
-
-        action = str(body.get("action") or "").strip()
-        if action == "undo":
-            if not history:
-                safe = self._decorate_library_draft(current)
-                safe["can_undo"] = False
-                return {"ok": True, "undone": False, "draft": safe, "read_only": True}
-            prev = history.pop()
-            prev["history"] = history
-            saved = self.task_store.save_library_draft(prev)
-            safe = self._decorate_library_draft(saved)
-            safe["can_undo"] = bool(history)
-            return {"ok": True, "undone": True, "draft": safe, "read_only": True}
+            expected_rev = req_rev
 
         held_ids = {
             str(it["item_id"])
@@ -2813,6 +2802,34 @@ class PeachService:
                 if full_ids and full_ids.issubset(sel_items):
                     kept.append(gk)
             return kept
+
+        action = str(body.get("action") or "").strip()
+        if action == "undo":
+            if not history:
+                safe = self._decorate_library_draft(current)
+                safe["can_undo"] = False
+                return {"ok": True, "undone": False, "draft": safe, "read_only": True}
+            prev = history.pop()
+            # 撤销恢复历史草稿时同样过滤已暂缓/确认保留项及已排除项，防止隐藏选区复活
+            prev_excl = {str(x) for x in (prev.get("excluded_items") or []) if x and (not valid_ids or str(x) in valid_ids)}
+            prev_sel = {
+                str(x) for x in (prev.get("selected_items") or [])
+                if x and (not valid_ids or str(x) in valid_ids)
+            } - prev_excl - held_ids
+            prev_groups = [str(g) for g in (prev.get("selected_groups") or []) if isinstance(g, str) and g]
+            prev["selected_items"] = sorted(prev_sel)
+            prev["excluded_items"] = sorted(prev_excl)
+            prev["selected_groups"] = _sync_library_groups(prev_groups, prev_sel, prev_excl)
+            prev["history"] = history
+            try:
+                saved = self.task_store.save_library_draft(prev, expected_revision=expected_rev)
+            except ValueError as exc:
+                if "已被其他操作更新" in str(exc):
+                    raise PreviewChanged(str(exc)) from exc
+                raise
+            safe = self._decorate_library_draft(saved)
+            safe["can_undo"] = bool(history)
+            return {"ok": True, "undone": True, "draft": safe, "read_only": True}
 
         if action == "set_decision":
             raw_ids = body.get("item_ids")
@@ -3082,7 +3099,12 @@ class PeachService:
             "target_choice": next_choice,
             "history": history,
         }
-        saved = self.task_store.save_library_draft(new_draft)
+        try:
+            saved = self.task_store.save_library_draft(new_draft, expected_revision=expected_rev)
+        except ValueError as exc:
+            if "已被其他操作更新" in str(exc):
+                raise PreviewChanged(str(exc)) from exc
+            raise
         return {"ok": True, "draft": self._decorate_library_draft(saved), "read_only": True}
 
     def get_library_item_video_path(self, item_id: str) -> Path:

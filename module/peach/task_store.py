@@ -2486,34 +2486,47 @@ class TaskStore:
             pass
         return default
 
-    def save_library_draft(self, draft: Dict[str, Any]) -> Dict[str, Any]:
-        """单调递增修订号保存库内整理草稿。"""
+    def save_library_draft(
+        self,
+        draft: Dict[str, Any],
+        *,
+        expected_revision: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """单调递增修订号保存库内整理草稿，可选在事务内原子校验 ``expected_revision``。"""
         now = time.time()
         version = int(draft.get("version") or 0)
         clean = dict(draft)
         clean["updated_at"] = now
-        with self._lock, closing(self._connect()) as conn, conn:
-            prev_row = conn.execute("SELECT draft_json FROM library_draft WHERE id = 1").fetchone()
-            prev_rev = 0
-            if prev_row and prev_row["draft_json"]:
-                try:
-                    prev_parsed = json.loads(prev_row["draft_json"])
-                    if isinstance(prev_parsed, dict):
-                        prev_rev = int(prev_parsed.get("revision") or 0)
-                except ValueError:
-                    prev_rev = 0
-            clean["revision"] = max(prev_rev, int(clean.get("revision") or 0)) + 1
-            conn.execute(
-                """
-                INSERT INTO library_draft(id, version, draft_json, updated_at)
-                VALUES (1, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    version = excluded.version,
-                    draft_json = excluded.draft_json,
-                    updated_at = excluded.updated_at
-                """,
-                (version, json.dumps(clean, ensure_ascii=False), now),
-            )
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                prev_row = conn.execute("SELECT draft_json FROM library_draft WHERE id = 1").fetchone()
+                prev_rev = 0
+                if prev_row and prev_row["draft_json"]:
+                    try:
+                        prev_parsed = json.loads(prev_row["draft_json"])
+                        if isinstance(prev_parsed, dict):
+                            prev_rev = int(prev_parsed.get("revision") or 0)
+                    except ValueError:
+                        prev_rev = 0
+                if expected_revision is not None and int(expected_revision) != prev_rev:
+                    raise ValueError("草稿已被其他操作更新，请刷新后重试")
+                clean["revision"] = max(prev_rev, int(clean.get("revision") or 0)) + 1
+                conn.execute(
+                    """
+                    INSERT INTO library_draft(id, version, draft_json, updated_at)
+                    VALUES (1, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        version = excluded.version,
+                        draft_json = excluded.draft_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (version, json.dumps(clean, ensure_ascii=False), now),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
         return clean
 
     def list_undo_batches_map(self) -> Dict[str, Dict[str, Any]]:

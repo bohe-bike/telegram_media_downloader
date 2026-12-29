@@ -443,6 +443,12 @@ class InboxTargetConfirmGuardTests(unittest.TestCase):
             self.assertEqual(pv2["planned_video_count"], 2)
             self.assertEqual(pv2["skipped_video_count"], 1)
             self.assertEqual(pv2["missing_code_01_count"], 1)
+            pv2_by_id = {r["item_id"]: r for r in pv2["items"]}
+            self.assertTrue(pv2_by_id[all_ids[0]]["dst_rel"].startswith(f"{SCRAPABLE}/MIDA-849/"))
+            locked = svc.task_store.get_preview("inbox", include_items=True)
+            locked_by_id = {e["item_id"]: e for e in (locked or {}).get("items", [])}
+            self.assertEqual(locked_by_id[all_ids[0]]["detected_code"], "MIDA-849")
+            self.assertEqual(locked_by_id[all_ids[0]]["dst_rel"], pv2_by_id[all_ids[0]]["dst_rel"])
 
     def test_library_review_fixes_held_selection_clear_hidden_note_and_rev0(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -505,6 +511,82 @@ class InboxTargetConfirmGuardTests(unittest.TestCase):
             svc.save_library_draft({"action": "clear_hidden_selection", "category": SCRAPABLE})
             raw_after = svc.task_store.get_library_draft()
             self.assertEqual(set(raw_after["selected_items"]), {by_name["a1.mp4"], by_name["a3.mp4"]})
+
+            # 5) 撤销选择时过滤已暂缓/确认保留项，不复活隐藏选区，并同步 selected_groups
+            svc.save_library_draft({"action": "clear_selection"})
+            a_group_key = next(it["group_key"] for it in all_items if it["filename"] == "a1.mp4")
+            svc.save_library_draft({"action": "select_group", "group_key": a_group_key, "selected": True})
+            svc.save_library_draft({"action": "set_decision", "item_ids": [by_name["a2.mp4"]], "decision": "defer"})
+            # 模拟历史栈顶部是暂缓前选满 3 部的快照
+            draft_now = svc.task_store.get_library_draft()
+            hist = list(draft_now.get("history") or [])
+            hist.append({
+                "version": draft_now["version"],
+                "revision": draft_now["revision"],
+                "selected_groups": [a_group_key],
+                "selected_items": [by_name["a1.mp4"], by_name["a2.mp4"], by_name["a3.mp4"]],
+                "excluded_items": [],
+                "item_overrides": {},
+                "target_choice": draft_now["target_choice"],
+            })
+            draft_now["history"] = hist
+            svc.task_store.save_library_draft(draft_now)
+            undo_res = svc.save_library_draft({"action": "undo"})
+            self.assertTrue(undo_res["undone"])
+            self.assertNotIn(by_name["a2.mp4"], undo_res["draft"]["selected_items"])
+            self.assertEqual(set(undo_res["draft"]["selected_items"]), {by_name["a1.mp4"], by_name["a3.mp4"]})
+            reopened = svc.save_library_draft({"action": "set_decision", "item_ids": [by_name["a2.mp4"]], "decision": ""})
+            self.assertNotIn(by_name["a2.mp4"], reopened["draft"]["selected_items"])
+
+    def test_concurrent_library_draft_revision_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib = base / "PeachVault"
+            data_dir = base / "data"
+            _touch(lib / SCRAPABLE / "G" / "x1.mp4", b"x1")
+            _touch(lib / SCRAPABLE / "G" / "x2.mp4", b"x2")
+
+            svc = _make_service(lib, data_dir)
+            svc.scan_library({}, ScanProgress())
+            items = svc.get_library_items(offset=0, limit=10)["items"]
+            ids = [it["item_id"] for it in items]
+
+            barrier = threading.Barrier(2)
+            orig_get = svc.task_store.get_library_draft
+
+            def _sync_get():
+                res = orig_get()
+                try:
+                    barrier.wait(timeout=3)
+                except threading.BrokenBarrierError:
+                    pass
+                return res
+
+            outcomes: list[tuple[str, object]] = []
+            lock = threading.Lock()
+
+            def _worker(item_id: str) -> None:
+                try:
+                    r = svc.save_library_draft({"revision": 0, "selected_items": [item_id]})
+                    with lock:
+                        outcomes.append(("ok", r["draft"]["revision"]))
+                except PreviewChanged as exc:
+                    with lock:
+                        outcomes.append(("conflict", str(exc)))
+                except Exception as exc:
+                    with lock:
+                        outcomes.append(("error", repr(exc)))
+
+            with patch.object(svc.task_store, "get_library_draft", side_effect=_sync_get):
+                t1 = threading.Thread(target=_worker, args=(ids[0],))
+                t2 = threading.Thread(target=_worker, args=(ids[1],))
+                t1.start()
+                t2.start()
+                t1.join(timeout=5)
+                t2.join(timeout=5)
+
+            kinds = sorted(o[0] for o in outcomes)
+            self.assertEqual(kinds, ["conflict", "ok"], f"unexpected outcomes: {outcomes}")
 
 
 @unittest.skipUnless(HAS_FLASK, "Flask not installed")

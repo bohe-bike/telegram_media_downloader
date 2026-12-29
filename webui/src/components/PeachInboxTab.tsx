@@ -176,6 +176,7 @@ export function PeachInboxTab({
   const [showMoreMenu, setShowMoreMenu] = useState(false)
   const [showScanDetail, setShowScanDetail] = useState(false)
   const [confirmFullScanOpen, setConfirmFullScanOpen] = useState(false)
+  const [manualCodeDrafts, setManualCodeDrafts] = useState<Record<string, string>>({})
   const [failedOtherOpsCount, setFailedOtherOpsCount] = useState(0)
   const [reloadingSelection, setReloadingSelection] = useState(false)
 
@@ -242,6 +243,7 @@ export function PeachInboxTab({
     if (privacyMode) {
       setRevealDraftInputs(false)
       setRevealedIds({})
+      setManualCodeDrafts({})
     }
   }, [privacyMode])
 
@@ -618,6 +620,33 @@ export function PeachInboxTab({
         folder_name: base.folder_name || '',
         confirmed: true,
       }
+    }
+    void persistDraft({ item_overrides: nextOverrides })
+  }
+
+  const updateItemScrapableConfirm = (
+    item: PeachInboxItem,
+    patch: { manual_code?: string; confirm_no_code?: boolean },
+  ) => {
+    const nextOverrides: Record<string, PeachInboxTargetChoice | null> = {
+      ...(draft.item_overrides || {}),
+    }
+    const prevOv = item.override
+    const manualCode = patch.manual_code !== undefined
+      ? patch.manual_code.trim()
+      : (prevOv?.manual_code || '')
+    const confirmNoCode = patch.confirm_no_code !== undefined
+      ? patch.confirm_no_code
+      : Boolean(prevOv?.confirm_no_code)
+    nextOverrides[item.item_id] = {
+      category: '01_可刮削影视',
+      mode: prevOv?.mode === 'direct' ? 'direct' : 'keep_collection',
+      source: '',
+      subcategory: '',
+      folder_name: manualCode || prevOv?.folder_name || '',
+      confirmed: true,
+      ...(manualCode ? { manual_code: manualCode } : {}),
+      ...(confirmNoCode ? { confirm_no_code: true } : {}),
     }
     void persistDraft({ item_overrides: nextOverrides })
   }
@@ -1570,6 +1599,63 @@ export function PeachInboxTab({
                         >
                           {it.deferred ? '恢复' : '暂缓'}
                         </button>
+                        {!it.detected_code && (it.override?.category === '01_可刮削影视' || (!it.override && draft.target_choice.category === '01_可刮削影视')) && (
+                          <div
+                            style={{
+                              flex: '1 1 100%',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 8,
+                              flexWrap: 'wrap',
+                              paddingTop: 6,
+                              marginTop: 2,
+                              borderTop: '1px dashed var(--line-soft)',
+                              fontSize: 12,
+                            }}
+                          >
+                            <span style={{ color: 'var(--warning)', fontWeight: 500 }}>
+                              {it.override?.manual_code
+                                ? (privacyMode ? '已人工确认番号' : `已人工确认番号：${it.override.manual_code}`)
+                                : it.override?.confirm_no_code
+                                  ? '已确认无番号归入 01'
+                                  : '无可靠番号，归入 01 需逐片确认：'}
+                            </span>
+                            <input
+                              className="field mono"
+                              type={privacyMode && !revealDraftInputs ? 'password' : 'text'}
+                              autoComplete="off"
+                              placeholder="填写番号，如 MIDA-849"
+                              aria-label="填写正确番号"
+                              value={manualCodeDrafts[it.item_id] ?? it.override?.manual_code ?? ''}
+                              onChange={(e) => {
+                                const val = e.target.value
+                                setManualCodeDrafts((prev) => ({ ...prev, [it.item_id]: val }))
+                              }}
+                              style={{ width: 170, height: 30, fontSize: 12, padding: '0 8px' }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn--sm"
+                              disabled={savingDraft || !(manualCodeDrafts[it.item_id] ?? it.override?.manual_code ?? '').trim()}
+                              onClick={() => {
+                                const codeVal = (manualCodeDrafts[it.item_id] ?? it.override?.manual_code ?? '').trim()
+                                updateItemScrapableConfirm(it, { manual_code: codeVal })
+                              }}
+                            >
+                              确认番号
+                            </button>
+                            <label className="check-line" style={{ fontSize: 12 }}>
+                              <input
+                                type="checkbox"
+                                className="rowcheck"
+                                disabled={savingDraft}
+                                checked={Boolean(it.override?.confirm_no_code)}
+                                onChange={(e) => updateItemScrapableConfirm(it, { confirm_no_code: e.target.checked })}
+                              />
+                              确认无番号仍归入 01
+                            </label>
+                          </div>
+                        )}
                       </div>
                     ))}
                     {groupItemsTotal > ITEM_PAGE_SIZE && (

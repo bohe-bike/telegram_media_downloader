@@ -1204,12 +1204,13 @@ def build_inbox_move_plans(
         # 无可靠番号归入 01 可刮削影视时默认拦截，不允许靠批量选择或 allow_conflicts 绕过，仅接受逐片覆盖确认
         targets_scrapable = dst_rel == SCRAPABLE or dst_rel.startswith(f"{SCRAPABLE}/")
         has_reliable_code = bool(str(it.get("detected_code") or "").strip()) and not bool(it.get("is_generic"))
+        manual_code_clean = _sanitize_segment(str(choice.get("manual_code") or "").strip())
         manual_01_confirmed = (
             has_override
             and str(choice.get("category") or "") == SCRAPABLE
             and (
                 bool(choice.get("confirm_no_code"))
-                or bool(str(choice.get("manual_code") or "").strip())
+                or bool(manual_code_clean)
             )
         )
         if targets_scrapable and not has_reliable_code and not manual_01_confirmed:
@@ -1374,7 +1375,8 @@ def build_inbox_move_plans(
             "source_name": str(src_hint_raw.get("source_name") or ""),
             "extra_hint": str(src_hint_raw.get("extra_hint") or ""),
         }
-        detected_code = str(it.get("detected_code") or "")
+        manual_code_val = _sanitize_segment(str(choice.get("manual_code") or "").strip()) if has_override and str(choice.get("category") or "") == SCRAPABLE else ""
+        detected_code = manual_code_val or str(it.get("detected_code") or "")
         group_key = str(video_path)
         plan_reason = f"{reason}（重名已整组加后缀保留）" if renamed else reason
         plans.append(MovePlan(
@@ -1546,7 +1548,11 @@ def suggest_target_rel_path(item: Dict[str, Any], choice: Dict[str, Any]) -> Tup
     rel_coll = _sanitize_rel_dir(parent_rel)
 
     if category == SCRAPABLE:
-        code = _sanitize_segment(str(item.get("detected_code") or custom_name or "").strip())
+        manual_code = _sanitize_segment(str(choice.get("manual_code") or "").strip())
+        code = _sanitize_segment(str(manual_code or item.get("detected_code") or custom_name or "").strip())
+        if manual_code:
+            folder = f"{SCRAPABLE}/{manual_code}"
+            return f"{folder}/{filename}", f"人工确认番号归入可刮削影视（{manual_code}）"
         if mode == "direct":
             folder = f"{SCRAPABLE}/{custom_name}" if custom_name else SCRAPABLE
         elif code:
